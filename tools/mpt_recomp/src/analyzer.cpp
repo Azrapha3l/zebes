@@ -2,6 +2,7 @@
 #include "mpt/memory/endian.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <queue>
 #include <set>
@@ -210,9 +211,9 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
     }
   }
 
-  // Pass 2: Build candidate function spans bounded by next function start or section end.
-  // Also scan .data sections for aligned 32-bit pointers into .text that land on non-zero decoded insns
-  // if preceded by terminator/zero.
+  // Pass 2: Collect all .data pointers into .text and iteratively discover function starts
+  // (including .ctors/vtable thunks preceded by terminator/zero padding or tail-call `b` to known functions).
+  std::vector<std::uint32_t> data_text_ptrs;
   for (const auto& sec : dol.sections()) {
     if (sec.is_text || sec.size < 4) {
       continue;
@@ -223,13 +224,109 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
         if (const auto w = res.read_word(ptr)) {
           const PpcInsn insn = decode_ppc(*w);
           if (insn.op != PpcOp::Unknown && insn.op != PpcOp::ZeroPadding) {
-            // Only treat .data pointer as a function entry if preceded by padding/blr (not bctr switch dispatch).
-            const auto prev_w = res.read_word(ptr - 4u);
-            if (!prev_w || *prev_w == 0u || is_function_return_or_pad(decode_ppc(*prev_w))) {
-              func_starts.insert(ptr);
+            data_text_ptrs.push_back(ptr);
+          }
+        }
+      }
+    }
+  }
+  std::sort(data_text_ptrs.begin(), data_text_ptrs.end());
+  data_text_ptrs.erase(std::unique(data_text_ptrs.begin(), data_text_ptrs.end()), data_text_ptrs.end());
+
+  // Also collect code-materialized .text pointers via `lis + addi/ori` (used for leaf callbacks)
+  std::vector<std::uint32_t> candidate_entry_ptrs = data_text_ptrs;
+  for (const auto& sec : res.text_sections) {
+    std::array<std::uint32_t, 32> hi_vals{};
+    std::array<bool, 32> hi_valid{};
+    for (std::size_t i = 0; i < sec.words.size(); ++i) {
+      const PpcInsn insn = decode_ppc(sec.words[i]);
+      if (insn.op == PpcOp::Addis && insn.ra == 0) {
+        hi_vals[insn.rd] = static_cast<std::uint32_t>(insn.simm) << 16;
+        hi_valid[insn.rd] = true;
+      } else if (insn.op == PpcOp::Addi && insn.ra != 0 && hi_valid[insn.ra]) {
+        const std::uint32_t ptr = hi_vals[insn.ra] + static_cast<std::uint32_t>(insn.simm);
+        if (res.is_in_text(ptr)) {
+          if (const auto w = res.read_word(ptr)) {
+            const PpcInsn tgt = decode_ppc(*w);
+            if (tgt.op != PpcOp::Unknown && tgt.op != PpcOp::ZeroPadding) {
+              candidate_entry_ptrs.push_back(ptr);
             }
           }
         }
+        hi_valid[insn.rd] = false;
+      } else if (insn.op == PpcOp::Ori && hi_valid[insn.rd]) {
+        const std::uint32_t ptr = hi_vals[insn.rd] | static_cast<std::uint32_t>(insn.uimm);
+        if (res.is_in_text(ptr)) {
+          if (const auto w = res.read_word(ptr)) {
+            const PpcInsn tgt = decode_ppc(*w);
+            if (tgt.op != PpcOp::Unknown && tgt.op != PpcOp::ZeroPadding) {
+              candidate_entry_ptrs.push_back(ptr);
+            }
+          }
+        }
+        hi_valid[insn.ra] = false;
+      } else if (is_unconditional_terminator(insn)) {
+        hi_valid.fill(false);
+      } else {
+        hi_valid[insn.rd] = false;
+      }
+    }
+  }
+  std::sort(candidate_entry_ptrs.begin(), candidate_entry_ptrs.end());
+  candidate_entry_ptrs.erase(
+      std::unique(candidate_entry_ptrs.begin(), candidate_entry_ptrs.end()),
+      candidate_entry_ptrs.end());
+
+  bool added_start = true;
+  while (added_start) {
+    added_start = false;
+    for (std::uint32_t ptr : candidate_entry_ptrs) {
+      if (func_starts.contains(ptr)) {
+        continue;
+      }
+      const auto prev_w = res.read_word(ptr - 4u);
+      bool is_entry = false;
+      if (!prev_w || *prev_w == 0u) {
+        is_entry = true;
+      } else {
+        const PpcInsn prev = decode_ppc(*prev_w);
+        if (is_function_return_or_pad(prev)) {
+          is_entry = true;
+        } else if (prev.op == PpcOp::B && !prev.lk) {
+          const std::uint32_t tail_target =
+              prev.aa ? static_cast<std::uint32_t>(prev.li)
+                      : ((ptr - 4u) + static_cast<std::uint32_t>(prev.li));
+          if (func_starts.contains(tail_target)) {
+            is_entry = true;
+          }
+        }
+      }
+      if (is_entry && func_starts.insert(ptr).second) {
+        added_start = true;
+      }
+    }
+  }
+
+  // Pass 2b: Recover standalone `b <known_fn>` trampolines placed immediately after blr/rfi/zero
+  // (used as callback pointers loaded via arithmetic/lis+addi in SDK code such as SCInit).
+  for (const auto& sec : res.text_sections) {
+    for (std::size_t i = 1; i < sec.words.size(); ++i) {
+      const std::uint32_t addr = sec.base_addr + static_cast<std::uint32_t>(i * 4u);
+      if (func_starts.contains(addr)) {
+        continue;
+      }
+      const PpcInsn insn = decode_ppc(sec.words[i]);
+      if (insn.op != PpcOp::B || insn.lk) {
+        continue;
+      }
+      const PpcInsn prev = decode_ppc(sec.words[i - 1]);
+      if (!is_function_return_or_pad(prev)) {
+        continue;
+      }
+      const std::uint32_t target = insn.aa ? static_cast<std::uint32_t>(insn.li)
+                                           : (addr + static_cast<std::uint32_t>(insn.li));
+      if (func_starts.contains(target)) {
+        func_starts.insert(addr);
       }
     }
   }
@@ -297,8 +394,16 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
           } else if (insn.lk) {
             callees.insert(target);
           }
-        } else if (insn.op == PpcOp::Bcctr) {
+        } else if (insn.op == PpcOp::Bcctr && !insn.lk) {
           fn.has_indirect_branch = true;
+        }
+      }
+
+      if (fn.has_indirect_branch && !data_text_ptrs.empty()) {
+        auto it = std::upper_bound(data_text_ptrs.begin(), data_text_ptrs.end(), fn.entry_addr);
+        for (; it != data_text_ptrs.end() && *it < fn.end_addr; ++it) {
+          branch_targets.insert(*it);
+          fn.switch_targets.push_back(*it);
         }
       }
 

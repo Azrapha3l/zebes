@@ -26,9 +26,10 @@
 - [x] Execute verified recompiled functions (`0x80006210`, `0x803A4E90`, `0x80390248`) from `rs5fe_p.dol` natively in `mpt_runtime` (`POC_ALL_PASSED`, plus 20/20 `mpt_unit_tests`)
 - [x] Establish Revolution OS runtime foundation (`WiiOsRuntime` boot globals, MEM1/MEM2 dispatch, `PpcContext` / `PpcFpr`, GQR quantization helpers) — OS syscall/module HLE expansion continues in Milestone 3
 
-## Milestone 3 — Initial Game Boot *(Stage 3B Complete)*
+## Milestone 3 — Initial Game Boot *(Stage 3C Complete)*
 - [x] **Stage 3A — Launcher / Preparer / Link-Kit Split**: `MPT-Launcher` (SDLRenderer3 UI, zero Vulkan), `mpt-build` (`check`/`files`/`code`), `mpt-shaderprep` (headless Vulkan), `mpt_app_runtime` + `link-kit/` + `mpt_gamelib_tables` ABI (CMake never builds the game EXE)
 - [x] **Stage 3B — Live Full-Binary Boot Bring-Up & Wii Hardware MMIO**: Full `rs5fe_p.dol` (`19,670` functions, 40 chunks) linked into `mpt_fe.dll` + `MetroidPrimeTrilogy.exe`; `WiiHardwareMmio` (`0xCC00xxxx` / `0xCD00xxxx`), `SdkHleManager`, and `RuntimeDispatcher::run()` verified through `__start` -> `OSInit` -> `__init_cpp` -> game init (`TotalCalls=6201`, 53 MMIO registers, 26/26 unit tests)
+- [x] **Stage 3C — Function/Switch Recovery & Hollywood IPC IRQ 27 (`DVDInit`/`SCInit`)**: Recovered `.ctors`/trampoline/`lis+addi` callbacks & `bctr` jump tables (`20,242` functions, 41 chunks), fixed `b .` UB, wired `mtmsr` IRQ 27 dispatch + `/dev/*` + `/shared2/sys/SYSCONF` (`TotalCalls=30001`, `MissingTargets=0`, `IpcRequests=30`, reached `VIGetRetraceCount`, 31/31 unit tests)
 - [ ] Boot `rs5fe_p.dol` (Metroid Prime Trilogy launcher) through OS initialization into initial GX/VI frames
 - [ ] Implement GX FIFO / Write Gather Pipe command processor (`0xCC008000`)
 - [ ] Implement core GX -> Vulkan 1.3 pipeline (XF transforms, basic TEV stages, texture upload, EFB -> XFB swapchain presentation)

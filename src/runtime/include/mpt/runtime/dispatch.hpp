@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -45,6 +46,10 @@ public:
 
   void set_call_budget(std::uint64_t max_calls) noexcept { m_call_budget = max_calls; }
   void set_trace_enabled(bool enabled) noexcept { m_trace_enabled = enabled; }
+  using IrqCheckCallback =
+      std::function<void(const RuntimeDispatcher&, PpcContext&, mpt::mem::GuestMemory&)>;
+  void set_irq_check_callback(IrqCheckCallback cb) { m_irq_cb = std::move(cb); }
+  void check_interrupts(PpcContext& ctx, mpt::mem::GuestMemory& mem) const;
   void request_halt(std::string reason) const;
   [[noreturn]] void halt_now(std::string reason) const;
   void reset_run_state() const;
@@ -64,7 +69,9 @@ private:
 
   std::uint64_t m_call_budget = 0;
   bool m_trace_enabled = false;
+  IrqCheckCallback m_irq_cb;
   mutable bool m_halted = false;
+  mutable bool m_in_irq = false;
   mutable std::string m_halt_reason;
   mutable std::uint64_t m_total_calls = 0;
   mutable std::unordered_set<std::uint32_t> m_missing_targets;

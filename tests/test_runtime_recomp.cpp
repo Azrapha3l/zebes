@@ -172,6 +172,9 @@ MPT_TEST(runtime_dispatcher_and_os_hle) {
   MPT_CHECK_EQ(ctx.pc, 0x800060A4u);
   MPT_CHECK_EQ(ctx.gpr[1], 0x817FFF00u);
   MPT_CHECK_EQ(mem.read_u32(0x80000030u), 0x80900000u);
+  MPT_CHECK_EQ(mem.read_u32(0x80003130u), 0x933E0000u);
+  MPT_CHECK_EQ(mem.read_u32(0x80003134u), 0x93400000u);
+  MPT_CHECK_EQ(mem.read_u32(0x80003140u), 0x0038161Eu);
   MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::read_guest_cstr(mem, 0x80000000u, 8), "R3ME01");
 
   const std::uint32_t a1 = os.alloc_mem1_bump(17u, 32u);
@@ -381,4 +384,306 @@ MPT_TEST(sdk_hle_printf_and_ios_fds) {
 
   const std::string formatted = mpt::rt::SdkHleManager::format_guest_printf(ctx, mem, fmt_addr, 4u);
   MPT_CHECK_EQ(formatted, std::string("IOS=-42 (0x00AB)"));
+}
+
+MPT_TEST(recomp_ctors_tailcall_and_bctr_switch_recovery) {
+  // DOL with .text0 @ 0x80003100 (0x38 bytes) and .data0 @ 0x80010000 (0x0C bytes).
+  std::vector<std::uint8_t> dol_bytes(0x144, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);       // text0 offset
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);  // text0 addr
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x38u);        // text0 size
+  mpt::mem::write_be32(dol_bytes.data() + 0x1C, 0x138u);       // data0 offset
+  mpt::mem::write_be32(dol_bytes.data() + 0x64, 0x80010000u);  // data0 addr
+  mpt::mem::write_be32(dol_bytes.data() + 0xAC, 0x0Cu);        // data0 size
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);  // entry
+
+  // .text0:
+  // 0x80003100: bl  0x8000310C (0x4800000D)
+  // 0x80003104: bl  0x80003118 (0x48000015)
+  // 0x80003108: bl  0x80003120 (0x48000019)
+  // 0x8000310C: b   0x80003118 (0x4800000C) -> tail call to known fn 0x80003118
+  // 0x80003110: li  r3, 99     (0x38600063) -> .data0 ctor entry preceded by tail-call `b`
+  // 0x80003114: blr            (0x4E800020)
+  // 0x80003118: li  r3, 7      (0x38600007) -> shared helper
+  // 0x8000311C: blr            (0x4E800020)
+  // 0x80003120: nop            (0x60000000) -> switch fn entry
+  // 0x80003124: bctr           (0x4E800420)
+  // 0x80003128: li  r3, 10     (0x3860000A) -> switch case 0
+  // 0x8000312C: b   0x80003134 (0x48000008) -> local switch-break `b` (NOT function start)
+  // 0x80003130: li  r3, 20     (0x38600014) -> switch case 1
+  // 0x80003134: blr            (0x4E800020)
+  mpt::mem::write_be32(dol_bytes.data() + 0x100, 0x4800000Du);
+  mpt::mem::write_be32(dol_bytes.data() + 0x104, 0x48000015u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x108, 0x48000019u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x10C, 0x4800000Cu);
+  mpt::mem::write_be32(dol_bytes.data() + 0x110, 0x38600063u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x114, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x118, 0x38600007u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x11C, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x120, 0x60000000u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x124, 0x4E800420u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x128, 0x3860000Au);
+  mpt::mem::write_be32(dol_bytes.data() + 0x12C, 0x48000008u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x130, 0x38600014u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x134, 0x4E800020u);
+
+  // .data0 pointers: ctor 0x80003110 + switch cases 0x80003128, 0x80003130
+  mpt::mem::write_be32(dol_bytes.data() + 0x138, 0x80003110u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x13C, 0x80003128u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x140, 0x80003130u);
+
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  // .ctors pointer preceded by tail-call `b` must be recovered as a separate function.
+  MPT_CHECK(analysis.find_function(0x80003110u) != nullptr);
+  // Switch cases must NOT split fn_80003120; they must populate switch_targets.
+  MPT_CHECK(analysis.find_function(0x80003128u) == nullptr);
+  MPT_CHECK(analysis.find_function(0x80003130u) == nullptr);
+  const auto* sw_fn = analysis.find_function(0x80003120u);
+  MPT_CHECK(sw_fn != nullptr);
+  MPT_CHECK_EQ(sw_fn->switch_targets.size(), 2u);
+  MPT_CHECK_EQ(sw_fn->switch_targets[0], 0x80003128u);
+  MPT_CHECK_EQ(sw_fn->switch_targets[1], 0x80003130u);
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "mpt_unit_recomp_switch";
+  std::filesystem::remove_all(tmp_dir);
+  mpt::recomp::EmitOptions opts;
+  opts.module_prefix = "unit_switch_mod";
+  opts.output_dir = tmp_dir;
+  opts.functions_per_chunk = 32;
+  mpt::recomp::EmitStats stats;
+  MPT_CHECK(mpt::recomp::emit_cpp_module(analysis, opts, stats, &err));
+
+  std::string generated;
+  {
+    std::FILE* f = std::fopen((tmp_dir / "unit_switch_mod_000.cpp").string().c_str(), "rb");
+    MPT_CHECK(f != nullptr);
+    char buf[4096]{};
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    generated.assign(buf, n);
+  }
+  MPT_CHECK(generated.find("switch (ctx.ctr & ~3u)") != std::string::npos);
+  MPT_CHECK(generated.find("case 0x80003128u: goto L_80003128;") != std::string::npos);
+  MPT_CHECK(generated.find("case 0x80003130u: goto L_80003130;") != std::string::npos);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+MPT_TEST(recomp_emits_halt_for_infinite_self_loop) {
+  std::vector<std::uint8_t> dol_bytes(0x104, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);       // text0 offset
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);  // text0 addr
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x04u);        // text0 size
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);  // entry
+  mpt::mem::write_be32(dol_bytes.data() + 0x100, 0x48000000u); // b .
+
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "mpt_unit_recomp_selfloop";
+  std::filesystem::remove_all(tmp_dir);
+  mpt::recomp::EmitOptions opts;
+  opts.module_prefix = "unit_selfloop";
+  opts.output_dir = tmp_dir;
+  opts.functions_per_chunk = 8;
+  mpt::recomp::EmitStats stats;
+  MPT_CHECK(mpt::recomp::emit_cpp_module(analysis, opts, stats, &err));
+
+  std::string generated;
+  {
+    std::FILE* f = std::fopen((tmp_dir / "unit_selfloop_000.cpp").string().c_str(), "rb");
+    MPT_CHECK(f != nullptr);
+    char buf[4096]{};
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    generated.assign(buf, n);
+  }
+  MPT_CHECK(generated.find("disp->halt_now(\"Guest infinite self-loop at 0x80003100\")") != std::string::npos);
+  MPT_CHECK(generated.find("goto L_80003100;") == std::string::npos);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+namespace {
+std::uint32_t g_irq_handler_called = 0;
+std::uint32_t g_irq_handler_r3 = 0;
+
+void test_irq27_handler(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ++g_irq_handler_called;
+  g_irq_handler_r3 = ctx.gpr[3];
+}
+} // namespace
+
+MPT_TEST(wii_mmio_ipc_open_and_irq27_delivery) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::PpcContext ctx{};
+  ctx.gpr[1] = 0x817FF000u;
+  ctx.gpr[9] = 0xCAFEBABEu;
+  ctx.msr = 0x00008000u;
+
+  mmio.attach(mem);
+  disp.set_irq_check_callback(
+      [&mmio](const mpt::rt::RuntimeDispatcher& d, mpt::rt::PpcContext& c, mpt::mem::GuestMemory& m) {
+        mmio.dispatch_pending_irqs(d, c, m);
+      });
+
+  g_irq_handler_called = 0;
+  g_irq_handler_r3 = 0;
+  const std::uint32_t handler_va = 0x80005000u;
+  disp.register_function(handler_va, &test_irq27_handler);
+  mem.write_u32(0x80003040u + 27u * 4u, handler_va);
+
+  // Stage IPC OPEN "/dev/stm/immediate" at VA 0x933E0020 (phys 0x133E0020)
+  const std::uint32_t path_va = 0x933E0100u;
+  const std::uint32_t path_phys = 0x133E0100u;
+  const char dev_path[] = "/dev/stm/immediate";
+  mem.write_bytes(path_va, dev_path, sizeof(dev_path));
+
+  const std::uint32_t req_va = 0x933E0020u;
+  const std::uint32_t req_phys = 0x133E0020u;
+  mem.write_u32(req_va + 0u, 1u); // IOS_OPEN
+  mem.write_u32(req_va + 4u, 0u);
+  mem.write_u32(req_va + 8u, 0u);
+  mem.write_u32(req_va + 12u, path_phys);
+
+  mem.write_u32(0xCD000000u, req_phys);
+  mem.write_u32(0xCD000004u, 0x31u); // IY2 | IY1 | X1
+
+  MPT_CHECK_EQ(mem.read_u32(req_va + 0u), 8u);       // IPC_REPLY
+  MPT_CHECK_EQ(mem.read_u32(req_va + 4u), 1u);       // fd = 1
+  MPT_CHECK_EQ(mem.read_u32(req_va + 8u), 1u);       // orig_cmd = IOS_OPEN
+  MPT_CHECK_EQ(mem.read_u32(0xCD000008u), req_phys); // IPC_ARMMSG
+  MPT_CHECK_EQ(mem.read_u32(0xCD000004u), 0x36u);    // IY2 | IY1 | Y1 | Y2 (X1 cleared)
+  MPT_CHECK_EQ(mmio.stats().ipc_requests, 1u);
+
+  disp.check_interrupts(ctx, mem);
+  MPT_CHECK_EQ(g_irq_handler_called, 1u);
+  MPT_CHECK_EQ(g_irq_handler_r3, 27u);
+  MPT_CHECK_EQ(ctx.gpr[9], 0xCAFEBABEu); // caller registers preserved across IRQ
+
+  // Acknowledge Y1 then Y2 via W1C
+  mem.write_u32(0xCD000004u, 0x34u);
+  MPT_CHECK_EQ(mem.read_u32(0xCD000004u), 0x32u);
+  mem.write_u32(0xCD000004u, 0x32u);
+  MPT_CHECK_EQ(mem.read_u32(0xCD000004u), 0x30u);
+
+  // Verify /dev/stm/eventhook ioctl 0x1000 only sets Y2 (0x02), never Y1 (0x04)
+  const std::uint32_t eh_path_va = 0x933E0200u;
+  const std::uint32_t eh_path_phys = 0x133E0200u;
+  const char eh_path[] = "/dev/stm/eventhook";
+  mem.write_bytes(eh_path_va, eh_path, sizeof(eh_path));
+  mem.write_u32(req_va + 0u, 1u);
+  mem.write_u32(req_va + 12u, eh_path_phys);
+  mem.write_u32(0xCD000000u, req_phys);
+  mem.write_u32(0xCD000004u, 0x31u);
+  const std::uint32_t eh_fd = mem.read_u32(req_va + 4u);
+  MPT_CHECK_EQ(eh_fd, 2u);
+  mem.write_u32(0xCD000004u, 0x36u); // clear Y1 | Y2
+  disp.check_interrupts(ctx, mem);
+
+  mem.write_u32(req_va + 0u, 6u); // IOS_IOCTL
+  mem.write_u32(req_va + 4u, 0u);
+  mem.write_u32(req_va + 8u, eh_fd);
+  mem.write_u32(req_va + 12u, 0x1000u);
+  mem.write_u32(0xCD000000u, req_phys);
+  mem.write_u32(0xCD000004u, 0x31u);
+  MPT_CHECK_EQ(mem.read_u32(0xCD000004u), 0x32u); // Y2 only, no Y1!
+}
+
+MPT_TEST(recomp_trampoline_and_sysconf_read) {
+  // 1) Verify blr; b <known_fn> trampoline discovery
+  std::vector<std::uint8_t> dol_bytes(0x110, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x10u);
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x100, 0x38600001u); // li r3, 1
+  mpt::mem::write_be32(dol_bytes.data() + 0x104, 0x4E800020u); // blr
+  mpt::mem::write_be32(dol_bytes.data() + 0x108, 0x4BFFFFF8u); // b 0x80003100 (callback trampoline!)
+  mpt::mem::write_be32(dol_bytes.data() + 0x10C, 0x00000000u);
+
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  MPT_CHECK(analysis.find_function(0x80003100u) != nullptr);
+  MPT_CHECK(analysis.find_function(0x80003108u) != nullptr);
+
+  // 2) Verify virtual /shared2/sys/SYSCONF open, seek, and read via IPC
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+
+  const std::uint32_t req_va = 0x933E0020u;
+  const std::uint32_t req_phys = 0x133E0020u;
+  const std::uint32_t path_va = 0x933E0100u;
+  const std::uint32_t path_phys = 0x133E0100u;
+  const std::uint32_t buf_va = 0x933E1000u;
+  const std::uint32_t buf_phys = 0x133E1000u;
+  const char sysconf_path[] = "/shared2/sys/SYSCONF";
+  mem.write_bytes(path_va, sysconf_path, sizeof(sysconf_path));
+
+  mem.write_u32(req_va + 0u, 1u); // IOS_OPEN
+  mem.write_u32(req_va + 12u, path_phys);
+  mem.write_u32(0xCD000000u, req_phys);
+  mem.write_u32(0xCD000004u, 0x31u);
+  const std::uint32_t fd = mem.read_u32(req_va + 4u);
+  MPT_CHECK(fd >= 1u);
+
+  mem.write_u32(req_va + 0u, 5u); // IOS_SEEK to end
+  mem.write_u32(req_va + 8u, fd);
+  mem.write_u32(req_va + 12u, 0u);
+  mem.write_u32(req_va + 16u, 2u);
+  mem.write_u32(0xCD000004u, 0x37u);
+  MPT_CHECK_EQ(mem.read_u32(req_va + 4u), 0x4000u);
+
+  mem.write_u32(req_va + 0u, 5u); // IOS_SEEK back to 0
+  mem.write_u32(req_va + 8u, fd);
+  mem.write_u32(req_va + 12u, 0u);
+  mem.write_u32(req_va + 16u, 0u);
+  mem.write_u32(0xCD000004u, 0x37u);
+  MPT_CHECK_EQ(mem.read_u32(req_va + 4u), 0u);
+
+  mem.write_u32(req_va + 0u, 3u); // IOS_READ 0x4000 bytes
+  mem.write_u32(req_va + 8u, fd);
+  mem.write_u32(req_va + 12u, buf_phys);
+  mem.write_u32(req_va + 16u, 0x4000u);
+  mem.write_u32(0xCD000004u, 0x37u);
+  MPT_CHECK_EQ(mem.read_u32(req_va + 4u), 0x4000u);
+  MPT_CHECK_EQ(mem.read_u32(buf_va + 0u), 0x53437630u);      // "SCv0"
+  MPT_CHECK_EQ(mem.read_u32(buf_va + 0x3FFCu), 0x53437630u); // "SCv0"
+}
+
+MPT_TEST(recomp_discovers_lis_addi_callback_leaf) {
+  std::vector<std::uint8_t> dol_bytes(0x118, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x18u);
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);
+
+  // 0x80003100: lis r3, 0x8000        (0x3C608000)
+  // 0x80003104: addi r3, r3, 0x3110   (0x38633110) -> materializes leaf callback 0x80003110
+  // 0x80003108: nop                   (0x60000000)
+  // 0x8000310C: blr                   (0x4E800020)
+  // 0x80003110: li r3, 77             (0x3860004D) -> leaf fn without stwu/mflr prologue!
+  // 0x80003114: blr                   (0x4E800020)
+  mpt::mem::write_be32(dol_bytes.data() + 0x100, 0x3C608000u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x104, 0x38633110u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x108, 0x60000000u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x10C, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x110, 0x3860004Du);
+  mpt::mem::write_be32(dol_bytes.data() + 0x114, 0x4E800020u);
+
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  MPT_CHECK(analysis.find_function(0x80003100u) != nullptr);
+  MPT_CHECK(analysis.find_function(0x80003110u) != nullptr);
 }

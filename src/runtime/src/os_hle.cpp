@@ -27,11 +27,12 @@ void WiiOsRuntime::init_boot_memory(mpt::mem::GuestMemory& mem,
   mem.write_u32(0x8000002Cu, 0x00000023u); // Console type: Retail Wii (RVL)
   mem.write_u32(0x80000030u, m_mem1_arena_lo);
   mem.write_u32(0x80000034u, m_mem1_arena_hi);
+  mem.write_u32(0x800000CCu, 0x00000000u); // VI TV mode: NTSC
   mem.write_u32(0x800000F0u, mpt::mem::GuestMemory::kMem1Size); // Simulated memory size
   mem.write_u32(0x800000F8u, kBusClockHz);
   mem.write_u32(0x800000FCu, kCpuClockHz);
 
-  // Wii-specific globals (0x80003100..0x80003140)
+  // Wii-specific globals (0x80003100..0x80003188)
   mem.write_u32(0x80003100u, mpt::mem::GuestMemory::kMem1Size); // MEM1 physical size
   mem.write_u32(0x80003104u, mpt::mem::GuestMemory::kMem1Size); // MEM1 simulated size
   mem.write_u32(0x80003108u, 0x81800000u); // MEM1 end
@@ -43,7 +44,16 @@ void WiiOsRuntime::init_boot_memory(mpt::mem::GuestMemory& mem,
   mem.write_u32(0x80003120u, 0x93400000u); // MEM2 end (usable before IOS reserved)
   mem.write_u32(0x80003124u, mem2_arena_lo);
   mem.write_u32(0x80003128u, 0x933E0000u);
-  mem.write_u32(0x80003140u, 0x00000038u); // IOS version (IOS56/58 style placeholder)
+  mem.write_u32(0x80003130u, 0x933E0000u); // IPCBufferLo (128 KiB DDR IPC heap)
+  mem.write_u32(0x80003134u, 0x93400000u); // IPCBufferHi
+  mem.write_u32(0x80003138u, 0x00000011u); // HollywoodVersion
+  mem.write_u32(0x80003140u, 0x0038161Eu); // IOSVersion (IOS56 v5662, major in bits 23..16)
+  mem.write_u32(0x80003144u, 0x00062507u); // IOSBuildDate
+  const std::size_t legacy_id_len = std::min<std::size_t>(game_id.size(), 4);
+  if (legacy_id_len > 0) {
+    mem.write_bytes(0x80003180u, game_id.data(), legacy_id_len);
+  }
+  mem.write_u32(0x80003184u, 0x80000000u); // Disc application type
 
   MPT_LOG_INFO(mpt::diag::LogCategory::OS,
                "Initialized Wii boot globals for '{}' (MEM1 arena 0x{:08X}..0x{:08X})",

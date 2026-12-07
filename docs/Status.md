@@ -3,10 +3,22 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-07 (Stage 3B Complete — Live `rs5fe_p.dol` Full-Binary Boot Bring-Up & Wii Hardware MMIO)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3B Verified)
+**Last Updated**: 2026-12-07 (Stage 3C Complete — Function/Switch Recovery, Hollywood IPC IRQ 27 & `DVDInit`/`SCInit` Boot Bring-Up)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3C Verified)
 
 ## 1. Completed Work (Verified)
+
+### Stage 3C — Function/Switch Recovery, Hollywood IPC IRQ 27 & `DVDInit`/`SCInit` Boot Bring-Up
+- **Analyzer & Emitter Recovery (`tools/mpt_recomp/`)**:
+  - Recovered `.ctors`/vtable tail-call function entries (`b <known_fn>`), intra-function `bctr` jump tables (`switch (ctx.ctr & ~3u)` in `emitter.cpp`), standalone `blr; b <known_fn>` callback trampolines, and `lis + addi/ori` leaf callback pointers (`analyzer.cpp`). `rs5fe_p.dol` now lifts cleanly to `20,242` functions across `41` chunks (`fallback_insns=14`).
+  - Replaced C++23-UB unconditional self-loops (`b .`) with `if (disp) disp->halt_now(...); return;` so `clang++ -O1` never elides panic loops.
+  - Added `mtmsr` (`MSR.EE`) `check_interrupts()` hook dispatch (`emitter.cpp`, `dispatch.hpp/.cpp`).
+- **Wii Low-Memory Globals, Hollywood IPC & IRQ 27 Dispatch (`src/runtime/`, `src/app/`)**:
+  - Populated complete Wii low-memory IPC DDR heap & OS/IOS identity globals (`0x800000CC`, `0x80003130=0x933E0000` `IPCBufferLo`, `0x80003134=0x93400000` `IPCBufferHi`, `0x80003138`, `0x80003140=0x0038161E`, `0x80003144`, `0x80003180..84`) in `WiiOsRuntime::init_boot_memory`.
+  - Implemented Hollywood `IPC_PPCCTRL` (`0xCD000004`) W1C/X1/Y1/Y2 state machine, `IPC_ARMMSG` (`0xCD000008`), virtual IOS device FD table (`/dev/stm/immediate`, `/dev/stm/eventhook` event-ack only on `0x1000`, `/dev/fs`, `/dev/es`, `/dev/di`, `/dev/net/kd/*`), synthesized 16 KiB `"SCv0"` `/shared2/sys/SYSCONF` image with `IOS_OPEN`/`CLOSE`/`READ`/`WRITE`/`SEEK`/`IOCTL`/`IOCTLV`, and `WiiHardwareMmio::dispatch_pending_irqs()` IRQ 27 delivery via `0x80003040 + irq * 4`.
+- **Verification**:
+  - Live run `MetroidPrimeTrilogy.exe --data C:\Projects\MPT\extracted\fe_boot --game fe --boot-test --max-calls 30000 --console` exited cleanly (`TotalCalls=30001 Halted=YES HaltReason='Call budget reached (30000)' MissingTargets=0 MmioReads=3459 MmioWrites=3398 WgpBytes=0 IpcRequests=30 UniqueMmioRegs=60`, `FinalRegs: PC=0x800060A4 LR=0x80490E68 R1=0x8063B790`, `LastCalls: 0x804A0BE8 ...`) — clearing `STM_Init`, `NANDInit`, `ES_Init`, `SCInit`, `KD`/`NWC24`, and `DVDInit`, reaching `VIGetRetraceCount()` (`0x804A0BE8`) with **zero missing targets**.
+  - Debug & Release builds clean (0 warnings, 0 errors); `MetroidPrimeTrilogy.exe` verified absent from both CMake build dirs; `ctest --output-on-failure` and `mpt_tests.exe` passed `31 passed, 0 failed` in both Debug and Release.
 
 ### Stage 3B — Live `rs5fe_p.dol` Full-Binary Boot Bring-Up & Wii Hardware MMIO
 - **Full-Binary Static Recompilation Fixes (`tools/mpt_recomp/`, `tools/mpt_build/`)**:
@@ -98,16 +110,16 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Immediate Stage (Stage 3C — Function/Switch Recovery & Revolution OS/IOS/DVD HLE)
+## 2. Next Immediate Stage (Stage 3D — VI VBlank IRQ 24, GX FIFO Command Processor & Initial Frame)
 
-**Target**: Eliminate missing `.ctors`/switch-table targets in `rs5fe_p.dol` and advance execution past the post-6200 initialization wait loop into `DVD`/`IOS` IPC/`VIWaitForRetrace` and the first GX FIFO writes.
+**Target**: Advance past `VIGetRetraceCount()` (`0x80490E68`), decode Write Gather Pipe (`0xCC008000`) GX FIFO streams (`CP`/`XF`/`BP`/primitives), and drive `GXInit` -> first rendered frame in `mpt_gx` / `mpt_vk`.
 
-1. **Stage 3C — Complete Function & `bctr` Switch-Table Discovery (`tools/mpt_recomp/`)**:
-   - Recover `.ctors` tail-call targets (`.data` pointers preceded by `b <known_fn>`) and intra-function `bctr` jump tables (`switch (ctx.ctr)` in `emitter.cpp`) to drop `MissingTargets` down from `61`.
-2. **Stage 3C — Revolution OS / `IOS` IPC / `DVD` / `VI` HLE (`src/runtime/`)**:
-   - Trace execution past call `6200` (`0x804926E0` wait loop) and implement generic `SdkHleManager` + Hollywood IPC (`/dev/fs`, `/dev/es`, `/dev/di`, `/dev/stm/*`) + `OSReport`/`VIWaitForRetrace`/`DVD`/`OSThread` support as driven by observed guest instructions.
-3. **Stage 3D — GX FIFO (`0xCC008000`) -> Vulkan 1.3 Initial Frame**:
-   - Wire CPU Write Gather Pipe FIFO writes (`GX*`) into `mpt_gx` -> `mpt_vk` swapchain presentation alongside the F1 Visor overlay, plus `AI`/`DSP` and `WPAD`/`PAD`.
+1. **Stage 3D — Periodic VI VBlank IRQ 24 (`src/runtime/`, `src/app/`)**:
+   - Add periodic VI VBlank check in `RuntimeDispatcher::call` and `WiiHardwareMmio::trigger_vi_retrace_irq()` (`0xCC002030` `VI_DI0` enable bit `0x1000`, active bit `0x8000`, IRQ 24 via `0x80003040 + 24*4`).
+2. **Stage 3D — GX FIFO Command Processor (`src/gfx/gx/`)**:
+   - Implement `GxFifoProcessor` (`gx_fifo.hpp/.cpp`) parsing `NOP`, `LOAD_CP_REG`, `LOAD_XF_REG`, `LOAD_INDX_*`, `CALL_DL`, `INVAL_VTX_CACHE`, `LOAD_BP_REG` (`0x52` XFB copy tracking), and vertex primitives (`0x80..0xBF`) with dynamic VCD/VAT stride decoding, wired to `0xCC008000` WGP callbacks.
+3. **Stage 3D — Full Boot Bring-Up & Vulkan Frame Wiring (`--max-calls 80000`)**:
+   - Verify `fe_boot` advances past `VIGetRetraceCount` into `main()` / `GXInit` and observe `ViRetraces`, `WgpBytes`, and `GxStats`.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.

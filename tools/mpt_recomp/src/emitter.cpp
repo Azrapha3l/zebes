@@ -446,6 +446,9 @@ bool emit_instruction(std::ostringstream& out,
     if (insn.lk) {
       out << "    ctx.lr = " << hex32(addr + 4u) << ";\n";
       call_or_dispatch(target, false);
+    } else if (target == addr) {
+      out << "    if (disp) disp->halt_now(\"Guest infinite self-loop at 0x" << hex32_bare(addr) << "\");\n"
+          << "    return;\n";
     } else if (target >= fn.entry_addr && target < fn.end_addr) {
       out << "    goto L_" << hex32_bare(target) << ";\n";
     } else {
@@ -491,6 +494,15 @@ bool emit_instruction(std::ostringstream& out,
     if (insn.lk) {
       out << "      ctx.lr = " << hex32(addr + 4u) << ";\n";
       out << "      if (disp) disp->call(ctx.ctr & ~3u, ctx, mem);\n";
+    } else if (!fn.switch_targets.empty()) {
+      out << "      switch (ctx.ctr & ~3u) {\n";
+      for (std::uint32_t t : fn.switch_targets) {
+        out << "      case " << hex32(t) << ": goto L_" << hex32_bare(t) << ";\n";
+      }
+      out << "      default:\n";
+      out << "        if (disp) disp->call(ctx.ctr & ~3u, ctx, mem);\n";
+      out << "        return;\n";
+      out << "      }\n";
     } else {
       out << "      if (disp) disp->call(ctx.ctr & ~3u, ctx, mem);\n";
       out << "      return;\n";
@@ -545,7 +557,9 @@ bool emit_instruction(std::ostringstream& out,
     else out << "    " << rd << " = ppc_read_tbl(ctx);\n";
     return true;
   case PpcOp::Mfmsr: out << "    " << rd << " = ctx.msr;\n"; return true;
-  case PpcOp::Mtmsr: out << "    ctx.msr = " << rs << ";\n"; return true;
+  case PpcOp::Mtmsr:
+    out << "    ctx.msr = " << rs << "; if ((ctx.msr & 0x8000u) != 0u && disp) disp->check_interrupts(ctx, mem);\n";
+    return true;
   case PpcOp::Dcbz:
   case PpcOp::DcbzL:
     out << "    { const std::uint32_t ea = (" << ea_x(insn.ra, insn.rb) << ") & ~31u; std::uint8_t z[32]{}; mem.write_bytes(ea, z, 32); }\n";

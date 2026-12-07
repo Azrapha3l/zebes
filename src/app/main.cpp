@@ -145,6 +145,10 @@ int main(int argc, char** argv) {
   mpt::rt::PpcContext ppc_ctx;
 
   mmio.attach(mem);
+  dispatcher.set_irq_check_callback(
+      [&mmio](const mpt::rt::RuntimeDispatcher& disp, mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& m) {
+        mmio.dispatch_pending_irqs(disp, ctx, m);
+      });
 
   std::uint32_t mem1_arena_lo = 0x80800000u;
   std::uint32_t loaded_dol_entry = 0;
@@ -222,10 +226,11 @@ int main(int argc, char** argv) {
                 dispatcher.is_halted() ? "YES" : "NO",
                 dispatcher.halt_reason().c_str(),
                 dispatcher.missing_target_count());
-    std::printf("MmioReads=%llu MmioWrites=%llu WgpBytes=%llu UniqueMmioRegs=%zu\n",
+    std::printf("MmioReads=%llu MmioWrites=%llu WgpBytes=%llu IpcRequests=%llu UniqueMmioRegs=%zu\n",
                 static_cast<unsigned long long>(mstats.reads),
                 static_cast<unsigned long long>(mstats.writes),
                 static_cast<unsigned long long>(mstats.wgp_bytes),
+                static_cast<unsigned long long>(mstats.ipc_requests),
                 mstats.unique_registers);
     std::printf("FinalRegs: PC=0x%08X LR=0x%08X R1=0x%08X R2=0x%08X R13=0x%08X\n",
                 ppc_ctx.pc, ppc_ctx.lr, ppc_ctx.gpr[1], ppc_ctx.gpr[2], ppc_ctx.gpr[13]);

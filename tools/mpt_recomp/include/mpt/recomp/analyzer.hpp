@@ -48,6 +48,7 @@ struct FunctionInfo {
   std::string name;
   std::vector<std::uint32_t> internal_branch_targets;
   std::vector<std::uint32_t> direct_callees;
+  std::vector<std::uint32_t> switch_targets;
   std::vector<SwitchTableInfo> switch_tables;
   bool falls_through_to_next = false;
   bool has_indirect_branch = false;

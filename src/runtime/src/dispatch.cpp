@@ -22,6 +22,7 @@ void RuntimeDispatcher::clear() {
 
 void RuntimeDispatcher::reset_run_state() const {
   m_halted = false;
+  m_in_irq = false;
   m_halt_reason.clear();
   m_total_calls = 0;
   m_missing_targets.clear();
@@ -49,6 +50,20 @@ void RuntimeDispatcher::run(std::uint32_t entry_address,
   } catch (const GuestHaltException&) {
     // Clean unwind when call budget or HLE halt condition triggers.
   }
+}
+
+void RuntimeDispatcher::check_interrupts(PpcContext& ctx, mpt::mem::GuestMemory& mem) const {
+  if ((ctx.msr & 0x8000u) == 0u || m_halted || m_in_irq || !m_irq_cb) {
+    return;
+  }
+  m_in_irq = true;
+  try {
+    m_irq_cb(*this, ctx, mem);
+  } catch (...) {
+    m_in_irq = false;
+    throw;
+  }
+  m_in_irq = false;
 }
 
 std::vector<std::uint32_t> RuntimeDispatcher::recent_trace() const {
