@@ -1,0 +1,273 @@
+#include "test_harness.hpp"
+#include "mpt/disc/dol_image.hpp"
+#include "mpt/memory/endian.hpp"
+#include "mpt/memory/guest_memory.hpp"
+#include "mpt/recomp/analyzer.hpp"
+#include "mpt/recomp/emitter.hpp"
+#include "mpt/recomp/ppc_decode.hpp"
+#include "mpt/runtime/dispatch.hpp"
+#include "mpt/runtime/os_hle.hpp"
+#include "mpt/runtime/ppc_context.hpp"
+#include "mpt/runtime/ppc_helpers.hpp"
+
+#include <bit>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <vector>
+
+namespace {
+
+std::uint32_t gqr_pack(std::uint32_t ld_type,
+                       std::uint32_t ld_scale,
+                       std::uint32_t st_type,
+                       std::uint32_t st_scale) {
+  return ((ld_scale & 0x3Fu) << 24) | ((ld_type & 0x7u) << 16) |
+         ((st_scale & 0x3Fu) << 8) | (st_type & 0x7u);
+}
+
+void dummy_fn_a(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.gpr[3] = 0x1111u;
+}
+
+void dummy_fn_b(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.gpr[3] = 0x2222u;
+}
+
+void dummy_fn_hle(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.gpr[3] = 0x9999u;
+}
+
+} // namespace
+
+MPT_TEST(ppc_rotate_and_shift_helpers) {
+  mpt::rt::PpcContext ctx;
+
+  // rlwinm r3, r4, 4, 28, 31 -> extract top nibble rotated to low nibble bits 28..31
+  MPT_CHECK_EQ(mpt::rt::rlwinm(0xA0000000u, 4u, 28u, 31u), 0x0000000Au);
+  // rlwinm r3, r4, 8, 24, 27 -> extract top nibble rotated to bits 24..27
+  MPT_CHECK_EQ(mpt::rt::rlwinm(0xA0000000u, 8u, 24u, 27u), 0x000000A0u);
+  // wraparound mask (mb > me): bits 0..3 and 28..31 (0xF000000F)
+  MPT_CHECK_EQ(mpt::rt::rlwinm(0x12345678u, 0u, 28u, 3u), 0x10000008u);
+  // rlwimi
+  MPT_CHECK_EQ(mpt::rt::rlwimi(0x00FF0000u, 0x0000ABCDu, 8u, 16u, 23u), 0x00FFCD00u);
+
+  // sraw_u32 carry behavior
+  const std::uint32_t neg_even = mpt::rt::sraw_u32(ctx, static_cast<std::uint32_t>(-8), 2u);
+  MPT_CHECK_EQ(neg_even, static_cast<std::uint32_t>(-2));
+  MPT_CHECK(!mpt::rt::xer_ca(ctx));
+
+  const std::uint32_t neg_odd = mpt::rt::sraw_u32(ctx, static_cast<std::uint32_t>(-7), 2u);
+  MPT_CHECK_EQ(neg_odd, static_cast<std::uint32_t>(-2));
+  MPT_CHECK(mpt::rt::xer_ca(ctx));
+
+  const std::uint32_t neg_big = mpt::rt::sraw_u32(ctx, 0x80000000u, 40u);
+  MPT_CHECK_EQ(neg_big, 0xFFFFFFFFu);
+  MPT_CHECK(mpt::rt::xer_ca(ctx));
+
+  MPT_CHECK_EQ(mpt::rt::mulhw_u32(0x80000000u, 0x00000002u), 0xFFFFFFFFu);
+  MPT_CHECK_EQ(mpt::rt::mulhwu_u32(0x80000000u, 0x00000002u), 0x00000001u);
+  MPT_CHECK_EQ(mpt::rt::divw_u32(static_cast<std::uint32_t>(-20), 4u),
+               static_cast<std::uint32_t>(-5));
+  MPT_CHECK_EQ(mpt::rt::divw_u32(10u, 0u), 0u);
+  MPT_CHECK_EQ(mpt::rt::divwu_u32(20u, 0u), 0u);
+  MPT_CHECK_EQ(mpt::rt::cntlzw_u32(0u), 32u);
+  MPT_CHECK_EQ(mpt::rt::cntlzw_u32(0x00100000u), 11u);
+}
+
+MPT_TEST(ppc_cr_helpers) {
+  mpt::rt::PpcContext ctx;
+  ctx.xer = 0x80000000u; // SO=1 sticky
+
+  mpt::rt::cr_set_s32(ctx, 0u, -5, 10);
+  MPT_CHECK_EQ(mpt::rt::cr_get_field(ctx, 0u), 0x9u); // LT + SO
+
+  mpt::rt::cr_set_u32(ctx, 2u, 0xFFFFFFFFu, 1u);
+  MPT_CHECK_EQ(mpt::rt::cr_get_field(ctx, 2u), 0x5u); // GT + SO
+
+  mpt::rt::cr_set_f64(ctx, 1u, std::numeric_limits<double>::quiet_NaN(), 1.0);
+  MPT_CHECK_EQ(mpt::rt::cr_get_field(ctx, 1u), 0x1u); // Unordered
+
+  mpt::rt::cr_set_f64(ctx, 3u, -0.0, 0.0);
+  MPT_CHECK_EQ(mpt::rt::cr_get_field(ctx, 3u), 0x2u); // EQ
+}
+
+MPT_TEST(ppc_psq_quantize_roundtrips) {
+  mpt::rt::PpcContext ctx;
+  mpt::mem::GuestMemory mem;
+  const std::uint32_t addr = 0x80100000u;
+
+  // Type 0: F32 unscaled, W=0 pair
+  ctx.gqr[0] = gqr_pack(0u, 0u, 0u, 0u);
+  ctx.fpr[1].set_ps(3.5, -7.25);
+  mpt::rt::psq_store(ctx, mem, 1u, addr, false, 0u);
+  ctx.fpr[2].set_ps(0.0, 0.0);
+  mpt::rt::psq_load(ctx, mem, 2u, addr, false, 0u);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[2].ps0), 3.5f, 1e-6f);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[2].ps1), -7.25f, 1e-6f);
+
+  // Type 4: U8 with scale=+8 (stores v*256, loads u8*2^-8) + W=1
+  ctx.gqr[1] = gqr_pack(4u, 8u, 4u, 8u);
+  ctx.fpr[3].set_ps(0.5, 99.0);
+  mpt::rt::psq_store(ctx, mem, 3u, addr + 16u, true, 1u);
+  MPT_CHECK_EQ(mem.read_u8(addr + 16u), 128u);
+  mpt::rt::psq_load(ctx, mem, 4u, addr + 16u, true, 1u);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[4].ps0), 0.5f, 1e-6f);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[4].ps1), 1.0f, 1e-6f);
+
+  // Type 6: S8 unscaled, pair
+  ctx.gqr[2] = gqr_pack(6u, 0u, 6u, 0u);
+  ctx.fpr[5].set_ps(-42.0, 127.0);
+  mpt::rt::psq_store(ctx, mem, 5u, addr + 32u, false, 2u);
+  mpt::rt::psq_load(ctx, mem, 6u, addr + 32u, false, 2u);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[6].ps0), -42.0f, 1e-5f);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[6].ps1), 127.0f, 1e-5f);
+
+  // Type 5: U16 with negative scale=-2 (6-bit 0x3E -> store divides by 4, load multiplies by 4)
+  ctx.gqr[3] = gqr_pack(5u, 0x3Eu, 5u, 0x3Eu);
+  ctx.fpr[7].set_ps(400.0, 1024.0);
+  mpt::rt::psq_store(ctx, mem, 7u, addr + 48u, false, 3u);
+  MPT_CHECK_EQ(mem.read_u16(addr + 48u), 100u);
+  MPT_CHECK_EQ(mem.read_u16(addr + 50u), 256u);
+  mpt::rt::psq_load(ctx, mem, 8u, addr + 48u, false, 3u);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[8].ps0), 400.0f, 1e-4f);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[8].ps1), 1024.0f, 1e-4f);
+
+  // Type 7: S16 with scale=+7
+  ctx.gqr[4] = gqr_pack(7u, 7u, 7u, 7u);
+  ctx.fpr[9].set_ps(-12.5, 3.25);
+  mpt::rt::psq_store(ctx, mem, 9u, addr + 64u, false, 4u);
+  mpt::rt::psq_load(ctx, mem, 10u, addr + 64u, false, 4u);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[10].ps0), -12.5f, 1e-3f);
+  MPT_CHECK_NEAR(static_cast<float>(ctx.fpr[10].ps1), 3.25f, 1e-3f);
+}
+
+MPT_TEST(runtime_dispatcher_and_os_hle) {
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::mem::GuestMemory mem;
+  mpt::rt::PpcContext ctx;
+
+  const std::array<mpt::rt::GuestFunctionEntry, 2> table = {{
+      {0x80003100u, &dummy_fn_a},
+      {0x90001000u, &dummy_fn_b},
+  }};
+  disp.register_module_table(table);
+  MPT_CHECK_EQ(disp.registered_count(), 2u);
+
+  MPT_CHECK(disp.call(0x80003100u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0x1111u);
+  MPT_CHECK(disp.call(0x90001000u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0x2222u);
+  MPT_CHECK(!disp.call(0x80004000u, ctx, mem));
+
+  disp.register_hle_override(0x80003100u, &dummy_fn_hle);
+  MPT_CHECK(disp.call(0x80003100u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0x9999u);
+
+  mpt::rt::WiiOsRuntime os;
+  os.init_boot_memory(mem, "R3ME01", 0x80900000u, 0x90000800u);
+  os.init_context_defaults(ctx, 0x800060A4u, 0x817FFF00u);
+  MPT_CHECK_EQ(ctx.pc, 0x800060A4u);
+  MPT_CHECK_EQ(ctx.gpr[1], 0x817FFF00u);
+  MPT_CHECK_EQ(mem.read_u32(0x80000030u), 0x80900000u);
+  MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::read_guest_cstr(mem, 0x80000000u, 8), "R3ME01");
+
+  const std::uint32_t a1 = os.alloc_mem1_bump(17u, 32u);
+  const std::uint32_t a2 = os.alloc_mem1_bump(64u, 32u);
+  MPT_CHECK_EQ(a1, 0x80900000u);
+  MPT_CHECK_EQ(a2, 0x80900020u);
+}
+
+MPT_TEST(ppc_decoder_representative_insns) {
+  // addi r3, r4, -16 -> (14<<26)|(3<<21)|(4<<16)|0xFFF0
+  const auto addi = mpt::recomp::decode_ppc(0x3864FFF0u);
+  MPT_CHECK(addi.op == mpt::recomp::PpcOp::Addi);
+  MPT_CHECK_EQ(addi.rd, 3u);
+  MPT_CHECK_EQ(addi.ra, 4u);
+  MPT_CHECK_EQ(addi.simm, -16);
+
+  // blr -> 0x4E800020
+  const auto blr = mpt::recomp::decode_ppc(0x4E800020u);
+  MPT_CHECK(blr.op == mpt::recomp::PpcOp::Bclr);
+  MPT_CHECK_EQ(blr.bo, 20u);
+  MPT_CHECK(!blr.lk);
+
+  // bl +0x10 -> 0x48000011
+  const auto bl = mpt::recomp::decode_ppc(0x48000011u);
+  MPT_CHECK(bl.op == mpt::recomp::PpcOp::B);
+  MPT_CHECK(bl.lk);
+  MPT_CHECK_EQ(bl.li, 0x10);
+
+  // psq_l f2, 8(r4), w=1, i=0 -> 0xE0448008
+  const auto psql = mpt::recomp::decode_ppc(0xE0448008u);
+  MPT_CHECK(psql.op == mpt::recomp::PpcOp::PsqL);
+  MPT_CHECK_EQ(psql.rd, 2u);
+  MPT_CHECK_EQ(psql.ra, 4u);
+  MPT_CHECK(psql.ps_w);
+  MPT_CHECK_EQ(psql.ps_i, 0u);
+  MPT_CHECK_EQ(psql.simm, 8);
+
+  // ps_madd f0, f4, f3, f0 (0x100400FA from rs5fe_p 0x80390268: xo5=29)
+  const auto psmadd = mpt::recomp::decode_ppc(0x100400FAu);
+  MPT_CHECK(psmadd.op == mpt::recomp::PpcOp::PsMadd);
+
+  // ps_madds1 (0x1024085E from rs5fe_p 0x80390288: xo5=15)
+  const auto psmadds1 = mpt::recomp::decode_ppc(0x1024085Eu);
+  MPT_CHECK(psmadds1.op == mpt::recomp::PpcOp::PsMadds1);
+
+  // ps_mul (0x100400B2 from rs5fe_p 0x80390254: xo5=25)
+  const auto psmul = mpt::recomp::decode_ppc(0x100400B2u);
+  MPT_CHECK(psmul.op == mpt::recomp::PpcOp::PsMul);
+}
+
+MPT_TEST(recomp_analyze_and_emit_synthetic_dol) {
+  std::vector<std::uint8_t> dol_bytes(0x120, 0);
+  // text0: offset=0x100, addr=0x80003100, size=0x18 (6 words)
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x18u);
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u); // entry
+
+  // fn_80003100: mflr r0; stwu r1,-16(r1); bl +0x10 (to 0x80003110); addi r1,r1,16; mtlr r0; blr
+  // Wait: that's 6 instructions at 0x3100..0x3114; let's do 4 words + 2 words:
+  // 0x80003100: bl +0x10 (to 0x80003110) -> 0x48000011
+  // 0x80003104: addi r3, r3, 1 -> 0x38630001
+  // 0x80003108: blr -> 0x4E800020
+  // 0x8000310C: 0x00000000 (padding)
+  // 0x80003110: li r3, 41 -> 0x38600029
+  // 0x80003114: blr -> 0x4E800020
+  mpt::mem::write_be32(dol_bytes.data() + 0x100, 0x48000011u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x104, 0x38630001u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x108, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x10C, 0x00000000u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x110, 0x38600029u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x114, 0x4E800020u);
+
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  MPT_CHECK_EQ(analysis.census.total_words, 6u);
+  MPT_CHECK_EQ(analysis.census.unknown_words, 0u);
+  MPT_CHECK(analysis.find_function(0x80003100u) != nullptr);
+  MPT_CHECK(analysis.find_function(0x80003110u) != nullptr);
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "mpt_unit_recomp_emit";
+  std::filesystem::remove_all(tmp_dir);
+
+  mpt::recomp::EmitOptions opts;
+  opts.module_prefix = "unit_test_mod";
+  opts.output_dir = tmp_dir;
+  opts.functions_per_chunk = 16;
+
+  mpt::recomp::EmitStats stats;
+  MPT_CHECK(mpt::recomp::emit_cpp_module(analysis, opts, stats, &err));
+  MPT_CHECK_EQ(stats.emitted_functions, 2u);
+  MPT_CHECK_EQ(stats.fallback_insns, 0u);
+  MPT_CHECK(std::filesystem::exists(tmp_dir / "unit_test_mod_decls.hpp"));
+  MPT_CHECK(std::filesystem::exists(tmp_dir / "unit_test_mod_000.cpp"));
+  MPT_CHECK(std::filesystem::exists(tmp_dir / "unit_test_mod_table.cpp"));
+
+  std::filesystem::remove_all(tmp_dir);
+}

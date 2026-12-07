@@ -5,6 +5,7 @@ add_executable(mpt_tests
   test_disc.cpp
   test_diagnostics.cpp
   test_input.cpp
+  test_runtime_recomp.cpp
 )
 target_include_directories(mpt_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(mpt_tests PRIVATE
@@ -15,6 +16,8 @@ target_link_libraries(mpt_tests PRIVATE
   mpt_disc
   mpt_input
   mpt_gx
+  mpt_runtime
+  mpt_recomp_lib
 )
 mpt_set_warnings(mpt_tests)
 

@@ -1,0 +1,7 @@
+add_library(mpt_runtime STATIC
+  src/dispatch.cpp
+  src/os_hle.cpp
+)
+target_include_directories(mpt_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(mpt_runtime PUBLIC mpt_memory mpt_diagnostics mpt_platform)
+mpt_set_warnings(mpt_runtime)

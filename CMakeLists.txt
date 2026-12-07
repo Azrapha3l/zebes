@@ -57,6 +57,7 @@ add_subdirectory(src/platform)
 add_subdirectory(src/diagnostics)
 add_subdirectory(src/config)
 add_subdirectory(src/memory)
+add_subdirectory(src/runtime)
 add_subdirectory(src/disc)
 add_subdirectory(src/input)
 add_subdirectory(src/gfx/gx)
@@ -66,6 +67,7 @@ add_subdirectory(src/app)
 
 # Tools
 add_subdirectory(tools/mpt_inspect)
+add_subdirectory(tools/mpt_recomp)
 
 # Automated tests
 if(MPT_BUILD_TESTS AND BUILD_TESTING)
