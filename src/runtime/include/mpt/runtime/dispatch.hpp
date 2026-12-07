@@ -4,8 +4,11 @@
 #include "mpt/runtime/ppc_context.hpp"
 
 #include <cstdint>
+#include <exception>
 #include <span>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mpt::rt {
@@ -15,6 +18,12 @@ using GuestFn = void (*)(PpcContext& ctx, mpt::mem::GuestMemory& mem);
 struct GuestFunctionEntry {
   std::uint32_t guest_address = 0;
   GuestFn fn = nullptr;
+};
+
+struct GuestHaltException final : std::exception {
+  std::string reason;
+  explicit GuestHaltException(std::string r) : reason(std::move(r)) {}
+  const char* what() const noexcept override { return reason.c_str(); }
 };
 
 class RuntimeDispatcher {
@@ -32,7 +41,19 @@ public:
 
   GuestFn resolve(std::uint32_t guest_address) const noexcept;
   bool call(std::uint32_t guest_address, PpcContext& ctx, mpt::mem::GuestMemory& mem) const;
+  void run(std::uint32_t entry_address, PpcContext& ctx, mpt::mem::GuestMemory& mem) const;
 
+  void set_call_budget(std::uint64_t max_calls) noexcept { m_call_budget = max_calls; }
+  void set_trace_enabled(bool enabled) noexcept { m_trace_enabled = enabled; }
+  void request_halt(std::string reason) const;
+  [[noreturn]] void halt_now(std::string reason) const;
+  void reset_run_state() const;
+
+  bool is_halted() const noexcept { return m_halted; }
+  const std::string& halt_reason() const noexcept { return m_halt_reason; }
+  std::uint64_t total_calls() const noexcept { return m_total_calls; }
+  std::size_t missing_target_count() const noexcept { return m_missing_targets.size(); }
+  std::vector<std::uint32_t> recent_trace() const;
   std::size_t registered_count() const noexcept { return m_count; }
 
 private:
@@ -40,6 +61,15 @@ private:
   std::unordered_map<std::uint32_t, GuestFn> m_ext_table;
   std::unordered_map<std::uint32_t, GuestFn> m_hle_overrides;
   std::size_t m_count = 0;
+
+  std::uint64_t m_call_budget = 0;
+  bool m_trace_enabled = false;
+  mutable bool m_halted = false;
+  mutable std::string m_halt_reason;
+  mutable std::uint64_t m_total_calls = 0;
+  mutable std::unordered_set<std::uint32_t> m_missing_targets;
+  mutable std::vector<std::uint32_t> m_trace_ring;
+  mutable std::size_t m_trace_cursor = 0;
 };
 
 } // namespace mpt::rt

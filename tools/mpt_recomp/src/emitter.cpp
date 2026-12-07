@@ -84,7 +84,8 @@ bool emit_instruction(std::ostringstream& out,
 
   auto call_or_dispatch = [&](std::uint32_t target, bool tail_call) {
     if (emitted_set.contains(target) && analysis.find_function(target) != nullptr) {
-      out << "    fn_" << hex32_bare(target) << "(ctx, mem);\n";
+      out << "    if (disp) disp->call(" << hex32(target) << ", ctx, mem); else fn_"
+          << hex32_bare(target) << "(ctx, mem);\n";
     } else {
       out << "    if (disp) disp->call(" << hex32(target) << ", ctx, mem);\n";
     }
@@ -540,8 +541,8 @@ bool emit_instruction(std::ostringstream& out,
     else out << "    /* mtspr " << insn.spr << " */;\n";
     return true;
   case PpcOp::Mftb:
-    if (insn.spr == 269) out << "    " << rd << " = ctx.tbu;\n";
-    else out << "    " << rd << " = ctx.tbl;\n";
+    if (insn.spr == 269) out << "    " << rd << " = ppc_read_tbu(ctx);\n";
+    else out << "    " << rd << " = ppc_read_tbl(ctx);\n";
     return true;
   case PpcOp::Mfmsr: out << "    " << rd << " = ctx.msr;\n"; return true;
   case PpcOp::Mtmsr: out << "    ctx.msr = " << rs << ";\n"; return true;

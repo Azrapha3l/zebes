@@ -332,4 +332,17 @@ inline void psq_store(PpcContext& ctx,
   }
 }
 
+inline std::uint32_t ppc_read_tbl(PpcContext& ctx) noexcept {
+  const std::uint64_t tb =
+      ((static_cast<std::uint64_t>(ctx.tbu) << 32) | static_cast<std::uint64_t>(ctx.tbl)) + 64ULL;
+  ctx.tbl = static_cast<std::uint32_t>(tb & 0xFFFFFFFFULL);
+  ctx.tbu = static_cast<std::uint32_t>(tb >> 32);
+  return ctx.tbl;
+}
+
+inline std::uint32_t ppc_read_tbu(PpcContext& ctx) noexcept {
+  (void)ppc_read_tbl(ctx);
+  return ctx.tbu;
+}
+
 } // namespace mpt::rt

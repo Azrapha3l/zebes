@@ -507,6 +507,13 @@ int cmd_code(const std::filesystem::path& data_dir,
 
     const auto mod_gen_dir = gamebuild_dir / mod->id;
     std::filesystem::create_directories(mod_gen_dir, ec);
+    // Remove stale generated chunks so shrinking chunk counts never leave duplicate symbols behind.
+    for (const auto& old_ent : std::filesystem::directory_iterator(mod_gen_dir, ec)) {
+      if (old_ent.is_regular_file() &&
+          (old_ent.path().extension() == ".cpp" || old_ent.path().extension() == ".hpp")) {
+        std::filesystem::remove(old_ent.path(), ec);
+      }
+    }
 
     mpt::proto::emit_progress(
         static_cast<double>(ti) / static_cast<double>(targets.size()),
@@ -613,9 +620,10 @@ int cmd_code(const std::filesystem::path& data_dir,
             read_text_file(stamp) != cur_stamp) {
           std::vector<std::string> cargs = cxx_cmd;
           cargs.push_back("-std=c++23");
-          cargs.push_back("-O2");
+          cargs.push_back("-O1");
           cargs.push_back("-Wall");
           cargs.push_back("-Wextra");
+          cargs.push_back("-Wno-unused-label");
           cargs.push_back("-fno-strict-aliasing");
           cargs.push_back(inc_flag);
           cargs.push_back("-I" + mod_gen_dir.string());

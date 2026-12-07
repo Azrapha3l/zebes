@@ -3,6 +3,7 @@
 #include "mpt/config/config.hpp"
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/diagnostics/log.hpp"
+#include "mpt/disc/dol_image.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/input/input_manager.hpp"
 #include "mpt/memory/guest_memory.hpp"
@@ -10,14 +11,20 @@
 #include "mpt/runtime/dispatch.hpp"
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
+#include "mpt/runtime/sdk_hle.hpp"
+#include "mpt/runtime/wii_mmio.hpp"
 #include "mpt/ui/config_menu.hpp"
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <vector>
 
 #ifndef MPT_GAMELIB_ID
 #define MPT_GAMELIB_ID "dev"
@@ -36,8 +43,11 @@ struct CliOptions {
   bool verbose = false;
   bool vk_validation = false;
   bool smoke_test = false;
+  bool boot_test = false;
+  bool trace_calls = false;
   bool version = false;
   int smoke_frames = 8;
+  std::uint64_t max_calls = 50000;
   std::filesystem::path data_dir;
   std::string game_module = "fe";
 };
@@ -53,8 +63,14 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.vk_validation = true;
     } else if (std::strcmp(argv[i], "--smoke-test") == 0) {
       opts.smoke_test = true;
+    } else if (std::strcmp(argv[i], "--boot-test") == 0) {
+      opts.boot_test = true;
+    } else if (std::strcmp(argv[i], "--trace-calls") == 0) {
+      opts.trace_calls = true;
     } else if (std::strcmp(argv[i], "--version") == 0) {
       opts.version = true;
+    } else if (std::strcmp(argv[i], "--max-calls") == 0 && i + 1 < argc) {
+      opts.max_calls = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
       opts.data_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--game") == 0 && i + 1 < argc) {
@@ -62,6 +78,10 @@ CliOptions parse_cli(int argc, char** argv) {
     }
   }
   return opts;
+}
+
+std::string dol_filename_for_module(std::string_view mod) {
+  return "rs5" + std::string(mod) + "_p.dol";
 }
 
 std::string game_module_filename(std::string_view mod) {
@@ -84,7 +104,7 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  if (cli.console || cli.smoke_test) {
+  if (cli.console || cli.smoke_test || cli.boot_test) {
     mpt::platform::attach_or_open_console();
   }
 
@@ -110,18 +130,50 @@ int main(int argc, char** argv) {
   mpt::diag::init_logging(
       log_path,
       static_cast<mpt::diag::LogLevel>(cfg.log_level),
-      cli.console || cli.smoke_test);
+      cli.console || cli.smoke_test || cli.boot_test);
 
   MPT_LOG_INFO(mpt::diag::LogCategory::Core,
                "Metroid Prime Trilogy Native Runtime {} (gamebuild={}, gamelib={}) starting...",
                MPT_VERSION, MPT_GAMEBUILD_ID, MPT_GAMELIB_ID);
 
-  // Initialize guest memory, dispatcher, and attempt to load the recompiled game module DLL.
+  // Initialize guest memory, MMIO, dispatcher, and attempt to load the recompiled game module DLL.
   mpt::mem::GuestMemory mem;
   mpt::rt::RuntimeDispatcher dispatcher;
   mpt::rt::WiiOsRuntime os_runtime;
+  mpt::rt::WiiHardwareMmio mmio;
+  mpt::rt::SdkHleManager sdk_hle;
   mpt::rt::PpcContext ppc_ctx;
-  os_runtime.init_boot_memory(mem, "R3ME01");
+
+  mmio.attach(mem);
+
+  std::uint32_t mem1_arena_lo = 0x80800000u;
+  std::uint32_t loaded_dol_entry = 0;
+  const std::filesystem::path dol_path =
+      data_dir / "extracted" / dol_filename_for_module(cli.game_module);
+  if (std::filesystem::exists(dol_path)) {
+    std::ifstream df(dol_path, std::ios::binary | std::ios::ate);
+    if (df.is_open()) {
+      const auto dsz = static_cast<std::size_t>(df.tellg());
+      df.seekg(0);
+      std::vector<std::uint8_t> dbytes(dsz);
+      df.read(reinterpret_cast<char*>(dbytes.data()), static_cast<std::streamsize>(dsz));
+      mpt::disc::DolImage dol;
+      std::string derr;
+      if (dol.parse(dbytes, &derr) && dol.load_into(mem, dbytes, &derr)) {
+        loaded_dol_entry = dol.entry_point();
+        const std::uint32_t bss_end = (dol.bss_address() + dol.bss_size() + 31u) & ~31u;
+        mem1_arena_lo = std::max<std::uint32_t>(bss_end, 0x80640000u);
+        MPT_LOG_INFO(mpt::diag::LogCategory::Disc,
+                     "Loaded DOL '{}' into GuestMemory (entry=0x{:08X}, arena_lo=0x{:08X})",
+                     dol_path.filename().string(), loaded_dol_entry, mem1_arena_lo);
+      } else {
+        MPT_LOG_ERROR(mpt::diag::LogCategory::Disc,
+                      "Failed to load DOL '{}': {}", dol_path.string(), derr);
+      }
+    }
+  }
+
+  os_runtime.init_boot_memory(mem, "R3ME01", mem1_arena_lo);
 
   mpt::app::LoadedGameModule game_mod;
   const std::filesystem::path module_path =
@@ -135,11 +187,56 @@ int main(int argc, char** argv) {
       mpt::diag::shutdown_logging();
       return 20;
     }
-    os_runtime.init_context_defaults(ppc_ctx, game_mod.tables()->dol_entry_point);
+    const std::uint32_t entry =
+        loaded_dol_entry != 0u ? loaded_dol_entry : game_mod.tables()->dol_entry_point;
+    os_runtime.init_context_defaults(ppc_ctx, entry);
   } else {
     MPT_LOG_WARN(mpt::diag::LogCategory::Core,
                  "Game module '{}' not found; starting Visor shell only.",
                  module_path.string());
+  }
+
+  if (cli.boot_test) {
+    if (!game_mod.is_loaded() || loaded_dol_entry == 0u) {
+      MPT_LOG_FATAL(mpt::diag::LogCategory::OS,
+                    "Boot test requires both DOL '{}' and module '{}'.",
+                    dol_path.string(), module_path.string());
+      mpt::diag::shutdown_logging();
+      return 1;
+    }
+    sdk_hle.scan_and_install(mem, dispatcher, os_runtime);
+    dispatcher.reset_run_state();
+    dispatcher.set_call_budget(cli.max_calls);
+    dispatcher.set_trace_enabled(cli.trace_calls);
+
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+                 "Starting guest boot bring-up at 0x{:08X} (max_calls={})...",
+                 loaded_dol_entry, cli.max_calls);
+    dispatcher.run(loaded_dol_entry, ppc_ctx, mem);
+
+    const auto mstats = mmio.stats();
+    const auto trace = dispatcher.recent_trace();
+    std::printf("\n=== MPT Boot Bring-Up Report ===\n");
+    std::printf("TotalCalls=%llu Halted=%s HaltReason='%s' MissingTargets=%zu\n",
+                static_cast<unsigned long long>(dispatcher.total_calls()),
+                dispatcher.is_halted() ? "YES" : "NO",
+                dispatcher.halt_reason().c_str(),
+                dispatcher.missing_target_count());
+    std::printf("MmioReads=%llu MmioWrites=%llu WgpBytes=%llu UniqueMmioRegs=%zu\n",
+                static_cast<unsigned long long>(mstats.reads),
+                static_cast<unsigned long long>(mstats.writes),
+                static_cast<unsigned long long>(mstats.wgp_bytes),
+                mstats.unique_registers);
+    std::printf("FinalRegs: PC=0x%08X LR=0x%08X R1=0x%08X R2=0x%08X R13=0x%08X\n",
+                ppc_ctx.pc, ppc_ctx.lr, ppc_ctx.gpr[1], ppc_ctx.gpr[2], ppc_ctx.gpr[13]);
+    std::printf("LastCalls (%zu):", trace.size());
+    for (std::uint32_t addr : trace) {
+      std::printf(" 0x%08X", addr);
+    }
+    std::printf("\n");
+    game_mod.unload();
+    mpt::diag::shutdown_logging();
+    return 0;
   }
 
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {

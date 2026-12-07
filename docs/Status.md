@@ -3,10 +3,26 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-07 (Stage 3A Complete — TriRod-Style Launcher, Builder, ShaderPrep & Link-Kit Architecture)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3A Verified)
+**Last Updated**: 2026-12-07 (Stage 3B Complete — Live `rs5fe_p.dol` Full-Binary Boot Bring-Up & Wii Hardware MMIO)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3B Verified)
 
 ## 1. Completed Work (Verified)
+
+### Stage 3B — Live `rs5fe_p.dol` Full-Binary Boot Bring-Up & Wii Hardware MMIO
+- **Full-Binary Static Recompilation Fixes (`tools/mpt_recomp/`, `tools/mpt_build/`)**:
+  - Fixed Pass 2 `.data` pointer function heuristic (`is_function_return_or_pad` in `analyzer.cpp`) so switch jump tables following `bctr` do not split functions (`rs5fe_p.dol`: `21,861` -> `19,670` clean functions across `40` C++23 chunks, `14` fallback words).
+  - Updated `emitter.cpp` (`call_or_dispatch`) to route all calls through `disp->call(...)` when `disp != nullptr` (enabling runtime call budgets, tracing, and HLE interception), and wired `PpcOp::Mftb` to `ppc_read_tbl`/`ppc_read_tbu` (`ppc_helpers.hpp`).
+  - Updated `mpt-build code` (`tools/mpt_build/main.cpp`) to compile generated chunks with `-O1 -Wall -Wextra -Wno-unused-label -fno-strict-aliasing`, clean stale `.cpp`/`.hpp` files before re-emission, and stage `MetroidPrimeTrilogy.exe` inside `<gamebuild>/.stage/` so `--out-implib` embeds `MetroidPrimeTrilogy.exe`.
+- **Execution Engine & MMIO Hardware Layer (`src/runtime/`, `src/memory/`)**:
+  - Extended `RuntimeDispatcher` (`dispatch.hpp/.cpp`) with O(1) MEM1 fast-path resolution, `GuestHaltException` clean unwind via `run()`, `halt_now()`, `request_halt()`, `reset_run_state()`, `set_call_budget()`, `set_trace_enabled()`, and a 32-entry `recent_trace()` ring buffer.
+  - Added 64-bit MMIO forwarding in `GuestMemory::write_u64` (split into hi/lo big-endian 32-bit writes for WGP `0xCC008000`).
+  - Implemented `WiiHardwareMmio` (`wii_mmio.hpp/.cpp`) covering `0xCC000000..0xCC00FFFF` (Flipper) and `0xCD000000..0xCD8FFFFF` (Hollywood IPC/EXI/SI/AI/DI): `VI_VCOUNT` advancing (`0xCC00202C`), `PI_CHIPID` (`0x246500B1`), Flipper + Hollywood EXI `TSTART` auto-clear (`0xCC00680C/20/34` & `0xCD00680C/20/34`), DSP mailbox boot state machine (`0xCC005020` -> `0xCC005004 = 0x8071FEEDu`), `IPC_PPCCTRL` (`0xCD000004`), `HW_VERSION` (`0xCD800064 = 0x21`), and WGP (`0xCC008000..0F`) callback/byte tracking.
+  - Implemented `SdkHleManager` (`sdk_hle.hpp/.cpp`) scanning MEM1 for `<< RVL_SDK - ...` signatures + `lis+addi/ori` xrefs (found 15 SDK module strings and 6 init candidates in `rs5fe_p.dol`: `NANDInit @ 0x804B9BE0`, `WPADInit @ 0x804A4720`, `VIInit @ 0x8049FFB0`, `OSInit @ 0x8048C11C`, `GXInit @ 0x8047D9D0`, `DSPInit @ 0x80471BE0`), virtual IOS FD table, and `format_guest_printf`.
+  - Added `--boot-test`, `--max-calls <N>`, and `--trace-calls` to `src/app/main.cpp`.
+- **Verification**:
+  - `mpt-build.exe code --data C:\Projects\MPT\extracted\fe_boot --target fe` emitted `19,670` functions across `40` chunks and compiled/linked `MetroidPrimeTrilogy.exe` + `extracted/mpt_fe.dll` with zero errors.
+  - Live run `MetroidPrimeTrilogy.exe --data C:\Projects\MPT\extracted\fe_boot --game fe --boot-test --max-calls 6200` exited cleanly (`TotalCalls=6201 Halted=YES HaltReason='Call budget reached (6200)' MissingTargets=61 MmioReads=55 MmioWrites=96 WgpBytes=0 UniqueMmioRegs=53`, `FinalRegs: PC=0x800060A4 LR=0x80492730 R1=0x8063B1A0 R2=0x80628580 R13=0x80622220`) — completing `__start`, `__init_hardware`, `__init_data`, `OSInit()`, `__init_cpp` constructors, and entering game initialization (`0x8047EDFC`/`0x80480394`/`0x804926E0`).
+  - Debug & Release full builds clean (0 warnings, 0 errors); `ctest --output-on-failure` and `mpt_tests.exe` passed `26 passed, 0 failed` in both Debug and Release; confirmed `MetroidPrimeTrilogy.exe` does **not** exist in either CMake build directory.
 
 ### Stage 3A — Launcher / Preparer / Link-Kit Split (CMake Never Builds Game EXE)
 - **Strict Build Separation (`src/app/`, `cmake/StageLinkKit.cmake`, `AGENTS.md`)**:
@@ -82,15 +98,14 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Immediate Stage (Stage 3B — Boot `rs5fe_p.dol` & Core Revolution OS / DVD / IOS HLE)
+## 2. Next Immediate Stage (Stage 3C — Function/Switch Recovery & Revolution OS/IOS/DVD HLE)
 
-**Target**: Build full `fe` module (`mpt_fe.dll` without `--poc-subset`) through `MPT-Launcher` / `mpt-build`, and step execution into `rs5fe_p.dol`'s `__start` -> `main` path inside `MetroidPrimeTrilogy.exe`.
+**Target**: Eliminate missing `.ctors`/switch-table targets in `rs5fe_p.dol` and advance execution past the post-6200 initialization wait loop into `DVD`/`IOS` IPC/`VIWaitForRetrace` and the first GX FIFO writes.
 
-1. **Stage 3B — Core Revolution OS / SDK HLE**:
-   - Build full `mpt_fe.dll` via `mpt-build code` and add an optional `--boot-fe` / `--trace-calls` bring-up path in `src/app/main.cpp` to invoke `fn_800060A4`.
-   - Identify SDK OS functions in `rs5fe_p.dol` (`OSInit`, `OSArena`, `OSAlloc`, `OSThread`, `OSMutex`, `OSAlarm`, `OSTime`/`OSGetTime`, `OSInterrupt`, `OSSetErrorHandler`, `DC*`/`IC*`, `OSReport`, `SCInit`) and implement `MPT_WEAK_FUNC` / `RuntimeDispatcher::register_hle_override` hooks.
-2. **Stage 3C — `DVD`, `IOS` IPC (`/dev/fs`, `/dev/es`, `/dev/stm`, `/dev/usb/hid`), and `RSO` Dynamic Loading**:
-   - Wire `DVDInit`/`DVDReadPrio` to `WiiFst` + `RvzReader` streaming `Metroid Prime Trilogy (USA).rvz`, plus `RsoImage` runtime relocation + `RSOLink`.
+1. **Stage 3C — Complete Function & `bctr` Switch-Table Discovery (`tools/mpt_recomp/`)**:
+   - Recover `.ctors` tail-call targets (`.data` pointers preceded by `b <known_fn>`) and intra-function `bctr` jump tables (`switch (ctx.ctr)` in `emitter.cpp`) to drop `MissingTargets` down from `61`.
+2. **Stage 3C — Revolution OS / `IOS` IPC / `DVD` / `VI` HLE (`src/runtime/`)**:
+   - Trace execution past call `6200` (`0x804926E0` wait loop) and implement generic `SdkHleManager` + Hollywood IPC (`/dev/fs`, `/dev/es`, `/dev/di`, `/dev/stm/*`) + `OSReport`/`VIWaitForRetrace`/`DVD`/`OSThread` support as driven by observed guest instructions.
 3. **Stage 3D — GX FIFO (`0xCC008000`) -> Vulkan 1.3 Initial Frame**:
    - Wire CPU Write Gather Pipe FIFO writes (`GX*`) into `mpt_gx` -> `mpt_vk` swapchain presentation alongside the F1 Visor overlay, plus `AI`/`DSP` and `WPAD`/`PAD`.
 

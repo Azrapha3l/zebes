@@ -10,6 +10,16 @@
 namespace mpt::recomp {
 namespace {
 
+bool is_function_return_or_pad(const PpcInsn& insn) noexcept {
+  if (insn.op == PpcOp::ZeroPadding || insn.op == PpcOp::Rfi) {
+    return true;
+  }
+  if (insn.op == PpcOp::Bclr && !insn.lk && (insn.bo & 0x14u) == 0x14u) {
+    return true; // blr
+  }
+  return false;
+}
+
 bool is_unconditional_terminator(const PpcInsn& insn) noexcept {
   if (insn.op == PpcOp::B && !insn.lk) {
     return true;
@@ -213,9 +223,9 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
         if (const auto w = res.read_word(ptr)) {
           const PpcInsn insn = decode_ppc(*w);
           if (insn.op != PpcOp::Unknown && insn.op != PpcOp::ZeroPadding) {
-            // Check if ptr looks like a function entry (preceded by terminator/zero or already at section start)
+            // Only treat .data pointer as a function entry if preceded by padding/blr (not bctr switch dispatch).
             const auto prev_w = res.read_word(ptr - 4u);
-            if (!prev_w || *prev_w == 0u || is_unconditional_terminator(decode_ppc(*prev_w))) {
+            if (!prev_w || *prev_w == 0u || is_function_return_or_pad(decode_ppc(*prev_w))) {
               func_starts.insert(ptr);
             }
           }

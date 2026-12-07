@@ -215,6 +215,13 @@ void GuestMemory::write_u64(std::uint32_t addr, std::uint64_t value) noexcept {
     write_be64(p, value);
     return;
   }
+  if (is_mmio_address(addr)) {
+    if (const auto* h = find_mmio(addr); h && h->write_fn) {
+      h->write_fn(addr, 4, static_cast<std::uint32_t>(value >> 32));
+      h->write_fn(addr + 4u, 4, static_cast<std::uint32_t>(value & 0xFFFFFFFFULL));
+      return;
+    }
+  }
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "write_u64_unmapped", addr, "Unmapped write_u64 at 0x{:08X}", addr);
 }

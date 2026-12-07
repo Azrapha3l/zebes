@@ -9,6 +9,8 @@
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 #include "mpt/runtime/ppc_helpers.hpp"
+#include "mpt/runtime/sdk_hle.hpp"
+#include "mpt/runtime/wii_mmio.hpp"
 
 #include <bit>
 #include <cstdint>
@@ -270,4 +272,113 @@ MPT_TEST(recomp_analyze_and_emit_synthetic_dol) {
   MPT_CHECK(std::filesystem::exists(tmp_dir / "unit_test_mod_table.cpp"));
 
   std::filesystem::remove_all(tmp_dir);
+}
+
+MPT_TEST(ppc_timebase_advances) {
+  mpt::rt::PpcContext ctx{};
+  MPT_CHECK_EQ(mpt::rt::ppc_read_tbl(ctx), 64u);
+  MPT_CHECK_EQ(mpt::rt::ppc_read_tbl(ctx), 128u);
+
+  ctx.tbl = 0xFFFFFFE0u;
+  ctx.tbu = 1u;
+  MPT_CHECK_EQ(mpt::rt::ppc_read_tbu(ctx), 2u);
+  MPT_CHECK_EQ(ctx.tbl, 0x00000020u);
+}
+
+namespace {
+mpt::rt::RuntimeDispatcher* g_budget_test_disp = nullptr;
+
+void test_loop_guest_fn(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  g_budget_test_disp->call(0x80004000u, ctx, mem);
+}
+
+void test_halt_guest_fn(mpt::rt::PpcContext&, mpt::mem::GuestMemory&) {
+  g_budget_test_disp->halt_now("custom_stop");
+}
+} // namespace
+
+MPT_TEST(runtime_dispatcher_budget_halt_and_trace) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::PpcContext ctx{};
+  g_budget_test_disp = &disp;
+
+  disp.register_function(0x80004000u, &test_loop_guest_fn);
+  disp.set_call_budget(5u);
+  disp.set_trace_enabled(true);
+  disp.reset_run_state();
+
+  disp.run(0x80004000u, ctx, mem);
+  MPT_CHECK(disp.is_halted());
+  MPT_CHECK_EQ(disp.total_calls(), 6u);
+  const auto trace = disp.recent_trace();
+  MPT_CHECK(!trace.empty());
+  MPT_CHECK_EQ(trace.front(), 0x80004000u);
+
+  disp.set_call_budget(0u);
+  disp.register_hle_override(0x80004010u, &test_halt_guest_fn);
+  disp.reset_run_state();
+  disp.run(0x80004010u, ctx, mem);
+  MPT_CHECK(disp.is_halted());
+  MPT_CHECK_EQ(disp.halt_reason(), std::string("custom_stop"));
+
+  g_budget_test_disp = nullptr;
+}
+
+MPT_TEST(wii_hardware_mmio_registers_and_wgp) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> wgp_writes;
+  mmio.set_wgp_callback([&](std::uint32_t size, std::uint32_t value) {
+    wgp_writes.emplace_back(size, value);
+  });
+  mmio.attach(mem);
+
+  MPT_CHECK_EQ(mem.read_u32(0xCC00302Cu), 0x246500B1u);
+  MPT_CHECK_EQ(mem.read_u32(0xCD800064u), 0x21u);
+
+  const std::uint32_t v0 = mem.read_u32(0xCC00202Cu) >> 16;
+  const std::uint32_t v1 = mem.read_u32(0xCC00202Cu) >> 16;
+  MPT_CHECK_EQ(v1, v0 + 1u);
+
+  mem.write_u32(0xCD00680Cu, 0x00000031u);
+  MPT_CHECK_EQ(mem.read_u32(0xCD00680Cu), 0x00000030u);
+
+  mem.write_u32(0xCC005020u, 0x20u);
+  MPT_CHECK_EQ(mem.read_u32(0xCC005004u), 0x8071FEEDu);
+  mem.write_u16(0xCC005000u, 0u);
+  MPT_CHECK_EQ(mem.read_u32(0xCC005004u), 0u);
+
+  mem.write_u64(0xCC008000u, 0x1122334455667788ull);
+  MPT_CHECK_EQ(wgp_writes.size(), 2u);
+  MPT_CHECK_EQ(wgp_writes[0].first, 4u);
+  MPT_CHECK_EQ(wgp_writes[0].second, 0x11223344u);
+  MPT_CHECK_EQ(wgp_writes[1].first, 4u);
+  MPT_CHECK_EQ(wgp_writes[1].second, 0x55667788u);
+  MPT_CHECK_EQ(mmio.stats().wgp_bytes, 8u);
+}
+
+MPT_TEST(sdk_hle_printf_and_ios_fds) {
+  mpt::rt::SdkHleManager sdk;
+  const std::int32_t fd = sdk.ios_open("/dev/fs");
+  MPT_CHECK_EQ(fd, 1);
+  MPT_CHECK_EQ(sdk.ios_fd_path(fd), std::string_view("/dev/fs"));
+  MPT_CHECK_EQ(sdk.ios_close(fd), 0);
+  MPT_CHECK_EQ(sdk.ios_close(fd), -4);
+
+  mpt::mem::GuestMemory mem;
+  mpt::rt::PpcContext ctx{};
+  const std::uint32_t fmt_addr = 0x80100000u;
+  const std::uint32_t name_addr = 0x80100100u;
+  const char fmt[] = "%s=%d (0x%04X)";
+  const char name[] = "IOS";
+  mem.write_bytes(fmt_addr, fmt, sizeof(fmt));
+  mem.write_bytes(name_addr, name, sizeof(name));
+
+  ctx.gpr[4] = name_addr;
+  ctx.gpr[5] = static_cast<std::uint32_t>(-42);
+  ctx.gpr[6] = 0x00ABu;
+
+  const std::string formatted = mpt::rt::SdkHleManager::format_guest_printf(ctx, mem, fmt_addr, 4u);
+  MPT_CHECK_EQ(formatted, std::string("IOS=-42 (0x00AB)"));
 }

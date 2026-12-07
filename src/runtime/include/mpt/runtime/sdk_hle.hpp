@@ -1,0 +1,44 @@
+#pragma once
+
+#include "mpt/memory/guest_memory.hpp"
+#include "mpt/runtime/dispatch.hpp"
+#include "mpt/runtime/os_hle.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace mpt::rt {
+
+struct SdkDiscoverySummary {
+  std::vector<std::string> sdk_version_strings;
+  std::unordered_map<std::string, std::uint32_t> symbols;
+};
+
+class SdkHleManager {
+public:
+  SdkDiscoverySummary scan_and_install(const mpt::mem::GuestMemory& mem,
+                                       RuntimeDispatcher& disp,
+                                       WiiOsRuntime& os);
+
+  const SdkDiscoverySummary& summary() const noexcept { return m_summary; }
+
+  // Virtual IOS descriptor table for /dev/fs, /dev/es, /dev/di, /dev/stm/*, /dev/usb/*
+  std::int32_t ios_open(std::string_view path);
+  std::int32_t ios_close(std::int32_t fd);
+  std::string_view ios_fd_path(std::int32_t fd) const noexcept;
+
+  // Formats PowerPC SysV varargs printf string from guest registers + optional stack slots.
+  static std::string format_guest_printf(const PpcContext& ctx,
+                                         const mpt::mem::GuestMemory& mem,
+                                         std::uint32_t fmt_addr,
+                                         std::uint32_t first_arg_gpr = 4u);
+
+private:
+  SdkDiscoverySummary m_summary;
+  std::unordered_map<std::int32_t, std::string> m_ios_fds;
+  std::int32_t m_next_fd = 1;
+};
+
+} // namespace mpt::rt
