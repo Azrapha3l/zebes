@@ -50,8 +50,10 @@ void WiiHardwareMmio::reset() {
   m_writes = 0;
   m_wgp_bytes = 0;
   m_ipc_requests = 0;
+  m_vi_retraces = 0;
   m_vi_halfline = 0;
   m_vi_hcount = 0;
+  m_vi_read_div = 0;
 
   // Retail Wii Hollywood revision & defaults
   m_regs[0xCC00302Cu] = 0x246500B1u; // PI_CHIPID (RVL)
@@ -91,7 +93,23 @@ void WiiHardwareMmio::attach(mpt::mem::GuestMemory& mem) {
 }
 
 MmioStats WiiHardwareMmio::stats() const noexcept {
-  return MmioStats{m_reads, m_writes, m_wgp_bytes, m_ipc_requests, m_regs.size()};
+  return MmioStats{m_reads, m_writes, m_wgp_bytes, m_ipc_requests, m_vi_retraces, m_regs.size()};
+}
+
+void WiiHardwareMmio::trigger_vi_retrace_irq() {
+  constexpr std::uint32_t kViDiAddrs[4] = {0xCC002030u, 0xCC002034u, 0xCC002038u, 0xCC00203Cu};
+  bool fired = false;
+  for (std::uint32_t reg_addr : kViDiAddrs) {
+    auto it = m_regs.find(reg_addr);
+    if (it != m_regs.end() && (it->second & 0x10000000u) != 0u) {
+      it->second |= 0x80000000u; // VI_DI active interrupt bit (15 in big-endian u16)
+      fired = true;
+    }
+  }
+  if (fired) {
+    ++m_vi_retraces;
+    m_pending_irqs |= (1u << 24);
+  }
 }
 
 void WiiHardwareMmio::dispatch_pending_irqs(const RuntimeDispatcher& disp,
@@ -245,8 +263,12 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
 std::uint32_t WiiHardwareMmio::compute_word_read(std::uint32_t aligned_addr) {
   switch (aligned_addr) {
   case 0xCC00202Cu: { // VI_VCOUNT (upper 16) + VI_HCOUNT (lower 16)
-    m_vi_halfline = (m_vi_halfline + 1u) % 525u;
-    m_vi_hcount = (m_vi_hcount + 47u) % 858u;
+    // Only advance every 16 reads so back-to-back __VIGetCurrentPosition reads agree cleanly.
+    ++m_vi_read_div;
+    if ((m_vi_read_div & 15u) == 0u) {
+      m_vi_halfline = (m_vi_halfline + 1u) % 525u;
+      m_vi_hcount = (m_vi_hcount + 47u) % 858u;
+    }
     return (m_vi_halfline << 16) | m_vi_hcount;
   }
   case 0xCC00302Cu:

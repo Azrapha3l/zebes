@@ -48,7 +48,10 @@ public:
   void set_trace_enabled(bool enabled) noexcept { m_trace_enabled = enabled; }
   using IrqCheckCallback =
       std::function<void(const RuntimeDispatcher&, PpcContext&, mpt::mem::GuestMemory&)>;
+  using ViTickCallback = std::function<void()>;
   void set_irq_check_callback(IrqCheckCallback cb) { m_irq_cb = std::move(cb); }
+  void set_vi_tick_callback(ViTickCallback cb) { m_vi_tick_cb = std::move(cb); }
+  void set_vi_tick_interval(std::uint64_t calls) noexcept { m_vi_tick_interval = calls; }
   void check_interrupts(PpcContext& ctx, mpt::mem::GuestMemory& mem) const;
   void request_halt(std::string reason) const;
   [[noreturn]] void halt_now(std::string reason) const;
@@ -68,8 +71,10 @@ private:
   std::size_t m_count = 0;
 
   std::uint64_t m_call_budget = 0;
+  std::uint64_t m_vi_tick_interval = 1024;
   bool m_trace_enabled = false;
   IrqCheckCallback m_irq_cb;
+  ViTickCallback m_vi_tick_cb;
   mutable bool m_halted = false;
   mutable bool m_in_irq = false;
   mutable std::string m_halt_reason;

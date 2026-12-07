@@ -167,6 +167,14 @@ bool RuntimeDispatcher::call(std::uint32_t guest_address,
                   m_total_calls, guest_address, ctx.lr, ctx.gpr[3], ctx.gpr[4]);
   }
 
+  if (m_vi_tick_interval > 0u && (m_total_calls % m_vi_tick_interval) == 0u &&
+      (ctx.msr & 0x8000u) != 0u && !m_in_irq && !m_halted) {
+    if (m_vi_tick_cb) {
+      m_vi_tick_cb();
+    }
+    check_interrupts(ctx, mem);
+  }
+
   if (GuestFn fn = resolve(guest_address)) {
     fn(ctx, mem);
     return true;

@@ -3,10 +3,23 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-07 (Stage 3C Complete — Function/Switch Recovery, Hollywood IPC IRQ 27 & `DVDInit`/`SCInit` Boot Bring-Up)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3C Verified)
+**Last Updated**: 2026-12-07 (Stage 3D Complete — VI VBlank IRQ 24, `GxFifoProcessor`, & `OSInit` -> Post-Retrace Bring-Up)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3D Verified)
 
 ## 1. Completed Work (Verified)
+
+### Stage 3D — VI VBlank IRQ 24, `GxFifoProcessor` & Post-Retrace Boot Bring-Up
+- **Periodic VI VBlank IRQ 24 & `VI_VCOUNT` Stability (`src/runtime/`, `src/app/`)**:
+  - Extended `RuntimeDispatcher` (`dispatch.hpp/.cpp`) with periodic VI VBlank tick support (`set_vi_tick_callback`, `set_vi_tick_interval` default `1024`) inside `call(...)` when `MSR.EE` (`0x8000`) is enabled.
+  - Added `WiiHardwareMmio::trigger_vi_retrace_irq()` (`wii_mmio.hpp/.cpp`) checking `VI_DI0..3` (`0xCC002030/34/38/3C`) enable bit `0x10000000u` (`0x1000` in big-endian u16), setting active bit `0x80000000u`, incrementing `vi_retraces`, and queuing IRQ 24 via `0x80003040 + 24*4`.
+  - Added a 16-read stability divisor on `VI_VCOUNT` (`0xCC00202C`) so back-to-back reads inside `__VIGetCurrentPosition` match without spinning.
+- **GX FIFO Command Processor (`src/gfx/gx/include/mpt/gx/gx_fifo.hpp`, `src/gfx/gx/src/gx_fifo.cpp`)**:
+  - Implemented `GxFifoProcessor` buffering 1/2/4-byte Write Gather Pipe writes (`0xCC008000`) and decoding `NOP`, `LOAD_CP_REG`, `LOAD_XF_REG`, `LOAD_INDX_A/B/C/D`, `CALL_DL`, `INVAL_VTX_CACHE`, `LOAD_BP_REG` (tracking `0x52` `PE_COPY_EXECUTE`), and primitives (`0x80..0xBF`) with dynamic VCD/VAT vertex stride calculation.
+  - Wired `GxFifoProcessor` to `mmio.set_wgp_callback` and `ViRetraces` + `GxStats` reporting in `src/app/main.cpp`.
+- **Verification**:
+  - Live run `MetroidPrimeTrilogy.exe --data C:\Projects\MPT\extracted\fe_boot --game fe --boot-test --max-calls 80000 --console` exited cleanly (`TotalCalls=80001 Halted=YES HaltReason='Call budget reached (80000)' MissingTargets=0 MmioReads=4318 MmioWrites=4030 WgpBytes=0 IpcRequests=32 ViRetraces=54 UniqueMmioRegs=62`, `FinalRegs: PC=0x800060A4 LR=0x80490E9C`), advancing past `VIGetRetraceCount()` through `VIConfigure` and `/dev/stm/immediate` `0x5001` + `/dev/net/kd/request` `0x28` into `OSGetTime` / `EXIGetID` calibration with **zero missing targets**.
+  - Observation run `--max-calls 3000000` cleared the 1-second `OSGetTime` loop at `0x80490EE0` and reached `0x8048D4A0` (`OSShutdownSystem` / `/dev/stm/immediate` `0x3002`), pinpointing real `/dev/di` disc inquiry/ID/partition responses (`0x12`, `0x8D`, `0x8B`, `0x71`), `/title/00000001/00000002/data/setting.txt`, and `EXI` RTC as the next Stage 3E step before `GXInit` -> Vulkan frame submission.
+  - Debug & Release full builds clean (0 warnings, 0 errors); `MetroidPrimeTrilogy.exe` verified absent from both CMake build dirs; `ctest --output-on-failure` and `mpt_tests.exe` passed `33 passed, 0 failed` in both Debug and Release (`wii_mmio_vi_di_retrace_irq24`, `gx_fifo_decodes_cp_xf_bp_and_draw_commands`).
 
 ### Stage 3C — Function/Switch Recovery, Hollywood IPC IRQ 27 & `DVDInit`/`SCInit` Boot Bring-Up
 - **Analyzer & Emitter Recovery (`tools/mpt_recomp/`)**:
@@ -110,16 +123,15 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Immediate Stage (Stage 3D — VI VBlank IRQ 24, GX FIFO Command Processor & Initial Frame)
+## 2. Next Immediate Stage (Stage 3E — RVZ Disc/Partition `/dev/di` + `setting.txt` + `EXI` RTC Into `GXInit`)
 
-**Target**: Advance past `VIGetRetraceCount()` (`0x80490E68`), decode Write Gather Pipe (`0xCC008000`) GX FIFO streams (`CP`/`XF`/`BP`/primitives), and drive `GXInit` -> first rendered frame in `mpt_gx` / `mpt_vk`.
+**Target**: Keep `rs5fe_p.dol` from falling into `OSShutdownSystem` (`0x8048D4A0`) by serving real `Metroid Prime Trilogy (USA).rvz` disc/partition/ID data on `/dev/di` and valid Wii region `setting.txt` / `EXI` RTC, then drive execution into `main()` and `GXInit` -> initial Vulkan 1.3 frame.
 
-1. **Stage 3D — Periodic VI VBlank IRQ 24 (`src/runtime/`, `src/app/`)**:
-   - Add periodic VI VBlank check in `RuntimeDispatcher::call` and `WiiHardwareMmio::trigger_vi_retrace_irq()` (`0xCC002030` `VI_DI0` enable bit `0x1000`, active bit `0x8000`, IRQ 24 via `0x80003040 + 24*4`).
-2. **Stage 3D — GX FIFO Command Processor (`src/gfx/gx/`)**:
-   - Implement `GxFifoProcessor` (`gx_fifo.hpp/.cpp`) parsing `NOP`, `LOAD_CP_REG`, `LOAD_XF_REG`, `LOAD_INDX_*`, `CALL_DL`, `INVAL_VTX_CACHE`, `LOAD_BP_REG` (`0x52` XFB copy tracking), and vertex primitives (`0x80..0xBF`) with dynamic VCD/VAT stride decoding, wired to `0xCC008000` WGP callbacks.
-3. **Stage 3D — Full Boot Bring-Up & Vulkan Frame Wiring (`--max-calls 80000`)**:
-   - Verify `fe_boot` advances past `VIGetRetraceCount` into `main()` / `GXInit` and observe `ViRetraces`, `WgpBytes`, and `GxStats`.
+1. **Stage 3E — Wire `RvzReader` + `WiiFst` Into `/dev/di` & `setting.txt` / `EXI` (`src/runtime/`, `src/app/`)**:
+   - Serve `0x12` (`DVDLowInquiry`), `0x8D`/`0x70` (`DVDLowReadDiskID` -> `R3ME01`), `0x8B` (`DVDLowOpenPartition` Partition 1 TMD/Cert/Ticket), and `0x71` (`DVDLowRead`) from `RvzReader`.
+   - Synthesize valid Wii `setting.txt` (`AREA=USA\r\nMODEL=RVL-001(USA)\r\nCODE=LU\r\n...`), recover `0x8047B3BC`, and verify `EXIGetID`/RTC replies so `OSInit` -> `DVDInit` exits into `main()`.
+2. **Stage 3F — `GxFifoProcessor` -> `mpt_vk` Initial Frame & `AI`/`WPAD` Bring-Up**:
+   - Translate `WgpBytes` (`0xCC008000` `CP`/`XF`/`BP`/primitives & `PE_COPY_EXECUTE`) into `mpt_vk` swapchain presentation alongside the F1 Visor menu.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.

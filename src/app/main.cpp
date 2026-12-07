@@ -4,6 +4,7 @@
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/disc/dol_image.hpp"
+#include "mpt/gx/gx_fifo.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/input/input_manager.hpp"
 #include "mpt/memory/guest_memory.hpp"
@@ -141,14 +142,19 @@ int main(int argc, char** argv) {
   mpt::rt::RuntimeDispatcher dispatcher;
   mpt::rt::WiiOsRuntime os_runtime;
   mpt::rt::WiiHardwareMmio mmio;
+  mpt::gx::GxFifoProcessor gx_fifo;
   mpt::rt::SdkHleManager sdk_hle;
   mpt::rt::PpcContext ppc_ctx;
 
   mmio.attach(mem);
+  mmio.set_wgp_callback([&gx_fifo](std::uint32_t size, std::uint32_t value) {
+    gx_fifo.push_write(size, value);
+  });
   dispatcher.set_irq_check_callback(
       [&mmio](const mpt::rt::RuntimeDispatcher& disp, mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& m) {
         mmio.dispatch_pending_irqs(disp, ctx, m);
       });
+  dispatcher.set_vi_tick_callback([&mmio]() { mmio.trigger_vi_retrace_irq(); });
 
   std::uint32_t mem1_arena_lo = 0x80800000u;
   std::uint32_t loaded_dol_entry = 0;
@@ -219,6 +225,7 @@ int main(int argc, char** argv) {
     dispatcher.run(loaded_dol_entry, ppc_ctx, mem);
 
     const auto mstats = mmio.stats();
+    const auto& gstats = gx_fifo.stats();
     const auto trace = dispatcher.recent_trace();
     std::printf("\n=== MPT Boot Bring-Up Report ===\n");
     std::printf("TotalCalls=%llu Halted=%s HaltReason='%s' MissingTargets=%zu\n",
@@ -226,12 +233,21 @@ int main(int argc, char** argv) {
                 dispatcher.is_halted() ? "YES" : "NO",
                 dispatcher.halt_reason().c_str(),
                 dispatcher.missing_target_count());
-    std::printf("MmioReads=%llu MmioWrites=%llu WgpBytes=%llu IpcRequests=%llu UniqueMmioRegs=%zu\n",
+    std::printf("MmioReads=%llu MmioWrites=%llu WgpBytes=%llu IpcRequests=%llu ViRetraces=%llu UniqueMmioRegs=%zu\n",
                 static_cast<unsigned long long>(mstats.reads),
                 static_cast<unsigned long long>(mstats.writes),
                 static_cast<unsigned long long>(mstats.wgp_bytes),
                 static_cast<unsigned long long>(mstats.ipc_requests),
+                static_cast<unsigned long long>(mstats.vi_retraces),
                 mstats.unique_registers);
+    std::printf("GxStats: CP=%llu XF=%llu BP=%llu Draws=%llu Vertices=%llu XfbCopies=%llu Unknown=%llu\n",
+                static_cast<unsigned long long>(gstats.cp_writes),
+                static_cast<unsigned long long>(gstats.xf_writes),
+                static_cast<unsigned long long>(gstats.bp_writes),
+                static_cast<unsigned long long>(gstats.draw_calls),
+                static_cast<unsigned long long>(gstats.vertices_submitted),
+                static_cast<unsigned long long>(gstats.xfb_copies),
+                static_cast<unsigned long long>(gstats.unknown_opcodes));
     std::printf("FinalRegs: PC=0x%08X LR=0x%08X R1=0x%08X R2=0x%08X R13=0x%08X\n",
                 ppc_ctx.pc, ppc_ctx.lr, ppc_ctx.gpr[1], ppc_ctx.gpr[2], ppc_ctx.gpr[13]);
     std::printf("LastCalls (%zu):", trace.size());

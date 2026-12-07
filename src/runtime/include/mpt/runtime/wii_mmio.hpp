@@ -18,6 +18,7 @@ struct MmioStats {
   std::uint64_t writes = 0;
   std::uint64_t wgp_bytes = 0;
   std::uint64_t ipc_requests = 0;
+  std::uint64_t vi_retraces = 0;
   std::size_t unique_registers = 0;
 };
 
@@ -34,6 +35,7 @@ public:
   void dispatch_pending_irqs(const RuntimeDispatcher& disp,
                              PpcContext& ctx,
                              mpt::mem::GuestMemory& mem);
+  void trigger_vi_retrace_irq();
 
   std::uint32_t read_register(std::uint32_t addr, std::uint32_t size);
   void write_register(std::uint32_t addr, std::uint32_t size, std::uint32_t value);
@@ -58,8 +60,10 @@ private:
   std::uint64_t m_writes = 0;
   std::uint64_t m_wgp_bytes = 0;
   std::uint64_t m_ipc_requests = 0;
+  std::uint64_t m_vi_retraces = 0;
   std::uint32_t m_vi_halfline = 0;
   std::uint32_t m_vi_hcount = 0;
+  std::uint32_t m_vi_read_div = 0;
 };
 
 } // namespace mpt::rt

@@ -1,5 +1,6 @@
 #include "test_harness.hpp"
 #include "mpt/disc/dol_image.hpp"
+#include "mpt/gx/gx_fifo.hpp"
 #include "mpt/memory/endian.hpp"
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/recomp/analyzer.hpp"
@@ -342,7 +343,12 @@ MPT_TEST(wii_hardware_mmio_registers_and_wgp) {
 
   const std::uint32_t v0 = mem.read_u32(0xCC00202Cu) >> 16;
   const std::uint32_t v1 = mem.read_u32(0xCC00202Cu) >> 16;
-  MPT_CHECK_EQ(v1, v0 + 1u);
+  MPT_CHECK_EQ(v1, v0); // Back-to-back read remains stable for __VIGetCurrentPosition sync
+  std::uint32_t v_later = v1;
+  for (int i = 0; i < 16; ++i) {
+    v_later = mem.read_u32(0xCC00202Cu) >> 16;
+  }
+  MPT_CHECK(v_later > v0);
 
   mem.write_u32(0xCD00680Cu, 0x00000031u);
   MPT_CHECK_EQ(mem.read_u32(0xCD00680Cu), 0x00000030u);
@@ -686,4 +692,99 @@ MPT_TEST(recomp_discovers_lis_addi_callback_leaf) {
   const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
   MPT_CHECK(analysis.find_function(0x80003100u) != nullptr);
   MPT_CHECK(analysis.find_function(0x80003110u) != nullptr);
+}
+
+namespace {
+std::uint32_t g_irq24_count = 0;
+std::uint32_t g_irq24_vi_di2_seen = 0;
+
+void test_irq24_vi_handler(mpt::rt::PpcContext&, mpt::mem::GuestMemory& mem) {
+  ++g_irq24_count;
+  g_irq24_vi_di2_seen = mem.read_u16(0xCC002038u);
+  // Guest clears bit 15 (0x8000) while preserving enable bit 12 (0x1000)
+  mem.write_u16(0xCC002038u, static_cast<std::uint16_t>(g_irq24_vi_di2_seen & 0x7FFFu));
+}
+} // namespace
+
+MPT_TEST(wii_mmio_vi_di_retrace_irq24) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::PpcContext ctx{};
+  ctx.gpr[1] = 0x817FF000u;
+  ctx.msr = 0x00008000u;
+
+  mmio.attach(mem);
+  disp.set_irq_check_callback(
+      [&mmio](const mpt::rt::RuntimeDispatcher& d, mpt::rt::PpcContext& c, mpt::mem::GuestMemory& m) {
+        mmio.dispatch_pending_irqs(d, c, m);
+      });
+
+  g_irq24_count = 0;
+  g_irq24_vi_di2_seen = 0;
+  disp.register_function(0x80005100u, &test_irq24_vi_handler);
+  mem.write_u32(0x80003040u + 24u * 4u, 0x80005100u);
+
+  // Enable VI_DI2 (0xCC002038) bit 12 (0x1000)
+  mem.write_u16(0xCC002038u, 0x1000u);
+  mmio.trigger_vi_retrace_irq();
+  MPT_CHECK_EQ(mmio.stats().vi_retraces, 1u);
+
+  disp.check_interrupts(ctx, mem);
+  MPT_CHECK_EQ(g_irq24_count, 1u);
+  MPT_CHECK_EQ(g_irq24_vi_di2_seen, 0x9000u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC002038u), 0x1000u);
+}
+
+MPT_TEST(gx_fifo_decodes_cp_xf_bp_and_draw_commands) {
+  mpt::gx::GxFifoProcessor fifo;
+
+  auto push_u8 = [&](std::uint8_t b) { fifo.push_write(1u, b); };
+  auto push_u16 = [&](std::uint16_t v) { fifo.push_write(2u, v); };
+  auto push_u32 = [&](std::uint32_t v) { fifo.push_write(4u, v); };
+
+  // 1) NOP
+  push_u8(0x00u);
+
+  // 2) LOAD_CP_REG VCD_LO (0x50): Position direct (bits 9..10 = 1 -> 0x200)
+  push_u8(0x08u);
+  push_u8(0x50u);
+  push_u32(0x00000200u);
+
+  // 3) LOAD_CP_REG VAT_A (0x70): POSCNT=1 (XYZ, bit0=1), POSFMT=4 (F32, bits1..3=4 -> 0x08 | 1 = 9)
+  push_u8(0x08u);
+  push_u8(0x70u);
+  push_u32(0x00000009u);
+
+  // 4) LOAD_XF_REG: 2 words starting at 0x1000
+  push_u8(0x10u);
+  push_u16(1u); // count - 1 = 1 -> 2 words
+  push_u16(0x1000u);
+  push_u32(0xDEADBEEFu);
+  push_u32(0xCAFEBABEu);
+
+  // 5) LOAD_BP_REG PE_COPY_EXECUTE (0x52)
+  push_u8(0x61u);
+  push_u32(0x52004801u);
+
+  // 6) GX_DRAW_TRIANGLES (0x90, VAT 0), 3 vertices * 12 bytes (3x float) = 36 bytes
+  push_u8(0x90u);
+  push_u16(3u);
+  for (int i = 0; i < 9; ++i) {
+    push_u32(0x3F800000u);
+  }
+
+  const auto& s = fifo.stats();
+  MPT_CHECK_EQ(s.nop_cmds, 1u);
+  MPT_CHECK_EQ(s.cp_writes, 2u);
+  MPT_CHECK_EQ(s.xf_writes, 1u);
+  MPT_CHECK_EQ(s.bp_writes, 1u);
+  MPT_CHECK_EQ(s.xfb_copies, 1u);
+  MPT_CHECK_EQ(s.draw_calls, 1u);
+  MPT_CHECK_EQ(s.vertices_submitted, 3u);
+  MPT_CHECK_EQ(s.unknown_opcodes, 0u);
+  MPT_CHECK_EQ(fifo.cp_reg(0x50u), 0x00000200u);
+  MPT_CHECK_EQ(fifo.xf_reg(0x1000u), 0xDEADBEEFu);
+  MPT_CHECK_EQ(fifo.xf_reg(0x1001u), 0xCAFEBABEu);
+  MPT_CHECK_EQ(fifo.bp_reg(0x52u), 0x00004801u);
 }
