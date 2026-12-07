@@ -1,9 +1,15 @@
+#include "gamelib_loader.hpp"
+
 #include "mpt/config/config.hpp"
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/input/input_manager.hpp"
+#include "mpt/memory/guest_memory.hpp"
 #include "mpt/platform/platform.hpp"
+#include "mpt/runtime/dispatch.hpp"
+#include "mpt/runtime/os_hle.hpp"
+#include "mpt/runtime/ppc_context.hpp"
 #include "mpt/ui/config_menu.hpp"
 
 #include <SDL3/SDL.h>
@@ -13,6 +19,16 @@
 #include <filesystem>
 #include <string>
 
+#ifndef MPT_GAMELIB_ID
+#define MPT_GAMELIB_ID "dev"
+#endif
+#ifndef MPT_GAMEBUILD_ID
+#define MPT_GAMEBUILD_ID "dev"
+#endif
+#ifndef MPT_VERSION
+#define MPT_VERSION "0.1.0"
+#endif
+
 namespace {
 
 struct CliOptions {
@@ -20,7 +36,10 @@ struct CliOptions {
   bool verbose = false;
   bool vk_validation = false;
   bool smoke_test = false;
+  bool version = false;
   int smoke_frames = 8;
+  std::filesystem::path data_dir;
+  std::string game_module = "fe";
 };
 
 CliOptions parse_cli(int argc, char** argv) {
@@ -34,20 +53,43 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.vk_validation = true;
     } else if (std::strcmp(argv[i], "--smoke-test") == 0) {
       opts.smoke_test = true;
+    } else if (std::strcmp(argv[i], "--version") == 0) {
+      opts.version = true;
+    } else if (std::strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
+      opts.data_dir = argv[++i];
+    } else if (std::strcmp(argv[i], "--game") == 0 && i + 1 < argc) {
+      opts.game_module = argv[++i];
     }
   }
   return opts;
+}
+
+std::string game_module_filename(std::string_view mod) {
+#if defined(_WIN32)
+  return "mpt_" + std::string(mod) + ".dll";
+#elif defined(__APPLE__)
+  return "libmpt_" + std::string(mod) + ".dylib";
+#else
+  return "libmpt_" + std::string(mod) + ".so";
+#endif
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
   const CliOptions cli = parse_cli(argc, argv);
+  if (cli.version) {
+    std::printf("MetroidPrimeTrilogy %s gamelib=%s gamebuild=%s\n",
+                MPT_VERSION, MPT_GAMELIB_ID, MPT_GAMEBUILD_ID);
+    return 0;
+  }
+
   if (cli.console || cli.smoke_test) {
     mpt::platform::attach_or_open_console();
   }
 
-  const std::filesystem::path data_dir = mpt::platform::get_user_data_dir();
+  const std::filesystem::path data_dir =
+      cli.data_dir.empty() ? mpt::platform::get_user_data_dir() : cli.data_dir;
   const std::filesystem::path log_path = data_dir / "mpt.log";
   const std::filesystem::path config_path = data_dir / "mpt.ini";
   const std::filesystem::path cache_dir = data_dir / "cache";
@@ -71,7 +113,34 @@ int main(int argc, char** argv) {
       cli.console || cli.smoke_test);
 
   MPT_LOG_INFO(mpt::diag::LogCategory::Core,
-               "Metroid Prime Trilogy Native Recompilation (Milestone 1 Foundation) starting...");
+               "Metroid Prime Trilogy Native Runtime {} (gamebuild={}, gamelib={}) starting...",
+               MPT_VERSION, MPT_GAMEBUILD_ID, MPT_GAMELIB_ID);
+
+  // Initialize guest memory, dispatcher, and attempt to load the recompiled game module DLL.
+  mpt::mem::GuestMemory mem;
+  mpt::rt::RuntimeDispatcher dispatcher;
+  mpt::rt::WiiOsRuntime os_runtime;
+  mpt::rt::PpcContext ppc_ctx;
+  os_runtime.init_boot_memory(mem, "R3ME01");
+
+  mpt::app::LoadedGameModule game_mod;
+  const std::filesystem::path module_path =
+      data_dir / "extracted" / game_module_filename(cli.game_module);
+  if (std::filesystem::exists(module_path)) {
+    std::string mod_err;
+    if (!game_mod.load(module_path, dispatcher, MPT_GAMELIB_ID, &mod_err)) {
+      MPT_LOG_FATAL(mpt::diag::LogCategory::Core,
+                    "Failed to load game module '{}': {}",
+                    module_path.string(), mod_err);
+      mpt::diag::shutdown_logging();
+      return 20;
+    }
+    os_runtime.init_context_defaults(ppc_ctx, game_mod.tables()->dol_entry_point);
+  } else {
+    MPT_LOG_WARN(mpt::diag::LogCategory::Core,
+                 "Game module '{}' not found; starting Visor shell only.",
+                 module_path.string());
+  }
 
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::Core, "SDL_Init failed: {}", SDL_GetError());
@@ -186,6 +255,7 @@ int main(int argc, char** argv) {
   menu.shutdown();
   vk.shutdown();
   input.shutdown();
+  game_mod.unload();
   SDL_DestroyWindow(window);
   SDL_Quit();
   mpt::config::save_config(config_path, cfg);

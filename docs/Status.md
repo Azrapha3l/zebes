@@ -3,10 +3,30 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-07 (Milestone 2 Complete — Stages 2A–2D Verified)
-**Active Milestone**: Milestone 2 Complete -> Ready for Milestone 3 (Initial Game Boot)
+**Last Updated**: 2026-12-07 (Stage 3A Complete — TriRod-Style Launcher, Builder, ShaderPrep & Link-Kit Architecture)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3A Verified)
 
 ## 1. Completed Work (Verified)
+
+### Stage 3A — Launcher / Preparer / Link-Kit Split (CMake Never Builds Game EXE)
+- **Strict Build Separation (`src/app/`, `cmake/StageLinkKit.cmake`, `AGENTS.md`)**:
+  - Converted `src/app/` from a direct executable into static archive `mpt_app_runtime` + self-contained `link-kit/` (`lib/*.a`, `gamelib-src/include/mpt/`, `link.args`, `mpt-build.json` with deterministic 16-hex `MPT_GAMELIB_ID` / `MPT_GAMEBUILD_ID`). Verified `MetroidPrimeTrilogy.exe` does **not** exist in either `windows-ucrt64-clang-debug` or `windows-ucrt64-clang-release`.
+- **Dynamic GameLib ABI & Platform Process/DLL Layer**:
+  - Defined `MptGameLibTables` (`gamelib_abi.hpp`) and updated `mpt_recomp` to emit `mpt_gamelib_tables()` exports in `<prefix>_table.cpp` alongside `--gamelib-id`.
+  - Added `LoadedGameModule` (`src/app/gamelib_loader.hpp/.cpp`) and cross-platform `run_process`, `launch_detached_process`, and `open_dynamic_library`/`get_library_symbol`/`close_dynamic_library` in `src/platform/`.
+- **Headless Game Builder & Tool Protocol (`tools/mpt_build/`, `tools/common/tool_protocol.hpp`)**:
+  - Implemented `mpt-build` (`check`, `files`, `code`) emitting TriRod-compatible `@@` progress protocol lines. `mpt-build code` translates DOLs via `mpt_recomp`, links `<data>/MetroidPrimeTrilogy.exe` from `link-kit/` inside a staged filename directory (so `--out-implib` records `MetroidPrimeTrilogy.exe` rather than `.tmp`), compiles generated `.cpp` chunks in parallel, links `<data>/extracted/mpt_<mod>.dll`, and writes `mpt-install.json` + `.id` stamps.
+- **Headless Vulkan & ShaderPrep (`src/gfx/vulkan/`, `tools/mpt_shaderprep/`)**:
+  - Extended `VkContext` with `init_headless(...)` and `save_pipeline_cache_tag(...)`.
+  - Implemented `mpt-shaderprep` (exits `3` with `@@skip` if no Vulkan 1.3 GPU is present; writes `cache/vk_pipelines.bin`, `vk_pipelines.tag`, `shaderprep.json`).
+- **Launcher & Preparer (`tools/mpt_launcher/`, `third_party/CMakeLists.txt`, `recomplauncher.json`, `setup/pack_tools.ps1`)**:
+  - Split ImGui into `imgui_core`, `imgui_sdlrenderer` (zero Vulkan), and `imgui` (Vulkan).
+  - Implemented `MPT-Launcher` with `--prepare`, `--prepare-shaders`, `--play` (exit `20`/`21` checks), `--smoke-test`, `--version`, and interactive Visor-themed SDL3 2D Renderer UI. Verified `objdump -p MPT-Launcher.exe` has **0 Vulkan imports**.
+- **End-to-End Verification**:
+  - Debug & Release builds clean (0 warnings, 0 errors); `ctest` passes (`mpt_tests.exe`: `22 passed, 0 failed`) in both Debug and Release.
+  - `MPT-Launcher.exe --prepare --data C:\Projects\MPT\extracted\test_install --game=C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz --target fe --poc-subset` built `MetroidPrimeTrilogy.exe`, `extracted/mpt_fe.dll`, `mpt-install.json`, `cache/vk_pipelines.bin`, `cache/shaderprep.json`.
+  - Running `C:\Projects\MPT\extracted\test_install\MetroidPrimeTrilogy.exe --data ... --game fe --smoke-test --vk-validation --console` logged `LoadedGameModule=mpt_fe Functions=64 Entry=0x800060A4 GameLibId=8fe8b3dd8fc1a77f`, `Frames=8`, `VulkanValidationErrors=0`, exit code `0`.
+  - Staged package verification via `setup/pack_tools.ps1` passed cleanly (`build/package-dev`).
 
 ### Stage 2D — End-to-End Real Binary PoC, Dol BSS Fix & Milestone Verification (Verified)
 - **DOL Loading Fix (`src/disc/src/dol_image.cpp`)**: Discovered via real-binary PoC execution that Metrowerks/Wii DOLs pack `.sdata` and `.sdata2` *inside* the contiguous `bss` header span (`0x80572100..0x80625824` in `rs5fe_p.dol`). Fixed `DolImage::load_into` to zero BSS *before* loading text/data sections, with regression test `dol_bss_overlapping_sdata_preservation`.
@@ -62,18 +82,17 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Milestone Handoff Plan (Milestone 3 — Initial Game Boot)
+## 2. Next Immediate Stage (Stage 3B — Boot `rs5fe_p.dol` & Core Revolution OS / DVD / IOS HLE)
 
-**Target**: Boot `rs5fe_p.dol` (Metroid Prime Trilogy launcher) through Revolution OS initialization to initial GX/VI frames inside `MetroidPrimeTrilogy.exe` (or a dedicated linked Trilogy runtime harness).
+**Target**: Build full `fe` module (`mpt_fe.dll` without `--poc-subset`) through `MPT-Launcher` / `mpt-build`, and step execution into `rs5fe_p.dol`'s `__start` -> `main` path inside `MetroidPrimeTrilogy.exe`.
 
-1. **Stage 3A — Static Module Library Build & Runtime Wiring**:
-   - Build the generated `rs5fe` C++23 chunks (`C:\Projects\MPT\extracted\recomp_fe\`) as an out-of-tree CMake library / game module linked against `mpt_runtime` and inspect all unresolved calls from `rs5fe_p.dol`'s `__start` -> `main` path.
-2. **Stage 3B — Core Revolution OS / SDK HLE**:
-   - Identify key OS symbols via pattern/SDK fingerprinting and implement HLE hooks (`MPT_WEAK_FUNC` overrides / `RuntimeDispatcher::register_hle_override`) for: `OSInit`, `OSArena`, `OSAlloc`, `OSThread` / `OSCreateThread` / `OSYieldThread`, `OSMutex`, `OSAlarm`, `OSTime` / `OSGetTime`, `OSInterrupt`, `OSSetErrorHandler`, `DC*`/`IC*`, `OSReport`, and `SCInit` (`SYSCONF`).
-3. **Stage 3C — `DVD`, `IOS` IPC (`/dev/fs`, `/dev/es`, `/dev/stm`, `/dev/usb/hid`), and `RSO` Dynamic Loading**:
-   - Hook `DVDInit`/`DVDReadPrio` directly to `WiiFst` + `RvzReader` streaming `Metroid Prime Trilogy (USA).rvz`, plus `RsoImage` runtime relocation + symbol resolution (`RSOLink`) for the frontend `.rso` modules.
-4. **Stage 3D — GX FIFO (`0xCC008000`) -> Vulkan 1.3 Initial Frame**:
-   - Wire CPU Write Gather Pipe FIFO writes (`GX*`) into `mpt_gx` -> `mpt_vk` swapchain presentation alongside the F1 Visor overlay, plus basic `AI`/`DSP` SDL3 audio silence/init and `WPAD`/`PAD` input polling.
+1. **Stage 3B — Core Revolution OS / SDK HLE**:
+   - Build full `mpt_fe.dll` via `mpt-build code` and add an optional `--boot-fe` / `--trace-calls` bring-up path in `src/app/main.cpp` to invoke `fn_800060A4`.
+   - Identify SDK OS functions in `rs5fe_p.dol` (`OSInit`, `OSArena`, `OSAlloc`, `OSThread`, `OSMutex`, `OSAlarm`, `OSTime`/`OSGetTime`, `OSInterrupt`, `OSSetErrorHandler`, `DC*`/`IC*`, `OSReport`, `SCInit`) and implement `MPT_WEAK_FUNC` / `RuntimeDispatcher::register_hle_override` hooks.
+2. **Stage 3C — `DVD`, `IOS` IPC (`/dev/fs`, `/dev/es`, `/dev/stm`, `/dev/usb/hid`), and `RSO` Dynamic Loading**:
+   - Wire `DVDInit`/`DVDReadPrio` to `WiiFst` + `RvzReader` streaming `Metroid Prime Trilogy (USA).rvz`, plus `RsoImage` runtime relocation + `RSOLink`.
+3. **Stage 3D — GX FIFO (`0xCC008000`) -> Vulkan 1.3 Initial Frame**:
+   - Wire CPU Write Gather Pipe FIFO writes (`GX*`) into `mpt_gx` -> `mpt_vk` swapchain presentation alongside the F1 Visor overlay, plus `AI`/`DSP` and `WPAD`/`PAD`.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.

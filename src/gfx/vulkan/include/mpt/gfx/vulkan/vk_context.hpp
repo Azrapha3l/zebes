@@ -42,6 +42,9 @@ public:
             const mpt::config::AppConfig& cfg,
             const std::filesystem::path& cache_dir,
             std::string* error_out = nullptr);
+  bool init_headless(const mpt::config::AppConfig& cfg,
+                     const std::filesystem::path& cache_dir,
+                     std::string* error_out = nullptr);
   void shutdown();
 
   void set_vsync(bool vsync);
@@ -55,6 +58,7 @@ public:
 
   void clear_pipeline_cache();
   void save_pipeline_cache() const;
+  bool save_pipeline_cache_tag(bool prepared) const;
 
   const std::vector<GpuInfo>& available_gpus() const noexcept { return m_gpus; }
   int active_gpu_index() const noexcept { return m_active_gpu_index; }
@@ -68,9 +72,9 @@ public:
   void end_debug_label(VkCommandBuffer cmd);
 
 private:
-  bool create_instance(bool enable_validation, std::string* error_out);
-  bool select_physical_device(const std::string& preferred_uuid, std::string* error_out);
-  bool create_logical_device(std::string* error_out);
+  bool create_instance(bool enable_validation, bool headless, std::string* error_out);
+  bool select_physical_device(const std::string& preferred_uuid, bool headless, std::string* error_out);
+  bool create_logical_device(bool headless, std::string* error_out);
   bool create_vma_allocator(std::string* error_out);
   bool create_swapchain(std::string* error_out);
   void destroy_swapchain();

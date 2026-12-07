@@ -27,6 +27,8 @@ This file defines permanent architectural, legal, and workflow rules for human d
 - **Platform Isolation**: Isolate Win32/POSIX OS calls behind `src/platform/` interfaces (`platform.hpp`). Do not scatter `#ifdef _WIN32` across runtime subsystems.
 - **Menu Integrity**: Only expose settings in the F1 Visor configuration menu (`src/ui/`) that are actually wired and functional.
 - **Generated vs. Manual Code**: Keep recompiler-generated C++ game code strictly separated from manually maintained runtime code. Never hand-edit generated files; fix the recompiler or patch definitions instead.
+- **No Game Executable in CMake**: CMake builds ONLY static runtime archives (`mpt_app_runtime`), the self-contained `link-kit/`, and tools (`MPT-Launcher`, `mpt-build`, `mpt_recomp`, `mpt-shaderprep`, `mpt_inspect`). CMake must **NEVER** define or build the final `MetroidPrimeTrilogy` executable; only `MPT-Launcher` / `mpt-build` produce the game executable and `mpt_<mod>.dll` modules from the user's disc image.
+- **No Vulkan in Launcher**: `MPT-Launcher` renders solely via SDL3's 2D renderer (`SDL_Renderer`) + `imgui_sdlrenderer` and must not link Vulkan or runtime game/GX code.
 - **Logging Discipline**: Use structured categorized logging (`mpt_diagnostics`). Use `LOG_FIRST` for repeated missing HLE/instruction/GX diagnostics so logs remain readable.
 
 ## 4. Build & Test Commands (Windows x64 — MSYS2 UCRT64 Clang)

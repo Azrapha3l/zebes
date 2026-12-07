@@ -11,6 +11,7 @@ namespace mpt::recomp {
 
 struct EmitOptions {
   std::string module_prefix = "mpt_module";
+  std::string gamelib_id = "dev";
   std::filesystem::path output_dir;
   std::size_t functions_per_chunk = 500;
   std::uint32_t single_func_addr = 0; // if non-zero, emit only this function + callees

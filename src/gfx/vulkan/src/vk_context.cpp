@@ -89,7 +89,7 @@ bool VkContext::init(SDL_Window* window,
   m_vsync = cfg.vsync;
   g_validation_errors.store(0, std::memory_order_relaxed);
 
-  if (!create_instance(cfg.vulkan_validation, error_out)) {
+  if (!create_instance(cfg.vulkan_validation, false, error_out)) {
     shutdown();
     return false;
   }
@@ -102,8 +102,8 @@ bool VkContext::init(SDL_Window* window,
     return false;
   }
 
-  if (!select_physical_device(cfg.gpu_uuid, error_out) ||
-      !create_logical_device(error_out) ||
+  if (!select_physical_device(cfg.gpu_uuid, false, error_out) ||
+      !create_logical_device(false, error_out) ||
       !create_vma_allocator(error_out)) {
     shutdown();
     return false;
@@ -124,6 +124,43 @@ bool VkContext::init(SDL_Window* window,
 
   MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan,
                "Vulkan 1.3 initialized on '{}' (UUID={}, validation={})",
+               active_gpu() ? active_gpu()->name : "Unknown",
+               active_gpu() ? active_gpu()->uuid_hex : "",
+               m_validation_active ? "ON" : "OFF");
+  return true;
+}
+
+bool VkContext::init_headless(const mpt::config::AppConfig& cfg,
+                              const std::filesystem::path& cache_dir,
+                              std::string* error_out) {
+  shutdown();
+  m_window = nullptr;
+  m_cache_dir = cache_dir;
+  m_vsync = false;
+  g_validation_errors.store(0, std::memory_order_relaxed);
+
+  if (!create_instance(cfg.vulkan_validation, true, error_out)) {
+    shutdown();
+    return false;
+  }
+
+  if (!select_physical_device(cfg.gpu_uuid, true, error_out) ||
+      !create_logical_device(true, error_out) ||
+      !create_vma_allocator(error_out)) {
+    shutdown();
+    return false;
+  }
+
+  if (cfg.pipeline_cache_enabled) {
+    load_pipeline_cache();
+  } else {
+    VkPipelineCacheCreateInfo pcci{};
+    pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    vkCreatePipelineCache(m_device, &pcci, nullptr, &m_pipeline_cache);
+  }
+
+  MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan,
+               "Vulkan 1.3 headless initialized on '{}' (UUID={}, validation={})",
                active_gpu() ? active_gpu()->name : "Unknown",
                active_gpu() ? active_gpu()->uuid_hex : "",
                m_validation_active ? "ON" : "OFF");
@@ -191,17 +228,19 @@ void VkContext::shutdown() {
   m_validation_active = false;
 }
 
-bool VkContext::create_instance(bool enable_validation, std::string* error_out) {
-  Uint32 sdl_ext_count = 0;
-  const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&sdl_ext_count);
-  if (!sdl_exts) {
-    if (error_out) {
-      *error_out = std::string("SDL_Vulkan_GetInstanceExtensions failed: ") + SDL_GetError();
+bool VkContext::create_instance(bool enable_validation, bool headless, std::string* error_out) {
+  std::vector<const char*> extensions;
+  if (!headless) {
+    Uint32 sdl_ext_count = 0;
+    const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&sdl_ext_count);
+    if (!sdl_exts) {
+      if (error_out) {
+        *error_out = std::string("SDL_Vulkan_GetInstanceExtensions failed: ") + SDL_GetError();
+      }
+      return false;
     }
-    return false;
+    extensions.assign(sdl_exts, sdl_exts + sdl_ext_count);
   }
-
-  std::vector<const char*> extensions(sdl_exts, sdl_exts + sdl_ext_count);
 
   std::uint32_t avail_ext_count = 0;
   vkEnumerateInstanceExtensionProperties(nullptr, &avail_ext_count, nullptr);
@@ -286,7 +325,9 @@ bool VkContext::create_instance(bool enable_validation, std::string* error_out) 
   return true;
 }
 
-bool VkContext::select_physical_device(const std::string& preferred_uuid, std::string* error_out) {
+bool VkContext::select_physical_device(const std::string& preferred_uuid,
+                                       bool headless,
+                                       std::string* error_out) {
   std::uint32_t count = 0;
   vkEnumeratePhysicalDevices(m_instance, &count, nullptr);
   if (count == 0) {
@@ -318,8 +359,10 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid, std::s
 
     std::uint32_t chosen_q = UINT32_MAX;
     for (std::uint32_t qi = 0; qi < q_count; ++qi) {
-      VkBool32 present = VK_FALSE;
-      vkGetPhysicalDeviceSurfaceSupportKHR(pd, qi, m_surface, &present);
+      VkBool32 present = headless ? VK_TRUE : VK_FALSE;
+      if (!headless) {
+        vkGetPhysicalDeviceSurfaceSupportKHR(pd, qi, m_surface, &present);
+      }
       const bool gfx_compute =
           (q_props[qi].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
           (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
@@ -377,7 +420,7 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid, std::s
   return true;
 }
 
-bool VkContext::create_logical_device(std::string* error_out) {
+bool VkContext::create_logical_device(bool headless, std::string* error_out) {
   const float priority = 1.0f;
   VkDeviceQueueCreateInfo qci{};
   qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -397,8 +440,10 @@ bool VkContext::create_logical_device(std::string* error_out) {
   dci.pNext = &vk13;
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
-  dci.enabledExtensionCount = 1;
-  dci.ppEnabledExtensionNames = dev_exts;
+  if (!headless) {
+    dci.enabledExtensionCount = 1;
+    dci.ppEnabledExtensionNames = dev_exts;
+  }
 
   const VkResult r = vkCreateDevice(m_phys, &dci, nullptr, &m_device);
   if (r != VK_SUCCESS) {
@@ -500,6 +545,31 @@ void VkContext::save_pipeline_cache() const {
 
   std::string err;
   mpt::platform::atomic_write_file(m_cache_dir / "vk_pipelines.bin", buf, &err);
+}
+
+bool VkContext::save_pipeline_cache_tag(bool prepared) const {
+  if (m_device == VK_NULL_HANDLE || m_cache_dir.empty()) {
+    return false;
+  }
+  const GpuInfo* gpu = active_gpu();
+  if (!gpu) {
+    return false;
+  }
+  char tag[512]{};
+  std::snprintf(tag, sizeof(tag),
+                "scheme=%u\nprepared=%d\nvendor=0x%04X\ndevice=0x%04X\nuuid=%s\ngpu=%s\n",
+                kPipelineCacheScheme,
+                prepared ? 1 : 0,
+                gpu->vendor_id,
+                gpu->device_id,
+                gpu->uuid_hex.c_str(),
+                gpu->name.c_str());
+  const std::string s(tag);
+  std::string err;
+  return mpt::platform::atomic_write_file(
+      m_cache_dir / "vk_pipelines.tag",
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()),
+      &err);
 }
 
 void VkContext::clear_pipeline_cache() {

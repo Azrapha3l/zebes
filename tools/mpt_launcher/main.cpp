@@ -1,0 +1,786 @@
+#include "tool_protocol.hpp"
+
+#include "mpt/platform/platform.hpp"
+
+#include <SDL3/SDL.h>
+#include <imgui.h>
+#include <imgui_impl_sdl3.h>
+#include <imgui_impl_sdlrenderer3.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#ifndef MPT_VERSION
+#define MPT_VERSION "0.1.0"
+#endif
+#ifndef MPT_GAMELIB_ID
+#define MPT_GAMELIB_ID "dev"
+#endif
+#ifndef MPT_GAMEBUILD_ID
+#define MPT_GAMEBUILD_ID "dev"
+#endif
+
+namespace {
+
+constexpr const char* kTargetChoices[] = {"fe", "mp1", "mp2", "mp3", "all"};
+constexpr const char* kTargetLabels[] = {
+    "Trilogy Launcher (rs5fe_p)",
+    "Metroid Prime (rs5mp1_p)",
+    "Metroid Prime 2: Echoes (rs5mp2_p)",
+    "Metroid Prime 3: Corruption (rs5mp3_p)",
+    "All Modules (FE + MP1 + MP2 + MP3)",
+};
+
+std::string game_exe_filename() {
+#if defined(_WIN32)
+  return "MetroidPrimeTrilogy.exe";
+#else
+  return "MetroidPrimeTrilogy";
+#endif
+}
+
+std::string game_dll_filename(std::string_view mod) {
+#if defined(_WIN32)
+  return "mpt_" + std::string(mod) + ".dll";
+#elif defined(__APPLE__)
+  return "libmpt_" + std::string(mod) + ".dylib";
+#else
+  return "libmpt_" + std::string(mod) + ".so";
+#endif
+}
+
+std::filesystem::path find_tool_exe(std::string_view base_name, std::string_view dev_subdir) {
+  const auto exe_dir = mpt::platform::get_executable_dir();
+#if defined(_WIN32)
+  const std::string fname = std::string(base_name) + ".exe";
+#else
+  const std::string fname = std::string(base_name);
+#endif
+  const std::filesystem::path candidates[] = {
+      exe_dir / fname,
+      exe_dir / "tools" / fname,
+      exe_dir / ".." / dev_subdir / fname,
+  };
+  for (const auto& c : candidates) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(c, ec)) {
+      return std::filesystem::weakly_canonical(c, ec);
+    }
+  }
+  return {};
+}
+
+std::string read_small_text(const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in.is_open()) return {};
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  std::string s = ss.str();
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+    s.pop_back();
+  }
+  return s;
+}
+
+bool write_small_text(const std::filesystem::path& p, std::string_view s) {
+  return mpt::platform::atomic_write_file(
+      p,
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()),
+      nullptr);
+}
+
+struct LauncherIni {
+  std::string game_source;
+  std::string target = "fe";
+};
+
+LauncherIni load_launcher_ini(const std::filesystem::path& p) {
+  LauncherIni ini{};
+  std::ifstream in(p);
+  if (!in.is_open()) return ini;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const auto eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string k = line.substr(0, eq);
+    const std::string v = line.substr(eq + 1);
+    if (k == "game_source") ini.game_source = v;
+    else if (k == "target") ini.target = v;
+  }
+  return ini;
+}
+
+void save_launcher_ini(const std::filesystem::path& p, const LauncherIni& ini) {
+  std::ostringstream ss;
+  ss << "game_source=" << ini.game_source << "\n"
+     << "target=" << ini.target << "\n";
+  write_small_text(p, ss.str());
+}
+
+struct InstallCheckResult {
+  bool ready = false;
+  std::string reason;
+};
+
+InstallCheckResult check_install_state(const std::filesystem::path& data_dir,
+                                       std::string_view target_or_mod) {
+  std::error_code ec;
+  const auto exe_p = data_dir / game_exe_filename();
+  if (!std::filesystem::is_regular_file(exe_p, ec)) {
+    return {false, "Game executable not built yet (" + game_exe_filename() + " missing)."};
+  }
+  const std::string build_id = read_small_text(data_dir / (game_exe_filename() + ".id"));
+  if (build_id != MPT_GAMEBUILD_ID) {
+    return {false, "Game executable was built for another runtime version (" +
+                       (build_id.empty() ? std::string("missing id") : build_id) + ")."};
+  }
+
+  const std::string mod = (target_or_mod == "all" || target_or_mod.empty())
+                              ? std::string("fe")
+                              : std::string(target_or_mod);
+  const auto dll_p = data_dir / "extracted" / game_dll_filename(mod);
+  if (!std::filesystem::is_regular_file(dll_p, ec)) {
+    return {false, "Game module not built yet (" + game_dll_filename(mod) + " missing)."};
+  }
+  const std::string lib_id = read_small_text(data_dir / "extracted" / (game_dll_filename(mod) + ".id"));
+  if (lib_id != MPT_GAMELIB_ID) {
+    return {false, "Game module ABI/recompiler ID differs (" +
+                       (lib_id.empty() ? std::string("missing id") : lib_id) + ")."};
+  }
+
+  return {true, "Built for this version and ready to play."};
+}
+
+struct BuildUiState {
+  std::mutex mtx;
+  bool running = false;
+  bool show_details = false;
+  bool last_ok = true;
+  bool check_ok = false;
+  double progress = 0.0;
+  std::string stage_title = "Idle";
+  std::string activity;
+  std::string check_message = "Select your Metroid Prime Trilogy (.rvz) disc image.";
+  std::string extracted_state = "none";
+  std::string error_message;
+  std::vector<std::string> log_lines;
+  std::string pending_dialog_path;
+  bool dialog_path_ready = false;
+
+  void append_log(std::string line) {
+    std::lock_guard lk(mtx);
+    log_lines.push_back(std::move(line));
+    if (log_lines.size() > 2000) {
+      log_lines.erase(log_lines.begin(), log_lines.begin() + 500);
+    }
+  }
+};
+
+void SDLCALL on_file_dialog_result(void* userdata, const char* const* filelist, int) {
+  auto* state = static_cast<BuildUiState*>(userdata);
+  if (!state || !filelist || !filelist[0]) {
+    return;
+  }
+  std::lock_guard lk(state->mtx);
+  state->pending_dialog_path = filelist[0];
+  state->dialog_path_ready = true;
+}
+
+bool run_tool_streaming(const std::vector<std::string>& args,
+                        const std::filesystem::path& cwd,
+                        BuildUiState* ui_state,
+                        std::ofstream* build_log,
+                        bool print_console,
+                        int* exit_code_out) {
+  auto on_out = [&](std::string_view line) {
+    if (build_log && build_log->is_open()) {
+      (*build_log) << line << '\n';
+      build_log->flush();
+    }
+    if (print_console) {
+      std::printf("%.*s\n", static_cast<int>(line.size()), line.data());
+    }
+    if (auto ev = mpt::proto::parse_protocol_line(line)) {
+      if (ui_state) {
+        std::lock_guard lk(ui_state->mtx);
+        switch (ev->kind) {
+        case mpt::proto::EventKind::Stage:
+          ui_state->stage_title = ev->text;
+          ui_state->progress = 0.0;
+          break;
+        case mpt::proto::EventKind::Progress:
+          if (ev->progress >= 0.0) ui_state->progress = ev->progress;
+          if (!ev->text.empty()) ui_state->activity = ev->text;
+          break;
+        case mpt::proto::EventKind::Check:
+          ui_state->check_ok = (ev->key == "ok");
+          ui_state->check_message = ev->text;
+          break;
+        case mpt::proto::EventKind::Extracted:
+          ui_state->extracted_state = ev->key;
+          break;
+        case mpt::proto::EventKind::Error:
+          ui_state->error_message = ev->text;
+          break;
+        case mpt::proto::EventKind::Info:
+        case mpt::proto::EventKind::Warn:
+        case mpt::proto::EventKind::Skip:
+          ui_state->activity = ev->text;
+          break;
+        default:
+          break;
+        }
+        ui_state->log_lines.emplace_back(line);
+      }
+      return;
+    }
+    if (ui_state) {
+      ui_state->append_log(std::string(line));
+    }
+  };
+
+  auto on_err = [&](std::string_view line) {
+    if (build_log && build_log->is_open()) {
+      (*build_log) << "[stderr] " << line << '\n';
+    }
+    if (print_console) {
+      std::fprintf(stderr, "%.*s\n", static_cast<int>(line.size()), line.data());
+    }
+    if (ui_state) {
+      ui_state->append_log("[stderr] " + std::string(line));
+    }
+  };
+
+  const auto pr = mpt::platform::run_process(args, cwd, on_out, on_err);
+  if (exit_code_out) {
+    *exit_code_out = pr.exit_code;
+  }
+  return pr.launched;
+}
+
+bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
+                              const std::filesystem::path& game_source,
+                              const std::string& target,
+                              bool poc_subset,
+                              BuildUiState* ui_state,
+                              bool print_console) {
+  const auto build_exe = find_tool_exe("mpt-build", "mpt_build");
+  const auto shader_exe = find_tool_exe("mpt-shaderprep", "mpt_shaderprep");
+  if (build_exe.empty()) {
+    if (ui_state) {
+      std::lock_guard lk(ui_state->mtx);
+      ui_state->error_message = "Missing mpt-build executable beside launcher.";
+      ui_state->last_ok = false;
+    } else {
+      std::fprintf(stderr, "Missing mpt-build executable beside launcher.\n");
+    }
+    return false;
+  }
+
+  std::error_code ec;
+  std::filesystem::create_directories(data_dir / "logs", ec);
+  std::ofstream blog(data_dir / "logs" / "last-build.log", std::ios::binary | std::ios::trunc);
+
+  // 1. mpt-build files
+  int rc = 1;
+  std::vector<std::string> files_args = {
+      build_exe.string(), "files",
+      "--data", data_dir.string(),
+      "--source", game_source.string(),
+      "--target", target,
+  };
+  if (!run_tool_streaming(files_args, {}, ui_state, &blog, print_console, &rc) || rc != 0) {
+    if (ui_state) {
+      std::lock_guard lk(ui_state->mtx);
+      if (ui_state->error_message.empty()) {
+        ui_state->error_message = "Preparing game files failed (exit " + std::to_string(rc) + ").";
+      }
+      ui_state->last_ok = false;
+    }
+    return false;
+  }
+
+  // 2. mpt-build code
+  std::vector<std::string> code_args = {
+      build_exe.string(), "code",
+      "--data", data_dir.string(),
+      "--target", target,
+  };
+  if (poc_subset) {
+    code_args.push_back("--poc-subset");
+  }
+  if (!run_tool_streaming(code_args, {}, ui_state, &blog, print_console, &rc) || rc != 0) {
+    if (ui_state) {
+      std::lock_guard lk(ui_state->mtx);
+      if (ui_state->error_message.empty()) {
+        ui_state->error_message = "Compiling game code failed (exit " + std::to_string(rc) + ").";
+      }
+      ui_state->last_ok = false;
+    }
+    return false;
+  }
+
+  // 3. mpt-shaderprep (exit 3 or failure warns without failing build, matching TriRod)
+  if (!shader_exe.empty()) {
+    std::vector<std::string> sp_args = {
+        shader_exe.string(),
+        "--data", data_dir.string(),
+    };
+    int sp_rc = 0;
+    run_tool_streaming(sp_args, {}, ui_state, &blog, print_console, &sp_rc);
+    if (sp_rc != 0 && sp_rc != 3 && ui_state) {
+      ui_state->append_log("Warning: shader preparation exited with code " + std::to_string(sp_rc));
+    }
+  }
+
+  if (ui_state) {
+    std::lock_guard lk(ui_state->mtx);
+    ui_state->stage_title = "Complete";
+    ui_state->progress = 1.0;
+    ui_state->activity = "Ready to Play";
+    ui_state->last_ok = true;
+    ui_state->error_message.clear();
+  }
+  return true;
+}
+
+int cmd_play(const std::filesystem::path& data_dir, const std::string& game_mod) {
+  const auto st = check_install_state(data_dir, game_mod);
+  if (!st.ready) {
+    std::fprintf(stderr, "Cannot launch game: %s\n", st.reason.c_str());
+    return 20;
+  }
+  const auto exe_p = data_dir / game_exe_filename();
+  std::string err;
+  std::vector<std::string> args = {
+      exe_p.string(),
+      "--data", data_dir.string(),
+      "--game", game_mod,
+  };
+  if (!mpt::platform::launch_detached_process(args, data_dir, &err)) {
+    std::fprintf(stderr, "Failed to start %s: %s\n", exe_p.string().c_str(), err.c_str());
+    return 21;
+  }
+  return 0;
+}
+
+void apply_visor_launcher_style() {
+  ImGuiStyle& s = ImGui::GetStyle();
+  s.WindowRounding = 0.0f;
+  s.ChildRounding = 3.0f;
+  s.FrameRounding = 3.0f;
+  s.FrameBorderSize = 1.0f;
+  s.WindowPadding = ImVec2(18.0f, 16.0f);
+  s.ItemSpacing = ImVec2(10.0f, 8.0f);
+
+  ImVec4* c = s.Colors;
+  c[ImGuiCol_WindowBg] = ImVec4(0.03f, 0.06f, 0.09f, 1.00f);
+  c[ImGuiCol_ChildBg] = ImVec4(0.05f, 0.09f, 0.13f, 0.90f);
+  c[ImGuiCol_Border] = ImVec4(0.16f, 0.62f, 0.78f, 0.65f);
+  c[ImGuiCol_Text] = ImVec4(0.88f, 0.96f, 0.99f, 1.00f);
+  c[ImGuiCol_TextDisabled] = ImVec4(0.45f, 0.60f, 0.68f, 1.00f);
+  c[ImGuiCol_FrameBg] = ImVec4(0.07f, 0.13f, 0.19f, 1.00f);
+  c[ImGuiCol_FrameBgHovered] = ImVec4(0.11f, 0.22f, 0.30f, 1.00f);
+  c[ImGuiCol_Button] = ImVec4(0.09f, 0.32f, 0.44f, 0.90f);
+  c[ImGuiCol_ButtonHovered] = ImVec4(0.16f, 0.56f, 0.74f, 0.95f);
+  c[ImGuiCol_ButtonActive] = ImVec4(0.95f, 0.62f, 0.18f, 0.95f);
+  c[ImGuiCol_PlotHistogram] = ImVec4(0.20f, 0.84f, 0.96f, 1.00f);
+  c[ImGuiCol_Header] = ImVec4(0.13f, 0.44f, 0.60f, 0.85f);
+  c[ImGuiCol_HeaderHovered] = ImVec4(0.18f, 0.58f, 0.78f, 0.90f);
+}
+
+struct CliOpts {
+  bool console = false;
+  bool version = false;
+  bool prepare = false;
+  bool prepare_shaders = false;
+  bool play = false;
+  bool smoke_test = false;
+  bool poc_subset = false;
+  std::filesystem::path data_dir;
+  std::filesystem::path game_source;
+  std::string target = "fe";
+  std::string game_mod = "fe";
+};
+
+CliOpts parse_cli(int argc, char** argv) {
+  CliOpts o{};
+  for (int i = 1; i < argc; ++i) {
+    std::string_view a = argv[i];
+    if (a == "--console") o.console = true;
+    else if (a == "--version") o.version = true;
+    else if (a == "--prepare") o.prepare = true;
+    else if (a == "--prepare-shaders") o.prepare_shaders = true;
+    else if (a == "--play") o.play = true;
+    else if (a == "--smoke-test") o.smoke_test = true;
+    else if (a == "--poc-subset") o.poc_subset = true;
+    else if (a == "--data" && i + 1 < argc) o.data_dir = argv[++i];
+    else if (a.starts_with("--data=")) o.data_dir = a.substr(7);
+    else if (a == "--game" && i + 1 < argc) {
+      std::string v = argv[++i];
+      if (v.find('.') != std::string::npos || v.find('/') != std::string::npos ||
+          v.find('\\') != std::string::npos) {
+        o.game_source = v;
+      } else {
+        o.game_mod = v;
+      }
+    } else if (a.starts_with("--game=")) {
+      o.game_source = a.substr(7);
+    } else if (a == "--target" && i + 1 < argc) o.target = argv[++i];
+  }
+  return o;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  const CliOpts cli = parse_cli(argc, argv);
+  if (cli.version) {
+    std::printf("MPT-Launcher %s gamelib=%s gamebuild=%s\n",
+                MPT_VERSION, MPT_GAMELIB_ID, MPT_GAMEBUILD_ID);
+    return 0;
+  }
+
+  if (cli.console || cli.prepare || cli.prepare_shaders || cli.smoke_test) {
+    mpt::platform::attach_or_open_console();
+  }
+
+  const std::filesystem::path data_dir =
+      cli.data_dir.empty() ? mpt::platform::get_user_data_dir() : cli.data_dir;
+
+  if (cli.prepare) {
+    if (cli.game_source.empty()) {
+      std::fprintf(stderr, "--prepare requires --game=<path-to-rvz>\n");
+      return 2;
+    }
+    const bool ok = execute_prepare_pipeline(
+        data_dir, cli.game_source, cli.target, cli.poc_subset, nullptr, true);
+    return ok ? 0 : 1;
+  }
+
+  if (cli.prepare_shaders) {
+    const auto shader_exe = find_tool_exe("mpt-shaderprep", "mpt_shaderprep");
+    if (shader_exe.empty()) {
+      std::fprintf(stderr, "Missing mpt-shaderprep executable.\n");
+      return 1;
+    }
+    int rc = 1;
+    run_tool_streaming({shader_exe.string(), "--data", data_dir.string()},
+                       {}, nullptr, nullptr, true, &rc);
+    return (rc == 0 || rc == 3) ? 0 : 1;
+  }
+
+  if (cli.play) {
+    return cmd_play(data_dir, cli.game_mod);
+  }
+
+  // GUI / Smoke-test mode (SDL3 2D Renderer + ImGui — NO Vulkan)
+  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
+    std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+    return 1;
+  }
+
+  SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+  if (cli.smoke_test) {
+    win_flags |= SDL_WINDOW_HIDDEN;
+  }
+
+  SDL_Window* window = SDL_CreateWindow(
+      "Metroid Prime Trilogy — Launcher & Setup", 860, 560, win_flags);
+  SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
+  if (!window || !renderer) {
+    std::fprintf(stderr, "SDL window/renderer creation failed: %s\n", SDL_GetError());
+    if (window) SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 1;
+  }
+
+  IMGUI_CHECKVERSION();
+  ImGui::CreateContext();
+  ImGuiIO& io = ImGui::GetIO();
+  io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+  io.IniFilename = nullptr;
+  apply_visor_launcher_style();
+
+  ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+  ImGui_ImplSDLRenderer3_Init(renderer);
+
+  const auto ini_path = data_dir / "mpt-launcher.ini";
+  LauncherIni ini = load_launcher_ini(ini_path);
+  char source_buf[1024]{};
+  std::snprintf(source_buf, sizeof(source_buf), "%s", ini.game_source.c_str());
+
+  int target_idx = 0;
+  for (int i = 0; i < 5; ++i) {
+    if (ini.target == kTargetChoices[i]) {
+      target_idx = i;
+      break;
+    }
+  }
+
+  BuildUiState ui_state;
+  std::thread worker;
+  auto join_worker_if_finished = [&]() {
+    bool is_running = false;
+    {
+      std::lock_guard lk(ui_state.mtx);
+      is_running = ui_state.running;
+    }
+    if (!is_running && worker.joinable()) {
+      worker.join();
+    }
+  };
+
+  auto trigger_check = [&](const std::string& src_path, const std::string& tgt) {
+    join_worker_if_finished();
+    const auto build_exe = find_tool_exe("mpt-build", "mpt_build");
+    if (build_exe.empty() || src_path.empty()) return;
+    {
+      std::lock_guard lk(ui_state.mtx);
+      if (ui_state.running) return;
+      ui_state.running = true;
+      ui_state.stage_title = "Checking game image";
+      ui_state.progress = 0.0;
+      ui_state.error_message.clear();
+    }
+    worker = std::thread([&, build_exe, src_path, tgt]() {
+      int rc = 1;
+      run_tool_streaming(
+          {build_exe.string(), "check", "--data", data_dir.string(),
+           "--source", src_path, "--target", tgt},
+          {}, &ui_state, nullptr, false, &rc);
+      std::lock_guard lk(ui_state.mtx);
+      ui_state.running = false;
+      ui_state.stage_title = "Idle";
+      ui_state.progress = 0.0;
+    });
+  };
+
+  if (!cli.smoke_test && !ini.game_source.empty()) {
+    trigger_check(ini.game_source, ini.target);
+  }
+
+  bool running = true;
+  int frames = 0;
+  while (running) {
+    SDL_Event ev{};
+    while (SDL_PollEvent(&ev)) {
+      ImGui_ImplSDL3_ProcessEvent(&ev);
+      if (ev.type == SDL_EVENT_QUIT) {
+        running = false;
+      }
+    }
+    if (!running) break;
+
+    join_worker_if_finished();
+
+    // Handle Browse dialog result
+    {
+      std::string picked;
+      {
+        std::lock_guard lk(ui_state.mtx);
+        if (ui_state.dialog_path_ready) {
+          picked = ui_state.pending_dialog_path;
+          ui_state.dialog_path_ready = false;
+        }
+      }
+      if (!picked.empty()) {
+        std::snprintf(source_buf, sizeof(source_buf), "%s", picked.c_str());
+        ini.game_source = picked;
+        ini.target = kTargetChoices[target_idx];
+        save_launcher_ini(ini_path, ini);
+        trigger_check(ini.game_source, ini.target);
+      }
+    }
+
+    ImGui_ImplSDLRenderer3_NewFrame();
+    ImGui_ImplSDL3_NewFrame();
+    ImGui::NewFrame();
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->Pos);
+    ImGui::SetNextWindowSize(vp->Size);
+    ImGui::Begin("MPT_Launcher_Root", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize);
+
+    ImGui::TextColored(ImVec4(0.24f, 0.88f, 0.98f, 1.0f),
+                       "METROID PRIME TRILOGY — NATIVE PC RECOMPILER & LAUNCHER");
+    ImGui::TextDisabled("Version %s | Runtime ID %s | GameLib ID %s",
+                        MPT_VERSION, MPT_GAMEBUILD_ID, MPT_GAMELIB_ID);
+    ImGui::Separator();
+
+    bool busy = false;
+    bool check_ok = false;
+    bool show_details = false;
+    double progress = 0.0;
+    std::string stage, activity, check_msg, err_msg;
+    std::vector<std::string> logs_copy;
+    {
+      std::lock_guard lk(ui_state.mtx);
+      busy = ui_state.running;
+      check_ok = ui_state.check_ok;
+      show_details = ui_state.show_details;
+      progress = ui_state.progress;
+      stage = ui_state.stage_title;
+      activity = ui_state.activity;
+      check_msg = ui_state.check_message;
+      err_msg = ui_state.error_message;
+      if (show_details) logs_copy = ui_state.log_lines;
+    }
+
+    ImGui::BeginDisabled(busy);
+    ImGui::Text("1. Disc Image (.rvz / .wia):");
+    ImGui::SetNextItemWidth(-140.0f);
+    if (ImGui::InputText("##source", source_buf, sizeof(source_buf),
+                         ImGuiInputTextFlags_EnterReturnsTrue)) {
+      ini.game_source = source_buf;
+      save_launcher_ini(ini_path, ini);
+      trigger_check(ini.game_source, kTargetChoices[target_idx]);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Browse...", ImVec2(120.0f, 0.0f))) {
+      static const SDL_DialogFileFilter filters[] = {
+          {"Wii RVZ/WIA Disc", "rvz;wia"},
+          {"All Files", "*"},
+      };
+      SDL_ShowOpenFileDialog(on_file_dialog_result, &ui_state, window, filters, 2, nullptr, false);
+    }
+
+    ImGui::Text("2. Recompile Target:");
+    ImGui::SetNextItemWidth(340.0f);
+    if (ImGui::Combo("##target", &target_idx, kTargetLabels, 5)) {
+      ini.target = kTargetChoices[target_idx];
+      save_launcher_ini(ini_path, ini);
+      if (!ini.game_source.empty()) {
+        trigger_check(ini.game_source, ini.target);
+      }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::TextColored(check_ok ? ImVec4(0.32f, 0.90f, 0.56f, 1.0f)
+                                : ImVec4(0.95f, 0.72f, 0.28f, 1.0f),
+                       "Source: %s", check_msg.c_str());
+
+    const auto install_st = check_install_state(data_dir, kTargetChoices[target_idx]);
+    ImGui::TextColored(install_st.ready ? ImVec4(0.32f, 0.90f, 0.56f, 1.0f)
+                                        : ImVec4(0.90f, 0.80f, 0.45f, 1.0f),
+                       "Build Status: %s", install_st.reason.c_str());
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(busy || !install_st.ready);
+    if (ImGui::Button("Play", ImVec2(150.0f, 38.0f))) {
+      const std::string play_mod =
+          (std::strcmp(kTargetChoices[target_idx], "all") == 0) ? "fe" : kTargetChoices[target_idx];
+      cmd_play(data_dir, play_mod);
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy || !check_ok);
+    if (ImGui::Button("Build Game", ImVec2(160.0f, 38.0f))) {
+      join_worker_if_finished();
+      ini.game_source = source_buf;
+      ini.target = kTargetChoices[target_idx];
+      save_launcher_ini(ini_path, ini);
+      {
+        std::lock_guard lk(ui_state.mtx);
+        ui_state.running = true;
+        ui_state.log_lines.clear();
+        ui_state.error_message.clear();
+      }
+      worker = std::thread([&, src = ini.game_source, tgt = ini.target]() {
+        execute_prepare_pipeline(data_dir, src, tgt, false, &ui_state, false);
+        std::lock_guard lk(ui_state.mtx);
+        ui_state.running = false;
+      });
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Prepare Shaders", ImVec2(160.0f, 38.0f))) {
+      join_worker_if_finished();
+      const auto shader_exe = find_tool_exe("mpt-shaderprep", "mpt_shaderprep");
+      if (!shader_exe.empty()) {
+        std::lock_guard lk(ui_state.mtx);
+        ui_state.running = true;
+        ui_state.log_lines.clear();
+        ui_state.error_message.clear();
+        worker = std::thread([&, shader_exe]() {
+          int rc = 1;
+          run_tool_streaming({shader_exe.string(), "--data", data_dir.string()},
+                             {}, &ui_state, nullptr, false, &rc);
+          std::lock_guard lk2(ui_state.mtx);
+          ui_state.running = false;
+        });
+      }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Show details", &show_details)) {
+      std::lock_guard lk(ui_state.mtx);
+      ui_state.show_details = show_details;
+    }
+
+    ImGui::Spacing();
+    ImGui::Text("Stage: %s   %s", stage.c_str(), activity.c_str());
+    ImGui::ProgressBar(static_cast<float>(progress), ImVec2(-1.0f, 0.0f));
+
+    if (!err_msg.empty()) {
+      ImGui::TextColored(ImVec4(0.98f, 0.36f, 0.36f, 1.0f), "Error: %s", err_msg.c_str());
+    }
+
+    if (show_details) {
+      ImGui::BeginChild("DetailsLog", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
+      for (const auto& l : logs_copy) {
+        ImGui::TextUnformatted(l.c_str());
+      }
+      if (ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) {
+        ImGui::SetScrollHereY(1.0f);
+      }
+      ImGui::EndChild();
+    }
+
+    ImGui::End();
+
+    ImGui::Render();
+    SDL_SetRenderDrawColor(renderer, 8, 15, 22, 255);
+    SDL_RenderClear(renderer);
+    ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
+    SDL_RenderPresent(renderer);
+
+    ++frames;
+    if (cli.smoke_test && frames >= 4) {
+      running = false;
+    }
+  }
+
+  if (worker.joinable()) {
+    worker.join();
+  }
+
+  ImGui_ImplSDLRenderer3_Shutdown();
+  ImGui_ImplSDL3_Shutdown();
+  ImGui::DestroyContext();
+  SDL_DestroyRenderer(renderer);
+  SDL_DestroyWindow(window);
+  SDL_Quit();
+
+  if (cli.smoke_test) {
+    std::printf("MPT-Launcher smoke test OK (frames=%d, data_dir=%s)\n",
+                frames, data_dir.string().c_str());
+  }
+  return 0;
+}

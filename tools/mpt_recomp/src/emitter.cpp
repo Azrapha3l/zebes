@@ -762,6 +762,7 @@ bool emit_cpp_module(const AnalysisResult& analysis,
     hdr << "#pragma once\n"
         << "#include \"mpt/memory/guest_memory.hpp\"\n"
         << "#include \"mpt/runtime/dispatch.hpp\"\n"
+        << "#include \"mpt/runtime/gamelib_abi.hpp\"\n"
         << "#include \"mpt/runtime/ppc_context.hpp\"\n"
         << "#include \"mpt/runtime/ppc_helpers.hpp\"\n"
         << "#include <span>\n\n"
@@ -858,7 +859,21 @@ bool emit_cpp_module(const AnalysisResult& analysis,
         << "std::span<const mpt::rt::GuestFunctionEntry> function_table() {\n"
         << "  return kTable;\n"
         << "}\n"
-        << "} // namespace\n";
+        << "} // namespace\n\n"
+        << "#ifndef MPT_STATIC_MODULE\n"
+        << "extern \"C\" MPT_GAMELIB_EXPORT const mpt::rt::MptGameLibTables* mpt_gamelib_tables() {\n"
+        << "  static constexpr mpt::rt::MptGameLibTables kAbi{\n"
+        << "      mpt::rt::kGameLibAbiVersion,\n"
+        << "      \"" << opts.gamelib_id << "\",\n"
+        << "      \"" << opts.module_prefix << "\",\n"
+        << "      " << hex32(analysis.entry_point) << ",\n"
+        << "      mpt::generated::" << opts.module_prefix << "::kTable,\n"
+        << "      sizeof(mpt::generated::" << opts.module_prefix << "::kTable) / sizeof(mpt::rt::GuestFunctionEntry),\n"
+        << "      &mpt::generated::" << opts.module_prefix << "::set_dispatcher,\n"
+        << "  };\n"
+        << "  return &kAbi;\n"
+        << "}\n"
+        << "#endif\n";
     const std::string s = tbl.str();
     if (!mpt::platform::atomic_write_file(
             opts.output_dir / (opts.module_prefix + "_table.cpp"),

@@ -5,6 +5,8 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mpt::platform {
@@ -55,5 +57,28 @@ void attach_or_open_console();
 
 // Returns current process ID.
 std::uint32_t current_process_id() noexcept;
+
+struct ProcessResult {
+  bool launched = false;
+  int exit_code = -1;
+};
+
+// Executes a child process synchronously, streaming stdout and stderr lines via callbacks.
+ProcessResult run_process(
+    const std::vector<std::string>& args,
+    const std::filesystem::path& working_dir = {},
+    const std::function<void(std::string_view)>& on_stdout_line = {},
+    const std::function<void(std::string_view)>& on_stderr_line = {},
+    const std::vector<std::pair<std::string, std::string>>& extra_env = {});
+
+// Launches a detached child process without waiting for exit (used by Launcher Play).
+bool launch_detached_process(const std::vector<std::string>& args,
+                             const std::filesystem::path& working_dir = {},
+                             std::string* error_out = nullptr);
+
+// Dynamic library loading (.dll on Windows, .so/.dylib on POSIX).
+void* open_dynamic_library(const std::filesystem::path& path, std::string* error_out = nullptr);
+void* get_library_symbol(void* handle, const char* symbol_name);
+void close_dynamic_library(void* handle);
 
 } // namespace mpt::platform

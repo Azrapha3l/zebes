@@ -32,30 +32,46 @@
 
 ## 3. Configure, Build, and Test (Command Line)
 
+CMake builds only runtime libraries, `link-kit/`, and tools (`MPT-Launcher`, `mpt-build`, `mpt_recomp`, `mpt-shaderprep`, `mpt_inspect`, `mpt_tests`). **CMake never builds the final `MetroidPrimeTrilogy` game executable** — that is linked on the user's machine by `mpt-build` / `MPT-Launcher` from the user's disc image.
+
 ```powershell
 # Configure (Debug)
 cmake --preset windows-ucrt64-clang-debug
 
-# Build all targets (library modules, MetroidPrimeTrilogy, mpt_inspect, mpt_tests)
+# Build all tools, runtime link-kit, and tests
 cmake --build --preset windows-ucrt64-clang-debug
 
 # Run automated unit tests
 ctest --preset windows-ucrt64-clang-debug --output-on-failure
 ```
 
-Release build:
+Release build and staging:
 ```powershell
 cmake --preset windows-ucrt64-clang-release
 cmake --build --preset windows-ucrt64-clang-release
 ctest --preset windows-ucrt64-clang-release --output-on-failure
+
+# Optional: stage redistributable tools + link-kit (zero game data/binaries)
+powershell -ExecutionPolicy Bypass -File setup\pack_tools.ps1
 ```
 
-## 4. Runtime Diagnostics & CLI Flags
+## 4. Launcher & Preparer Workflow (`MPT-Launcher`)
 
+Launch `MPT-Launcher.exe` (or run headless CLI mode) to select a `Metroid Prime Trilogy` `.rvz` image, extract game files, recompile game modules (`mpt_<mod>.dll`), link `MetroidPrimeTrilogy.exe` from `link-kit/`, and prepare Vulkan pipeline caches:
+
+```powershell
+MPT-Launcher.exe --prepare --data <install-dir> --game=<path-to-rvz> --target fe
+MPT-Launcher.exe --play --data <install-dir> --game fe
+```
+
+Runtime CLI flags supported by the generated `MetroidPrimeTrilogy` executable:
+
+- `--data <dir>`: Override user data / install directory holding `extracted/` and `cache/`
+- `--game <fe|mp1|mp2|mp3>`: Select initial module DLL (`mpt_<game>.dll`, default `fe`)
 - `--console`: Attach/open diagnostic console on Windows
 - `--verbose`: Enable `Trace`/`Debug` log output
 - `--vk-validation`: Enable `VK_LAYER_KHRONOS_validation` and debug messenger
-- `--smoke-test`: Initialize SDL3 + Vulkan 1.3 + Visor UI, render validation frames, and exit 0 (for automated CI/health checks)
+- `--smoke-test`: Initialize runtime + SDL3 + Vulkan 1.3 + Visor UI, render validation frames, and exit 0
 
 ## 5. Future Linux / Steam Deck Notes
 

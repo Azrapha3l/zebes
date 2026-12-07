@@ -1,0 +1,15 @@
+add_executable(MPT-Launcher
+  main.cpp
+)
+target_include_directories(MPT-Launcher PRIVATE
+  "${CMAKE_SOURCE_DIR}/tools/common"
+)
+target_link_libraries(MPT-Launcher PRIVATE
+  mpt_build_ids
+  mpt_platform
+  mpt_diagnostics
+  mpt_config
+  imgui_sdlrenderer
+  SDL3::SDL3
+)
+mpt_set_warnings(MPT-Launcher)

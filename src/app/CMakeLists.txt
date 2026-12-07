@@ -1,16 +1,81 @@
-add_executable(MetroidPrimeTrilogy
+# Note: CMake builds mpt_app_runtime (static archive) and stages link-kit/,
+# NEVER the final MetroidPrimeTrilogy game executable.
+# The game executable and game module DLLs are built on the user's machine by MPT-Launcher / mpt-build.
+
+add_library(mpt_app_runtime STATIC
   main.cpp
+  gamelib_loader.cpp
 )
-target_link_libraries(MetroidPrimeTrilogy PRIVATE
+target_link_libraries(mpt_app_runtime PUBLIC
+  mpt_build_ids
   mpt_platform
   mpt_diagnostics
   mpt_config
   mpt_memory
+  mpt_runtime
   mpt_disc
   mpt_input
   mpt_gx
   mpt_vk
   mpt_ui
   SDL3::SDL3
+  Vulkan::Vulkan
+  ${MPT_ZSTD_TARGET}
 )
-mpt_set_warnings(MetroidPrimeTrilogy)
+mpt_set_warnings(mpt_app_runtime)
+
+set(_link_kit_dir "${CMAKE_BINARY_DIR}/link-kit")
+set(_whole_archives
+  "$<TARGET_FILE:mpt_app_runtime>"
+  "$<TARGET_FILE:mpt_runtime>"
+  "$<TARGET_FILE:mpt_memory>"
+)
+set(_normal_archives
+  "$<TARGET_FILE:mpt_ui>"
+  "$<TARGET_FILE:mpt_vk>"
+  "$<TARGET_FILE:mpt_gx>"
+  "$<TARGET_FILE:mpt_input>"
+  "$<TARGET_FILE:mpt_disc>"
+  "$<TARGET_FILE:mpt_config>"
+  "$<TARGET_FILE:mpt_diagnostics>"
+  "$<TARGET_FILE:mpt_platform>"
+  "$<TARGET_FILE:imgui>"
+  "$<TARGET_FILE:imgui_core>"
+)
+set(_external_libs
+  "$<TARGET_LINKER_FILE:SDL3::SDL3>"
+  "$<TARGET_LINKER_FILE:Vulkan::Vulkan>"
+  "$<TARGET_LINKER_FILE:${MPT_ZSTD_TARGET}>"
+)
+if(WIN32)
+  set(_sys_flags "-ldbghelp;-lwinmm;-lole32;-luuid;-lshell32;-Wl,--export-all-symbols")
+else()
+  set(_sys_flags "-lpthread;-ldl;-lm;-Wl,--export-dynamic")
+endif()
+
+add_custom_target(mpt_link_kit ALL
+  COMMAND "${CMAKE_COMMAND}"
+    "-DLINK_KIT_DIR=${_link_kit_dir}"
+    "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+    "-DRUNTIME_ARCHIVES=${_whole_archives};${_normal_archives}"
+    "-DWHOLE_ARCHIVE_LIBS=${_whole_archives}"
+    "-DNORMAL_ARCHIVE_LIBS=${_normal_archives}"
+    "-DEXTERNAL_LINKER_LIBS=${_external_libs}"
+    "-DSYSTEM_LINK_FLAGS=${_sys_flags}"
+    -P "${CMAKE_SOURCE_DIR}/cmake/StageLinkKit.cmake"
+  DEPENDS
+    mpt_app_runtime
+    mpt_ui
+    mpt_vk
+    mpt_gx
+    mpt_input
+    mpt_disc
+    mpt_runtime
+    mpt_memory
+    mpt_config
+    mpt_diagnostics
+    mpt_platform
+    imgui
+    imgui_core
+  COMMENT "Staging self-contained link-kit in ${_link_kit_dir}"
+)

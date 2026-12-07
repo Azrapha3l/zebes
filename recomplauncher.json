@@ -1,0 +1,47 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Metroid Prime Trilogy",
+  "repo": "Azrapha3l/mpt-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of Metroid Prime Trilogy (Nintendo Wii, R3ME01): .rvz or .wia disc image.",
+      "formats": [
+        { "type": "file", "extensions": ["rvz", "wia"] }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": ["MPT-Launcher.exe"],
+    "args": ["--prepare", "--data", "{data}", "--game={input:game}", "--target", "all"],
+    "label": "Extracting, recompiling, linking, and preparing shaders from your disc image",
+    "done": ["{data}/mpt-install.json"],
+    "keeps_copy": false
+  },
+  "start": {
+    "program": ["MPT-Launcher.exe"],
+    "args": ["--play", "--data", "{data}", "--game", "fe"]
+  },
+  "folders": {
+    "game": [{ "path": "{data}/extracted" }],
+    "saves": [{ "path": "{data}/save" }],
+    "logs": [{ "path": "{data}/logs" }]
+  },
+  "saves": ["{data}/save"],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/mpt.ini" }]
+    }
+  ],
+  "exit_codes": {
+    "0": "ok",
+    "20": "The game executable or module is missing or built for another runtime version. Run Setup/Prepare again.",
+    "21": "MetroidPrimeTrilogy.exe failed to launch. Run Setup/Prepare again."
+  },
+  "system": {
+    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } }
+  }
+}

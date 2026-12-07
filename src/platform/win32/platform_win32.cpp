@@ -12,9 +12,13 @@
 #include <io.h>
 #include <timeapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
+#include <map>
 #include <mutex>
+#include <thread>
 
 namespace mpt::platform {
 namespace {
@@ -312,6 +316,285 @@ void attach_or_open_console() {
 
 std::uint32_t current_process_id() noexcept {
   return static_cast<std::uint32_t>(GetCurrentProcessId());
+}
+
+namespace {
+
+std::wstring utf8_to_wide(std::string_view utf8) {
+  if (utf8.empty()) {
+    return {};
+  }
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) {
+    return {};
+  }
+  std::wstring out(static_cast<std::size_t>(needed), L'\0');
+  MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+  return out;
+}
+
+std::string wide_to_utf8(std::wstring_view wide) {
+  if (wide.empty()) {
+    return {};
+  }
+  const int needed = WideCharToMultiByte(
+      CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+  if (needed <= 0) {
+    return {};
+  }
+  std::string out(static_cast<std::size_t>(needed), '\0');
+  WideCharToMultiByte(
+      CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+  return out;
+}
+
+std::wstring quote_win_arg(std::wstring_view arg) {
+  if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring_view::npos) {
+    return std::wstring(arg);
+  }
+  std::wstring out;
+  out.push_back(L'"');
+  for (std::size_t i = 0; i < arg.size(); ++i) {
+    std::size_t backslashes = 0;
+    while (i < arg.size() && arg[i] == L'\\') {
+      ++backslashes;
+      ++i;
+    }
+    if (i == arg.size()) {
+      out.append(backslashes * 2u, L'\\');
+      break;
+    }
+    if (arg[i] == L'"') {
+      out.append(backslashes * 2u + 1u, L'\\');
+      out.push_back(L'"');
+    } else {
+      out.append(backslashes, L'\\');
+      out.push_back(arg[i]);
+    }
+  }
+  out.push_back(L'"');
+  return out;
+}
+
+std::wstring build_command_line(const std::vector<std::string>& args) {
+  std::wstring cmd;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) {
+      cmd.push_back(L' ');
+    }
+    cmd += quote_win_arg(utf8_to_wide(args[i]));
+  }
+  return cmd;
+}
+
+std::vector<wchar_t> build_env_block(const std::vector<std::pair<std::string, std::string>>& extra) {
+  if (extra.empty()) {
+    return {};
+  }
+  struct CaseInsensitiveLess {
+    bool operator()(const std::wstring& a, const std::wstring& b) const {
+      return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    }
+  };
+  std::map<std::wstring, std::wstring, CaseInsensitiveLess> env_map;
+
+  LPWCH raw = GetEnvironmentStringsW();
+  if (raw) {
+    for (const wchar_t* p = raw; *p != L'\0'; p += std::wcslen(p) + 1) {
+      std::wstring_view entry(p);
+      const std::size_t eq = entry.find(L'=', 1);
+      if (eq != std::wstring_view::npos) {
+        env_map[std::wstring(entry.substr(0, eq))] = std::wstring(entry.substr(eq + 1));
+      }
+    }
+    FreeEnvironmentStringsW(raw);
+  }
+  for (const auto& [k, v] : extra) {
+    env_map[utf8_to_wide(k)] = utf8_to_wide(v);
+  }
+
+  std::vector<wchar_t> block;
+  for (const auto& [k, v] : env_map) {
+    block.insert(block.end(), k.begin(), k.end());
+    block.push_back(L'=');
+    block.insert(block.end(), v.begin(), v.end());
+    block.push_back(L'\0');
+  }
+  block.push_back(L'\0');
+  return block;
+}
+
+void pump_pipe_lines(HANDLE pipe_read, const std::function<void(std::string_view)>& cb) {
+  char buf[4096];
+  std::string pending;
+  DWORD bytes_read = 0;
+  while (ReadFile(pipe_read, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
+    pending.append(buf, bytes_read);
+    std::size_t pos = 0;
+    while (true) {
+      const std::size_t nl = pending.find('\n', pos);
+      if (nl == std::string::npos) {
+        break;
+      }
+      std::size_t len = nl - pos;
+      if (len > 0 && pending[pos + len - 1] == '\r') {
+        --len;
+      }
+      if (cb) {
+        cb(std::string_view(pending.data() + pos, len));
+      }
+      pos = nl + 1;
+    }
+    if (pos > 0) {
+      pending.erase(0, pos);
+    }
+  }
+  if (!pending.empty() && cb) {
+    if (pending.back() == '\r') {
+      pending.pop_back();
+    }
+    cb(pending);
+  }
+}
+
+} // namespace
+
+ProcessResult run_process(
+    const std::vector<std::string>& args,
+    const std::filesystem::path& working_dir,
+    const std::function<void(std::string_view)>& on_stdout_line,
+    const std::function<void(std::string_view)>& on_stderr_line,
+    const std::vector<std::pair<std::string, std::string>>& extra_env) {
+  ProcessResult res{};
+  if (args.empty()) {
+    return res;
+  }
+
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+
+  HANDLE out_read = nullptr;
+  HANDLE out_write = nullptr;
+  HANDLE err_read = nullptr;
+  HANDLE err_write = nullptr;
+  if (!CreatePipe(&out_read, &out_write, &sa, 0) ||
+      !CreatePipe(&err_read, &err_write, &sa, 0)) {
+    if (out_read) CloseHandle(out_read);
+    if (out_write) CloseHandle(out_write);
+    if (err_read) CloseHandle(err_read);
+    if (err_write) CloseHandle(err_write);
+    return res;
+  }
+
+  SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0);
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  si.hStdOutput = out_write;
+  si.hStdError = err_write;
+
+  PROCESS_INFORMATION pi{};
+  std::wstring cmd = build_command_line(args);
+  std::vector<wchar_t> env_block = build_env_block(extra_env);
+  const wchar_t* cwd_ptr = working_dir.empty() ? nullptr : working_dir.c_str();
+  DWORD flags = CREATE_NO_WINDOW;
+  if (!env_block.empty()) {
+    flags |= CREATE_UNICODE_ENVIRONMENT;
+  }
+
+  const BOOL ok = CreateProcessW(
+      nullptr,
+      cmd.data(),
+      nullptr,
+      nullptr,
+      TRUE,
+      flags,
+      env_block.empty() ? nullptr : env_block.data(),
+      cwd_ptr,
+      &si,
+      &pi);
+
+  CloseHandle(out_write);
+  CloseHandle(err_write);
+
+  if (!ok) {
+    CloseHandle(out_read);
+    CloseHandle(err_read);
+    return res;
+  }
+
+  res.launched = true;
+  std::thread t_out([&] { pump_pipe_lines(out_read, on_stdout_line); });
+  std::thread t_err([&] { pump_pipe_lines(err_read, on_stderr_line); });
+  t_out.join();
+  t_err.join();
+
+  CloseHandle(out_read);
+  CloseHandle(err_read);
+
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD exit_code = 1;
+  GetExitCodeProcess(pi.hProcess, &exit_code);
+  res.exit_code = static_cast<int>(exit_code);
+
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return res;
+}
+
+bool launch_detached_process(const std::vector<std::string>& args,
+                             const std::filesystem::path& working_dir,
+                             std::string* error_out) {
+  if (args.empty()) {
+    if (error_out) {
+      *error_out = "Empty launch command.";
+    }
+    return false;
+  }
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  std::wstring cmd = build_command_line(args);
+  const wchar_t* cwd_ptr = working_dir.empty() ? nullptr : working_dir.c_str();
+
+  if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                      NORMAL_PRIORITY_CLASS, nullptr, cwd_ptr, &si, &pi)) {
+    if (error_out) {
+      *error_out = "CreateProcessW failed with error " + std::to_string(GetLastError());
+    }
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
+void* open_dynamic_library(const std::filesystem::path& path, std::string* error_out) {
+  HMODULE mod = LoadLibraryW(path.c_str());
+  if (!mod && error_out) {
+    *error_out = "LoadLibraryW failed for '" + wide_to_utf8(path.wstring()) +
+                 "' (error " + std::to_string(GetLastError()) + ")";
+  }
+  return reinterpret_cast<void*>(mod);
+}
+
+void* get_library_symbol(void* handle, const char* symbol_name) {
+  if (!handle || !symbol_name) {
+    return nullptr;
+  }
+  return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(handle), symbol_name));
+}
+
+void close_dynamic_library(void* handle) {
+  if (handle) {
+    FreeLibrary(reinterpret_cast<HMODULE>(handle));
+  }
 }
 
 } // namespace mpt::platform

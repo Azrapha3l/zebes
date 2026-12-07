@@ -20,7 +20,7 @@ std::uint32_t parse_hex(const char* s) {
 int main(int argc, char** argv) {
   if (argc < 3) {
     std::fprintf(stderr,
-                 "Usage: mpt_recomp <input.dol> [--census] [--analyze] [--all] [--func <hex>] [--out <dir>] [--prefix <name>] [--limit <n>]\n");
+                 "Usage: mpt_recomp <input.dol> [--census] [--analyze] [--all] [--func <hex>] [--out <dir>] [--prefix <name>] [--gamelib-id <id>] [--limit <n>]\n");
     return 2;
   }
 
@@ -43,8 +43,12 @@ int main(int argc, char** argv) {
       opts.output_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) {
       opts.module_prefix = argv[++i];
-    } else if (std::strcmp(argv[i], "--limit") == 0 && i + 1 < argc) {
+    } else if (std::strcmp(argv[i], "--gamelib-id") == 0 && i + 1 < argc) {
+      opts.gamelib_id = argv[++i];
+    } else if ((std::strcmp(argv[i], "--limit") == 0 || std::strcmp(argv[i], "--max-funcs") == 0) &&
+               i + 1 < argc) {
       opts.max_functions = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+      do_all = true;
     } else {
       std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
       return 2;

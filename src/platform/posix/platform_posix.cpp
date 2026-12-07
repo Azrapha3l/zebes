@@ -3,7 +3,9 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -199,6 +201,186 @@ void attach_or_open_console() {}
 
 std::uint32_t current_process_id() noexcept {
   return static_cast<std::uint32_t>(getpid());
+}
+
+ProcessResult run_process(
+    const std::vector<std::string>& args,
+    const std::filesystem::path& working_dir,
+    const std::function<void(std::string_view)>& on_stdout_line,
+    const std::function<void(std::string_view)>& on_stderr_line,
+    const std::vector<std::pair<std::string, std::string>>& extra_env) {
+  ProcessResult res{};
+  if (args.empty()) {
+    return res;
+  }
+
+  int out_pipe[2]{-1, -1};
+  int err_pipe[2]{-1, -1};
+  if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+    if (out_pipe[0] >= 0) close(out_pipe[0]);
+    if (out_pipe[1] >= 0) close(out_pipe[1]);
+    if (err_pipe[0] >= 0) close(err_pipe[0]);
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
+    return res;
+  }
+
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(out_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[0]);
+    close(err_pipe[1]);
+    return res;
+  }
+
+  if (pid == 0) {
+    dup2(out_pipe[1], STDOUT_FILENO);
+    dup2(err_pipe[1], STDERR_FILENO);
+    close(out_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[0]);
+    close(err_pipe[1]);
+    if (!working_dir.empty()) {
+      (void)chdir(working_dir.c_str());
+    }
+    for (const auto& [k, v] : extra_env) {
+      setenv(k.c_str(), v.c_str(), 1);
+    }
+    std::vector<char*> cargs;
+    cargs.reserve(args.size() + 1);
+    for (const auto& s : args) {
+      cargs.push_back(const_cast<char*>(s.c_str()));
+    }
+    cargs.push_back(nullptr);
+    execvp(cargs[0], cargs.data());
+    _exit(127);
+  }
+
+  close(out_pipe[1]);
+  close(err_pipe[1]);
+  res.launched = true;
+
+  std::string out_pending;
+  std::string err_pending;
+  bool out_open = true;
+  bool err_open = true;
+  auto flush_lines = [](std::string& pending,
+                        const std::function<void(std::string_view)>& cb,
+                        bool eof) {
+    std::size_t pos = 0;
+    while (true) {
+      const std::size_t nl = pending.find('\n', pos);
+      if (nl == std::string::npos) {
+        break;
+      }
+      if (cb) {
+        cb(std::string_view(pending.data() + pos, nl - pos));
+      }
+      pos = nl + 1;
+    }
+    if (pos > 0) {
+      pending.erase(0, pos);
+    }
+    if (eof && !pending.empty()) {
+      if (cb) {
+        cb(pending);
+      }
+      pending.clear();
+    }
+  };
+
+  while (out_open || err_open) {
+    pollfd fds[2]{};
+    nfds_t nfds = 0;
+    if (out_open) {
+      fds[nfds++] = pollfd{out_pipe[0], POLLIN, 0};
+    }
+    if (err_open) {
+      fds[nfds++] = pollfd{err_pipe[0], POLLIN, 0};
+    }
+    if (poll(fds, nfds, -1) < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    char buf[4096];
+    for (nfds_t i = 0; i < nfds; ++i) {
+      if (fds[i].revents & (POLLIN | POLLHUP)) {
+        const bool is_out = (fds[i].fd == out_pipe[0]);
+        const ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+        if (n > 0) {
+          std::string& pend = is_out ? out_pending : err_pending;
+          pend.append(buf, static_cast<std::size_t>(n));
+          flush_lines(pend, is_out ? on_stdout_line : on_stderr_line, false);
+        } else if (n == 0 || (n < 0 && errno != EINTR)) {
+          flush_lines(is_out ? out_pending : err_pending,
+                      is_out ? on_stdout_line : on_stderr_line, true);
+          close(fds[i].fd);
+          if (is_out) out_open = false;
+          else err_open = false;
+        }
+      }
+    }
+  }
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  return res;
+}
+
+bool launch_detached_process(const std::vector<std::string>& args,
+                             const std::filesystem::path& working_dir,
+                             std::string* error_out) {
+  if (args.empty()) {
+    if (error_out) {
+      *error_out = "Empty launch command.";
+    }
+    return false;
+  }
+  const pid_t pid = fork();
+  if (pid < 0) {
+    if (error_out) {
+      *error_out = std::strerror(errno);
+    }
+    return false;
+  }
+  if (pid == 0) {
+    setsid();
+    if (!working_dir.empty()) {
+      (void)chdir(working_dir.c_str());
+    }
+    std::vector<char*> cargs;
+    cargs.reserve(args.size() + 1);
+    for (const auto& s : args) {
+      cargs.push_back(const_cast<char*>(s.c_str()));
+    }
+    cargs.push_back(nullptr);
+    execvp(cargs[0], cargs.data());
+    _exit(127);
+  }
+  return true;
+}
+
+void* open_dynamic_library(const std::filesystem::path& path, std::string* error_out) {
+  void* h = dlopen(path.c_str(), RTLD_NOW);
+  if (!h && error_out) {
+    const char* err = dlerror();
+    *error_out = err ? err : "dlopen failed";
+  }
+  return h;
+}
+
+void* get_library_symbol(void* handle, const char* symbol_name) {
+  if (!handle || !symbol_name) {
+    return nullptr;
+  }
+  return dlsym(handle, symbol_name);
+}
+
+void close_dynamic_library(void* handle) {
+  if (handle) {
+    dlclose(handle);
+  }
 }
 
 } // namespace mpt::platform

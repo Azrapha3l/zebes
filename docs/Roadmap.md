@@ -26,7 +26,8 @@
 - [x] Execute verified recompiled functions (`0x80006210`, `0x803A4E90`, `0x80390248`) from `rs5fe_p.dol` natively in `mpt_runtime` (`POC_ALL_PASSED`, plus 20/20 `mpt_unit_tests`)
 - [x] Establish Revolution OS runtime foundation (`WiiOsRuntime` boot globals, MEM1/MEM2 dispatch, `PpcContext` / `PpcFpr`, GQR quantization helpers) — OS syscall/module HLE expansion continues in Milestone 3
 
-## Milestone 3 — Initial Game Boot
+## Milestone 3 — Initial Game Boot *(Stage 3A Complete)*
+- [x] **Stage 3A — Launcher / Preparer / Link-Kit Split**: `MPT-Launcher` (SDLRenderer3 UI, zero Vulkan), `mpt-build` (`check`/`files`/`code`), `mpt-shaderprep` (headless Vulkan), `mpt_app_runtime` + `link-kit/` + `mpt_gamelib_tables` ABI (CMake never builds the game EXE)
 - [ ] Boot `rs5fe_p.dol` (Metroid Prime Trilogy launcher) through OS initialization into initial GX/VI frames
 - [ ] Implement GX FIFO / Write Gather Pipe command processor (`0xCC008000`)
 - [ ] Implement core GX -> Vulkan 1.3 pipeline (XF transforms, basic TEV stages, texture upload, EFB -> XFB swapchain presentation)

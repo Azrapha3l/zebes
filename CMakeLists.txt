@@ -49,6 +49,48 @@ endif()
 add_library(mpt_vma INTERFACE)
 target_include_directories(mpt_vma SYSTEM INTERFACE "${MPT_VMA_HEADER_DIR}")
 
+# Deterministic build IDs shared by mpt-build, mpt-shaderprep, MPT-Launcher, and mpt_app_runtime
+set(_mpt_gamelib_inputs
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include/mpt/runtime/ppc_context.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include/mpt/runtime/ppc_helpers.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include/mpt/runtime/dispatch.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include/mpt/runtime/gamelib_abi.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/memory/include/mpt/memory/guest_memory.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/mpt_recomp/src/ppc_decode.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/mpt_recomp/src/emitter.cpp"
+)
+set(_mpt_gamelib_hash_concat "")
+foreach(_f IN LISTS _mpt_gamelib_inputs)
+  file(SHA256 "${_f}" _fhash)
+  string(APPEND _mpt_gamelib_hash_concat "${_fhash}")
+endforeach()
+string(SHA256 _mpt_gamelib_sha "${_mpt_gamelib_hash_concat}")
+string(SUBSTRING "${_mpt_gamelib_sha}" 0 16 MPT_GAMELIB_ID)
+
+file(GLOB_RECURSE _mpt_runtime_inputs CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/*/CMakeLists.txt"
+)
+list(SORT _mpt_runtime_inputs)
+set(_mpt_gamebuild_hash_concat "${MPT_GAMELIB_ID}")
+foreach(_f IN LISTS _mpt_runtime_inputs)
+  file(SHA256 "${_f}" _fhash)
+  string(APPEND _mpt_gamebuild_hash_concat "${_fhash}")
+endforeach()
+string(SHA256 _mpt_gamebuild_sha "${_mpt_gamebuild_hash_concat}")
+string(SUBSTRING "${_mpt_gamebuild_sha}" 0 16 MPT_GAMEBUILD_ID)
+
+file(WRITE "${CMAKE_BINARY_DIR}/mpt-build.json"
+  "{\n  \"version\": \"${PROJECT_VERSION}\",\n  \"gamelib_id\": \"${MPT_GAMELIB_ID}\",\n  \"gamebuild_id\": \"${MPT_GAMEBUILD_ID}\",\n  \"protocol\": 1\n}\n")
+
+add_library(mpt_build_ids INTERFACE)
+target_compile_definitions(mpt_build_ids INTERFACE
+  MPT_VERSION="${PROJECT_VERSION}"
+  MPT_GAMELIB_ID="${MPT_GAMELIB_ID}"
+  MPT_GAMEBUILD_ID="${MPT_GAMEBUILD_ID}"
+)
+
 # Vendored Dear ImGui (MIT, pinned in third_party/imgui)
 add_subdirectory(third_party)
 
@@ -68,6 +110,9 @@ add_subdirectory(src/app)
 # Tools
 add_subdirectory(tools/mpt_inspect)
 add_subdirectory(tools/mpt_recomp)
+add_subdirectory(tools/mpt_build)
+add_subdirectory(tools/mpt_shaderprep)
+add_subdirectory(tools/mpt_launcher)
 
 # Automated tests
 if(MPT_BUILD_TESTS AND BUILD_TESTING)
