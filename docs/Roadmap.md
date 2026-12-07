@@ -6,18 +6,18 @@
 - [x] Inspect `Metroid Prime Trilogy (USA).rvz` header/partition metadata (`R3ME01`)
 - [x] Produce complete Milestone 0 documentation suite and architectural decisions
 
-## Milestone 1 — Foundation *(Active)*
+## Milestone 1 — Foundation *(Complete)*
 - [x] Repository layout, `.gitignore`, MIT `LICENSE`, pinned Dear ImGui vendor
-- [ ] CMake + Ninja + C++23 build system and `CMakePresets.json`
-- [ ] `mpt_platform` (Win32 + POSIX OS abstraction, crash handler, atomic file writes)
-- [ ] `mpt_diagnostics` (categorized logging, `LOG_FIRST`, ring buffer, frame timer, symbol registry)
-- [ ] `mpt_config` (INI settings persistence)
-- [ ] `mpt_memory` (big-endian helpers, Wii MEM1/MEM2/LC map, MMIO bus)
-- [ ] `mpt_disc` + `mpt_inspect` (RVZ/WIA, DOL, REL parsers + CLI inspector verified on `R3ME01`)
-- [ ] `mpt_input` (SDL3 gamepad detection, deadzones, prompt styles, rumble, hotplug)
-- [ ] `mpt_vk` (Vulkan 1.3 dynamic rendering, VMA, validation/RenderDoc markers, GPU UUID selection, persistent `VkPipelineCache`)
-- [ ] `mpt_ui` (Metroid Prime Visor F1 two-pane menu, controller-only nav, live status overlay)
-- [ ] `mpt_tests` CTest suite + `--smoke-test` verified green
+- [x] CMake + Ninja + C++23 build system and `CMakePresets.json`
+- [x] `mpt_platform` (Win32 + POSIX OS abstraction, crash handler, atomic file writes)
+- [x] `mpt_diagnostics` (categorized logging, `LOG_FIRST`, ring buffer, frame timer, symbol registry)
+- [x] `mpt_config` (INI settings persistence)
+- [x] `mpt_memory` (big-endian helpers, Wii MEM1/MEM2/LC map, MMIO bus)
+- [x] `mpt_disc` + `mpt_inspect` (RVZ/WIA, DOL, REL parsers + CLI inspector verified on `R3ME01`)
+- [x] `mpt_input` (SDL3 gamepad detection, deadzones, prompt styles, rumble, hotplug)
+- [x] `mpt_vk` (Vulkan 1.3 dynamic rendering, VMA, GPU UUID selection, validation/RenderDoc markers, persistent `VkPipelineCache`)
+- [x] `mpt_ui` (Metroid Prime Visor F1 two-pane menu, controller-only nav, live status overlay)
+- [x] `mpt_tests` CTest suite + `--smoke-test` verified green
 
 ## Milestone 2 — Recompilation Proof of Concept
 - [ ] User-assisted Wii partition decryption / extraction workflow in setup tool (zero embedded keys)
