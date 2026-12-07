@@ -61,6 +61,17 @@ bool DolImage::parse(std::span<const std::uint8_t> bytes, std::string* error_out
 bool DolImage::load_into(mpt::mem::GuestMemory& mem,
                          std::span<const std::uint8_t> dol_bytes,
                          std::string* error_out) const {
+  // Zero BSS before loading sections: Metrowerks/Wii DOLs often pack .bss,
+  // .sdata, .sbss, .sdata2, and .sbss2 inside a single contiguous BSS span.
+  if (m_bss_size > 0) {
+    std::vector<std::uint8_t> zeros(m_bss_size, 0);
+    if (!mem.write_bytes(m_bss_address, zeros.data(), zeros.size())) {
+      if (error_out) {
+        *error_out = "DOL BSS region outside guest RAM.";
+      }
+      return false;
+    }
+  }
   for (const auto& sec : m_sections) {
     const std::uint64_t end = static_cast<std::uint64_t>(sec.file_offset) + sec.size;
     if (end > dol_bytes.size()) {
@@ -72,15 +83,6 @@ bool DolImage::load_into(mpt::mem::GuestMemory& mem,
     if (!mem.write_bytes(sec.load_address, dol_bytes.data() + sec.file_offset, sec.size)) {
       if (error_out) {
         *error_out = "DOL section target address outside guest RAM.";
-      }
-      return false;
-    }
-  }
-  if (m_bss_size > 0) {
-    std::vector<std::uint8_t> zeros(m_bss_size, 0);
-    if (!mem.write_bytes(m_bss_address, zeros.data(), zeros.size())) {
-      if (error_out) {
-        *error_out = "DOL BSS region outside guest RAM.";
       }
       return false;
     }

@@ -1,4 +1,5 @@
 #include "mpt/disc/rvz_reader.hpp"
+#include "mpt/disc/lfg.hpp"
 #include "mpt/memory/endian.hpp"
 
 #include <zstd.h>
@@ -35,6 +36,8 @@ void RvzReader::close() {
   m_open = false;
   m_meta = RvzMetadata{};
   m_groups.clear();
+  m_part_cache.clear();
+  m_part_cache_order.clear();
 }
 
 bool RvzReader::open(const std::filesystem::path& path, std::string* error_out) {
@@ -264,9 +267,14 @@ bool RvzReader::open(const std::filesystem::path& path, std::string* error_out) 
       const std::uint8_t* g = grp_bytes.data() + static_cast<std::size_t>(i) * group_entry_size;
       RvzGroupEntry ent{};
       ent.data_offset = static_cast<std::uint64_t>(mpt::mem::read_be32(g + 0x00)) << 2;
-      ent.data_size = mpt::mem::read_be32(g + 0x04);
+      const std::uint32_t raw_sz = mpt::mem::read_be32(g + 0x04);
       if (m_meta.is_rvz) {
+        ent.is_compressed = (raw_sz & 0x80000000u) != 0;
+        ent.data_size = raw_sz & 0x7FFFFFFFu;
         ent.rvz_packed_size = mpt::mem::read_be32(g + 0x08);
+      } else {
+        ent.is_compressed = (m_meta.compression != RvzCompression::None);
+        ent.data_size = raw_sz;
       }
       m_groups.push_back(ent);
     }
@@ -276,19 +284,12 @@ bool RvzReader::open(const std::filesystem::path& path, std::string* error_out) 
   return true;
 }
 
-bool RvzReader::read_group(std::uint32_t group_index,
-                           std::vector<std::uint8_t>& out_data,
-                           std::string* error_out) {
-  if (!m_open || group_index >= m_groups.size()) {
-    if (error_out) {
-      *error_out = "Group index out of range or reader not open.";
-    }
-    return false;
-  }
-
-  const RvzGroupEntry& grp = m_groups[group_index];
+bool RvzReader::decompress_group_payload(const RvzGroupEntry& grp,
+                                         std::uint32_t fallback_output_size,
+                                         std::vector<std::uint8_t>& out_data,
+                                         std::string* error_out) {
   if (grp.data_size == 0) {
-    out_data.assign(m_meta.chunk_size, 0);
+    out_data.assign(fallback_output_size, 0);
     return true;
   }
   if (grp.data_offset + grp.data_size > m_meta.file_size) {
@@ -298,9 +299,9 @@ bool RvzReader::read_group(std::uint32_t group_index,
     return false;
   }
 
-  std::vector<std::uint8_t> compressed(grp.data_size);
+  std::vector<std::uint8_t> raw(grp.data_size);
   m_stream.seekg(static_cast<std::streamoff>(grp.data_offset));
-  m_stream.read(reinterpret_cast<char*>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
+  m_stream.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
   if (!m_stream) {
     if (error_out) {
       *error_out = "Failed to read group payload.";
@@ -308,20 +309,20 @@ bool RvzReader::read_group(std::uint32_t group_index,
     return false;
   }
 
-  if (m_meta.compression == RvzCompression::None) {
-    out_data = std::move(compressed);
+  if (!grp.is_compressed || m_meta.compression == RvzCompression::None) {
+    out_data = std::move(raw);
     return true;
   }
 
   if (m_meta.compression == RvzCompression::Zstd) {
-    const unsigned long long content_size = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
+    const unsigned long long content_size = ZSTD_getFrameContentSize(raw.data(), raw.size());
     const std::size_t target_size =
         (content_size != ZSTD_CONTENTSIZE_UNKNOWN && content_size != ZSTD_CONTENTSIZE_ERROR)
             ? static_cast<std::size_t>(content_size)
-            : m_meta.chunk_size;
+            : static_cast<std::size_t>(fallback_output_size) + 65536u;
     out_data.resize(target_size);
     const std::size_t res = ZSTD_decompress(out_data.data(), out_data.size(),
-                                            compressed.data(), compressed.size());
+                                            raw.data(), raw.size());
     if (ZSTD_isError(res)) {
       if (error_out) {
         *error_out = std::string("Zstd decompression failed: ") + ZSTD_getErrorName(res);
@@ -337,6 +338,262 @@ bool RvzReader::read_group(std::uint32_t group_index,
                  compression_name(m_meta.compression);
   }
   return false;
+}
+
+bool RvzReader::read_group(std::uint32_t group_index,
+                           std::vector<std::uint8_t>& out_data,
+                           std::string* error_out) {
+  if (!m_open || group_index >= m_groups.size()) {
+    if (error_out) {
+      *error_out = "Group index out of range or reader not open.";
+    }
+    return false;
+  }
+  return decompress_group_payload(m_groups[group_index], m_meta.chunk_size, out_data, error_out);
+}
+
+bool RvzReader::decode_rvz_pack(const std::vector<std::uint8_t>& packed,
+                                std::uint64_t data_offset,
+                                std::uint32_t expected_output_size,
+                                std::vector<std::uint8_t>& out_data,
+                                std::string* error_out) {
+  out_data.clear();
+  out_data.reserve(expected_output_size);
+
+  std::size_t pos = 0;
+  std::uint64_t cur_offset = data_offset;
+  while (pos < packed.size()) {
+    if (pos + 4 > packed.size()) {
+      if (error_out) {
+        *error_out = "Truncated RVZ pack block header.";
+      }
+      return false;
+    }
+    const std::uint32_t tag = mpt::mem::read_be32(packed.data() + pos);
+    pos += 4;
+    const std::uint32_t run_size = tag & 0x7FFFFFFFu;
+    const bool is_prng = (tag & 0x80000000u) != 0;
+
+    if (!is_prng) {
+      if (pos + run_size > packed.size()) {
+        if (error_out) {
+          *error_out = "Truncated RVZ pack literal run.";
+        }
+        return false;
+      }
+      const std::size_t prev_sz = out_data.size();
+      out_data.resize(prev_sz + run_size);
+      std::memcpy(out_data.data() + prev_sz, packed.data() + pos, run_size);
+      pos += run_size;
+    } else {
+      if (pos + LaggedFibonacci::kSeedBytes > packed.size()) {
+        if (error_out) {
+          *error_out = "Truncated RVZ pack LFG seed.";
+        }
+        return false;
+      }
+      LaggedFibonacci lfg;
+      lfg.init(std::span<const std::uint8_t, LaggedFibonacci::kSeedBytes>(
+          packed.data() + pos, LaggedFibonacci::kSeedBytes));
+      pos += LaggedFibonacci::kSeedBytes;
+      lfg.advance(static_cast<std::size_t>(cur_offset % kWiiSectorTotalSize));
+
+      const std::size_t prev_sz = out_data.size();
+      out_data.resize(prev_sz + run_size);
+      lfg.fill(std::span<std::uint8_t>(out_data.data() + prev_sz, run_size));
+    }
+    cur_offset += run_size;
+  }
+
+  return true;
+}
+
+bool RvzReader::read_partition_group_cached(std::size_t partition_index,
+                                            std::uint32_t group_index,
+                                            std::uint64_t group_data_offset,
+                                            std::uint32_t expected_data_bytes,
+                                            const std::vector<std::uint8_t>*& out_ptr,
+                                            std::string* error_out) {
+  (void)partition_index;
+  if (auto it = m_part_cache.find(group_index); it != m_part_cache.end()) {
+    out_ptr = &it->second;
+    return true;
+  }
+
+  if (group_index >= m_groups.size()) {
+    if (error_out) {
+      *error_out = "Partition group index out of bounds.";
+    }
+    return false;
+  }
+
+  const RvzGroupEntry& grp = m_groups[group_index];
+  std::vector<std::uint8_t> decoded;
+  if (grp.data_size == 0) {
+    decoded.assign(expected_data_bytes, 0);
+  } else {
+    std::vector<std::uint8_t> raw;
+    if (!decompress_group_payload(grp, expected_data_bytes + 4096u, raw, error_out)) {
+      return false;
+    }
+
+    // Strip wia_except_list_t entries: one per 2 MiB (or 1 when chunk_size < 2 MiB).
+    const std::uint32_t exc_lists = std::max<std::uint32_t>(1u, m_meta.chunk_size / 0x200000u);
+    std::size_t off = 0;
+    for (std::uint32_t l = 0; l < exc_lists; ++l) {
+      if (off + 2 > raw.size()) {
+        if (error_out) {
+          *error_out = "Truncated WIA/RVZ exception list header.";
+        }
+        return false;
+      }
+      const std::uint16_t n_exc = mpt::mem::read_be16(raw.data() + off);
+      off += 2 + static_cast<std::size_t>(n_exc) * 22u;
+    }
+    if (!grp.is_compressed || m_meta.compression == RvzCompression::None) {
+      off = (off + 3u) & ~std::size_t{3};
+    }
+    if (off > raw.size()) {
+      if (error_out) {
+        *error_out = "Exception list extends past group payload.";
+      }
+      return false;
+    }
+
+    if (grp.rvz_packed_size > 0) {
+      std::vector<std::uint8_t> packed(raw.begin() + static_cast<std::ptrdiff_t>(off), raw.end());
+      if (!decode_rvz_pack(packed, group_data_offset, expected_data_bytes, decoded, error_out)) {
+        return false;
+      }
+    } else {
+      decoded.assign(raw.begin() + static_cast<std::ptrdiff_t>(off), raw.end());
+    }
+  }
+
+  if (decoded.size() > expected_data_bytes) {
+    decoded.resize(expected_data_bytes);
+  }
+
+  if (m_part_cache.size() >= kCacheMaxGroups && !m_part_cache_order.empty()) {
+    const std::uint32_t evict = m_part_cache_order.front();
+    m_part_cache_order.pop_front();
+    m_part_cache.erase(evict);
+  }
+  auto [ins_it, _] = m_part_cache.emplace(group_index, std::move(decoded));
+  m_part_cache_order.push_back(group_index);
+  out_ptr = &ins_it->second;
+  return true;
+}
+
+std::uint64_t RvzReader::partition_data_size(std::size_t partition_index) const noexcept {
+  if (!m_open || partition_index >= m_meta.partitions.size()) {
+    return 0;
+  }
+  const auto& p = m_meta.partitions[partition_index];
+  const std::uint64_t s0 = p.data_entries[0].first_sector;
+  const std::uint64_t end0 = (s0 + p.data_entries[0].sector_count) * kWiiSectorDataSize;
+  const std::uint64_t s1 = p.data_entries[1].first_sector;
+  const std::uint64_t end1 = (s1 + p.data_entries[1].sector_count) * kWiiSectorDataSize;
+  const std::uint64_t base = s0 * kWiiSectorDataSize;
+  const std::uint64_t max_end = std::max(end0, end1);
+  return max_end > base ? (max_end - base) : 0;
+}
+
+bool RvzReader::read_partition_data(std::size_t partition_index,
+                                    std::uint64_t offset,
+                                    void* dst,
+                                    std::size_t size,
+                                    std::string* error_out) {
+  if (!m_open || partition_index >= m_meta.partitions.size()) {
+    if (error_out) {
+      *error_out = "Invalid partition index or RVZ not open.";
+    }
+    return false;
+  }
+  if (size == 0) {
+    return true;
+  }
+  if (m_meta.chunk_size < kWiiSectorTotalSize || (m_meta.chunk_size % kWiiSectorTotalSize) != 0) {
+    if (error_out) {
+      *error_out = "Unsupported RVZ chunk size for Wii partition read.";
+    }
+    return false;
+  }
+
+  const auto& part = m_meta.partitions[partition_index];
+  const std::uint64_t chunk_data_bytes = (m_meta.chunk_size / kWiiSectorTotalSize) * kWiiSectorDataSize;
+  const std::uint64_t part_base_data = static_cast<std::uint64_t>(part.data_entries[0].first_sector) * kWiiSectorDataSize;
+  const std::uint64_t d0_end = static_cast<std::uint64_t>(part.data_entries[0].sector_count) * kWiiSectorDataSize;
+  const std::uint64_t d1_start_rel =
+      (static_cast<std::uint64_t>(part.data_entries[1].first_sector) * kWiiSectorDataSize) - part_base_data;
+  const std::uint64_t d1_end_rel =
+      d1_start_rel + static_cast<std::uint64_t>(part.data_entries[1].sector_count) * kWiiSectorDataSize;
+
+  auto* out = static_cast<std::uint8_t*>(dst);
+  std::uint64_t cur = offset;
+  std::size_t rem = size;
+
+  while (rem > 0) {
+    const RvzPartitionDataEntry* seg = nullptr;
+    std::uint64_t seg_rel = 0;
+    std::uint64_t seg_len = 0;
+
+    if (cur < d0_end) {
+      seg = &part.data_entries[0];
+      seg_rel = cur;
+      seg_len = d0_end;
+    } else if (cur >= d1_start_rel && cur < d1_end_rel) {
+      seg = &part.data_entries[1];
+      seg_rel = cur - d1_start_rel;
+      seg_len = d1_end_rel - d1_start_rel;
+    } else {
+      if (error_out) {
+        *error_out = "Partition read offset falls in unmapped gap or past partition end.";
+      }
+      return false;
+    }
+
+    const std::uint32_t local_grp = static_cast<std::uint32_t>(seg_rel / chunk_data_bytes);
+    if (local_grp >= seg->group_count) {
+      if (error_out) {
+        *error_out = "Partition group index exceeds segment group count.";
+      }
+      return false;
+    }
+
+    const std::uint64_t grp_start_in_seg = static_cast<std::uint64_t>(local_grp) * chunk_data_bytes;
+    const std::uint32_t expected_bytes = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(chunk_data_bytes, seg_len - grp_start_in_seg));
+    const std::uint64_t grp_offset_in_part = (seg == &part.data_entries[0] ? 0ULL : d1_start_rel) + grp_start_in_seg;
+    const std::uint64_t unhashed_offset_for_lfg =
+        (grp_offset_in_part / kWiiSectorDataSize) * kWiiSectorTotalSize;
+
+    const std::vector<std::uint8_t>* grp_data = nullptr;
+    if (!read_partition_group_cached(partition_index,
+                                     seg->group_index + local_grp,
+                                     unhashed_offset_for_lfg,
+                                     expected_bytes,
+                                     grp_data,
+                                     error_out)) {
+      return false;
+    }
+
+    const std::size_t in_grp = static_cast<std::size_t>(seg_rel % chunk_data_bytes);
+    if (in_grp >= grp_data->size()) {
+      if (error_out) {
+        *error_out = "Decompressed group smaller than expected read offset.";
+      }
+      return false;
+    }
+
+    const std::size_t take = std::min<std::size_t>(rem, grp_data->size() - in_grp);
+    std::memcpy(out, grp_data->data() + in_grp, take);
+    out += take;
+    cur += take;
+    rem -= take;
+  }
+
+  return true;
 }
 
 } // namespace mpt::disc

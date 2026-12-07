@@ -1,8 +1,11 @@
 add_library(mpt_disc STATIC
   src/sha1.cpp
+  src/lfg.cpp
   src/rvz_reader.cpp
+  src/wii_fst.cpp
   src/dol_image.cpp
   src/rel_image.cpp
+  src/rso_image.cpp
   src/game_identifier.cpp
 )
 target_include_directories(mpt_disc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
