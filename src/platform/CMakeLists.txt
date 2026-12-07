@@ -1,0 +1,15 @@
+if(WIN32)
+  set(MPT_PLATFORM_SRC win32/platform_win32.cpp)
+else()
+  set(MPT_PLATFORM_SRC posix/platform_posix.cpp)
+endif()
+
+add_library(mpt_platform STATIC ${MPT_PLATFORM_SRC})
+target_include_directories(mpt_platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+mpt_set_warnings(mpt_platform)
+
+if(WIN32)
+  target_link_libraries(mpt_platform PRIVATE dbghelp winmm)
+else()
+  target_link_libraries(mpt_platform PRIVATE pthread dl)
+endif()

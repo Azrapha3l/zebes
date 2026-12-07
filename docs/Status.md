@@ -3,53 +3,48 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-07 (Stage 0C Complete)
-**Active Milestone**: Milestone 0 -> Milestone 1 transition
+**Last Updated**: 2026-12-07 (Milestone 1 Complete & Verified)
+**Active Milestone**: Milestone 1 Complete -> Ready for Milestone 2 (Recompilation Proof of Concept)
 
 ## 1. Completed Work (Verified)
 
-### Stage 0A — Reference Acquisition
-Cloned and catalogued reference repositories in `C:\Projects\MPT\references\` (outside `C:\Projects\MPT\source\`):
-- `aurora` (`f77492f`, MIT)
-- `XenonRecomp` (`ddd128b`, MIT)
-- `N64Recomp` (`598ce20`, MIT)
-- `nod` (`ebd80ca`, MIT/Apache-2.0)
-- `decomp-toolkit` (`3eb7314`, MIT/Apache-2.0)
-- `ghidra-gekko-broadway-lang` (`48228fb`)
-- `primerecomp` (`c17c8c6`, MIT)
-- `primehack` (`53f53e0`, GPL-2.0-or-later — reference only)
-- `dolphin` (`d15875a`, GPL-2.0-or-later — reference only)
-- `DolRecomp` (`02e27ac`, GPL-3.0 — reference only)
-- `OpenGP` (`95417f5`, GPL-3.0 — reference only)
-- `NWiiRecomp` (`595f176`, Custom Modified MIT Non-Commercial — reference only)
-- Note: `AxioDL/metaforce.git` and `PrimeDecomp/prime.git` returned `Repository not found` during M0 cloning.
+### Stage 1E — Automated Tests, Build & Runtime Verification (Verified)
+- **Debug Build (`windows-ucrt64-clang-debug`)**: Built all 45 Ninja targets with Clang 23.1.5 (`-Wall -Wextra -Wpedantic`), zero warnings, zero errors.
+- **Release Build (`windows-ucrt64-clang-release`)**: Built all 45 Ninja targets (`RelWithDebInfo`), zero warnings, zero errors.
+- **Automated Unit Tests (`ctest` / `mpt_tests.exe`)**: `10 passed, 0 failed` (`input_deadzone_and_prompt_resolution`, `diagnostics_log_first_and_timer`, `sha1_known_vector`, `dol_parse_and_load`, `rel_parse_header`, `disc_header_identification_and_invalid_rvz`, `config_save_and_load_roundtrip`, `config_clamps_invalid_values`, `endian_roundtrip`, `guest_memory_regions_and_mmio`).
+- **`mpt_inspect.exe` on `Metroid Prime Trilogy (USA).rvz`**: Exited 0; verified `R3ME01` (`Metroid Prime Trilogy`), `RVZ v0x01000000`, `Header1=OK Header2=OK Partitions=OK`, `2` partitions, `5` raw data entries, `64,937` group entries.
+- **`MetroidPrimeTrilogy.exe --smoke-test --vk-validation --console`**: Exited 0 on `NVIDIA GeForce RTX 4060` (`UUID=d686895e12a0b52780f914f91f667dd9`); Vulkan 1.3 dynamic rendering + ImGui Visor F1 menu rendered `Frames=8` with `VulkanValidationErrors=0`; persisted `cache/vk_pipelines.bin` (16,324 bytes) and `mpt.ini` (444 bytes).
 
-### Stage 0B — Technical & ROM Inspection
-- Verified local toolchain:
-  - `clang` / `clang++` 23.1.5 (`C:\msys64\ucrt64\bin`, target `x86_64-w64-windows-gnu`)
-  - `cmake` 3.31.0, `ninja` 1.13.2, `python` 3.14.3, `git`
-  - MSYS2 UCRT64 packages: `SDL3`, `VulkanLoader`, `shaderc`, `SPIRV-Tools`, `glslang`, `zstd`, `xxHash`, `OpenSSL`, `libjpeg-turbo`, `WebP`
-  - `VULKAN_SDK=C:\VulkanSDK\1.4.363.1` (provides `vma/vk_mem_alloc.h`, `Volk`, `vulkan`)
-  - Note: MSVC `cl.exe` is not installed on PATH; primary verified local preset will be `windows-ucrt64-clang-debug`.
-- Inspected `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz` (read-only):
-  - Magic `RVZ\x01` (`0x52565A01`), Version `0x01000000`, Compat `0x00030000`
-  - H1/H2/Partition SHA-1 hashes all verified `True`
-  - Game ID `R3ME01`, Title `'Metroid Prime Trilogy'`, Wii Magic `0x5D1C9EA3`, Revision `0`, Disc `0`
-  - ISO size `8,511,160,320` bytes (`7.927 GiB`), RVZ size `7,877,354,268` bytes (`7.336 GiB`)
-  - Compression `0` (None), Chunk Size `131072` (`128 KiB`), `2` partitions, `5` raw data entries, `64,937` group entries
-- Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, read-only) for F1 menu (`menu.mm`, `option_rows.h/.mm`), logging (`log.c`), Vulkan GPU UUID selection & `ShaderPrep` (`device.c`, `shaderprep.c`), and Windows platform layer (`windows.c`).
+### Stage 1D — Input, Vulkan 1.3 Backend, Metroid Prime Visor F1 Menu & App Shell
+- Implemented `src/input/` (`mpt_input`), `src/gfx/gx/` (`mpt_gx`), `src/gfx/vulkan/` (`mpt_vk`), `src/ui/` (`mpt_ui` with Metroid Prime Visor cyan/amber theme and TriRod-adapted two-pane `option_rows`), and `src/app/main.cpp`.
 
-### Stage 0C — Milestone 0 Documentation Suite
-Authored `README.md`, `AGENTS.md`, `LICENSE`, and all 14 `docs/*.md` files in `C:\Projects\MPT\source\`.
+### Stage 1C — Disc / RVZ / DOL / REL Inspector (`mpt_disc` + `mpt_inspect`)
+- Implemented `src/disc/` (`sha1`, `rvz_reader`, `dol_image`, `rel_image`, `game_identifier`) and `tools/mpt_inspect/main.cpp`.
 
-## 2. In Progress / Next Immediate Stage
+### Stage 1B — Core Subsystems (`mpt_platform`, `mpt_diagnostics`, `mpt_config`, `mpt_memory`)
+- Implemented `src/platform/` (`win32` + `posix`), `src/diagnostics/`, `src/config/`, and `src/memory/`.
 
-**Next Stage**: **Stage 1A — Repository Scaffolding, Dependencies & CMake Build System**
-1. Create `.gitignore`.
-2. Vendor pinned Dear ImGui (MIT) into `third_party/imgui/` (clean upstream checkout/archive).
-3. Create `CMakeLists.txt`, `CMakePresets.json`, and directory skeleton (`src/`, `tools/`, `tests/`, `cmake/`).
-4. Update `docs/ThirdParty.md` with exact pinned Dear ImGui version/commit and update `docs/Status.md`.
+### Stage 1A — Repository Scaffolding & Dependencies
+- Created `.gitignore`, `CMakeLists.txt`, `CMakePresets.json`, `cmake/CompilerWarnings.cmake`, and vendored **Dear ImGui `v1.91.9`** (`97428e8ac99e339ce05eee531cf55b77b29ea709`, MIT) in `third_party/imgui/`.
 
-## 3. Open Blockers / Risks
-- **Partition 1 Wii Encryption**: `Metroid Prime Trilogy (USA).rvz` Partition 1 uses standard Wii AES-128-CBC encryption. No Nintendo Wii Common Key will be stored in this repository; Milestone 2 setup tooling will require user-supplied key input or user-decrypted partition data.
-- **No `rs5*.dol` Binary Inspection Yet**: Executable section layouts and exact symbol counts of `rs5fe_p.dol`, `rs5mp1_p.dol`, `rs5mp2_p.dol`, `rs5mp3_p.dol` remain to be measured in Milestone 2 after partition extraction.
+### Milestone 0 (Stages 0A–0C) — Research & Architecture
+- Cloned and catalogued reference projects in `C:\Projects\MPT\references\` (`aurora`, `XenonRecomp`, `N64Recomp`, `nod`, `decomp-toolkit`, `ghidra-gekko-broadway-lang`, `primerecomp`, `primehack`, `dolphin`, `DolRecomp`, `OpenGP`, `NWiiRecomp`).
+- Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
+- Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
+
+## 2. Next Milestone Handoff: Milestone 2 — Recompilation Proof of Concept
+
+To continue cleanly from this checkpoint:
+1. **Partition Extraction & Key Handling (`src/disc/` + `tools/mpt_setup/`)**:
+   - Implement Wii partition Ticket/TMD/FST parsing and AES-128-CBC decryption accepting a user-supplied key file (never stored in `source/`) or user-extracted game directory into `C:\Projects\MPT\extracted\`.
+   - Extract and inspect `rs5fe_p.dol`, `rs5mp1_p.dol`, `rs5mp2_p.dol`, `rs5mp3_p.dol`, and any `.rel`/`.rso` modules; update `docs/GameVersions.md` with exact section counts, sizes, and entry points.
+2. **Broadway Static Recompiler (`tools/mpt_recomp/`)**:
+   - Implement PowerPC 750CL decoder (integer, branch, CR, SPR, FPU, Paired Singles `ps_*`, `psq_l*`, `psq_st*`, `GQR0..7`).
+   - Implement function boundary & jump-table discovery and chunked C++23 code emitter targeting `mpt_runtime`.
+3. **Runtime & OS HLE (`src/runtime/`)**:
+   - Define `PpcContext`, indirect dispatch table, `GuestFn` module loader (`mpt_fe`, `mpt_mp1`, `mpt_mp2`, `mpt_mp3`), and core Revolution OS HLE (`OSInit`, `OSAlloc`, `OSThread`, `OSMutex`, `OSTime`, `DVD`, `IOS`).
+   - Execute verified recompiled functions and validate register/memory state against unit tests and reference traces.
+
+## 3. Open Blockers / Notes
+- **Partition 1 Wii Encryption**: User-supplied key or pre-extracted partition data is needed in M2 to extract `rs5fe_p.dol`, `rs5mp1_p.dol`, `rs5mp2_p.dol`, and `rs5mp3_p.dol` from `Metroid Prime Trilogy (USA).rvz`.
+- **MSVC & Linux CI**: Presets `windows-msvc-*` and `linux-clang-*` are defined in `CMakePresets.json` but untested locally (`cl.exe` and Linux host are not present on this build machine).

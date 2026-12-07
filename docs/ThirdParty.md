@@ -9,9 +9,7 @@
 | **Vulkan Memory Allocator (VMA)** | Vulkan SDK `1.4.363.1` | **MIT** | GPU memory & buffer/image allocation (`vk_mem_alloc.h`) | `${VULKAN_SDK}/Include/vma` |
 | **shaderc** | System (`MSYS2 UCRT64`) | **Apache-2.0** | Runtime & ShaderPrep GLSL -> SPIR-V compilation | `shaderc_shared` |
 | **zstd** | System (`MSYS2 UCRT64`) | **BSD-3-Clause** | Decompression for RVZ disc chunks & caches | `zstd` |
-| **Dear ImGui** | Pinned in Stage 1A (see below) | **MIT** | F1 Visor configuration menu & diagnostic overlays | `third_party/imgui/` |
-
-*(Exact Dear ImGui release tag/commit hash will be recorded here immediately upon vendoring in Stage 1A.)*
+| **Dear ImGui** | `v1.91.9` (`97428e8ac99e339ce05eee531cf55b77b29ea709`) | **MIT** | F1 Visor configuration menu & diagnostic overlays | `third_party/imgui/` |
 
 ## 2. Reference Repositories (External, Read-Only in `C:\Projects\MPT\references\`)
 

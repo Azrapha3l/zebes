@@ -12,6 +12,23 @@
 | Tested Image Format | `RVZ\x01` (v`0x01000000`, `comp_type=0`, `chunk_size=131072`) | Verified |
 | Disc Partitions | `2` (Partition 0: Update; Partition 1: Game Data) | Verified |
 
+### Verified `mpt_inspect` Output (`Metroid Prime Trilogy (USA).rvz`)
+
+```text
+File: C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz
+Supported: YES
+Status: Supported: Metroid Prime Trilogy (USA / NTSC-U).
+Format: RVZ (version 0x01000000, compat 0x00030000)
+Game ID: R3ME01 | Region: NTSC-U (USA) | Disc: 0 | Revision: 0
+Title: Metroid Prime Trilogy
+Compression: None (level 0) | Chunk Size: 131072 bytes
+ISO Size: 8511160320 bytes (7.927 GiB) | Image Size: 7877354268 bytes (7.336 GiB)
+SHA-1 Integrity: Header1=OK Header2=OK Partitions=OK
+Partitions: 2 | RawData Entries: 5 | Group Entries: 64937
+  Partition[0]: d0(first_sec=14, sectors=64, grp=4+16) d1(first_sec=78, sectors=5227, grp=20+1307)
+  Partition[1]: d0(first_sec=7940, sectors=192, grp=1986+48) d1(first_sec=8132, sectors=251110, grp=2034+62778)
+```
+
 ## 2. Known Trilogy Executable Architecture
 
 Based on PrimeHack (`references/primehack`) and Wii Trilogy structure documentation (exact SHA-256 hashes and section tables to be measured in Milestone 2 upon partition extraction):

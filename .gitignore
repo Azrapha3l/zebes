@@ -1,0 +1,44 @@
+# Build outputs
+build/
+out/
+cmake-build-*/
+
+# User-extracted / generated / runtime files (NEVER commit Nintendo assets or keys)
+extracted/
+generated/
+cache/
+saves/
+textures/
+*.rvz
+*.wia
+*.iso
+*.gcm
+*.wbfs
+*.gcz
+*.ciso
+*.dol
+*.rel
+*.rso
+*.pak
+*.thp
+*.dsp
+*.key
+*.keys
+common-key*
+prod.keys
+title.keys
+
+# Runtime logs and local user configs
+*.log
+mpt.ini
+*.bak
+*.tmp
+
+# IDE / OS artifacts
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db

@@ -1,0 +1,76 @@
+#pragma once
+
+#include "mpt/config/config.hpp"
+#include "mpt/diagnostics/frame_timer.hpp"
+#include "mpt/input/input_manager.hpp"
+#include "mpt/gfx/vulkan/vk_context.hpp"
+
+#include <filesystem>
+
+struct SDL_Window;
+struct ImFont;
+typedef union SDL_Event SDL_Event;
+
+namespace mpt::ui {
+
+class ConfigMenu {
+public:
+  bool init(SDL_Window* window, mpt::vk::VkContext& vk);
+  void shutdown();
+
+  // Returns true if the event was consumed by the menu/toggle shortcut.
+  bool handle_event(const SDL_Event& ev,
+                    mpt::config::AppConfig& cfg,
+                    const std::filesystem::path& config_path);
+
+  void apply_window_requests(SDL_Window* window,
+                             mpt::config::AppConfig& cfg,
+                             mpt::vk::VkContext& vk);
+
+  void render(VkCommandBuffer cmd,
+              VkExtent2D extent,
+              mpt::config::AppConfig& cfg,
+              const std::filesystem::path& config_path,
+              mpt::vk::VkContext& vk,
+              mpt::input::InputManager& input,
+              const mpt::diag::FrameStats& frame_stats);
+
+  bool is_open() const noexcept { return m_open; }
+  void set_open(bool open, mpt::config::AppConfig& cfg, const std::filesystem::path& config_path);
+
+private:
+  void draw_welcome_shell(float scale,
+                          const mpt::config::AppConfig& cfg,
+                          const mpt::vk::VkContext& vk,
+                          const mpt::input::InputManager& input,
+                          const mpt::diag::FrameStats& frame_stats);
+  void draw_menu_overlay(float scale,
+                         mpt::config::AppConfig& cfg,
+                         const std::filesystem::path& config_path,
+                         mpt::vk::VkContext& vk,
+                         mpt::input::InputManager& input);
+  void draw_tab_general(mpt::config::AppConfig& cfg, const std::filesystem::path& config_path);
+  void draw_tab_video(mpt::config::AppConfig& cfg, mpt::vk::VkContext& vk);
+  void draw_tab_controls(mpt::config::AppConfig& cfg, mpt::input::InputManager& input);
+  void draw_tab_advanced(mpt::config::AppConfig& cfg, mpt::vk::VkContext& vk);
+  void draw_fps_overlay(float scale, const mpt::diag::FrameStats& stats);
+  void draw_diagnostics_overlay(float scale,
+                                const mpt::vk::VkContext& vk,
+                                const mpt::diag::FrameStats& stats);
+
+  bool m_initialized = false;
+  bool m_open = false;
+  bool m_display_mode_dirty = true;
+  bool m_back_down = false;
+  bool m_start_down = false;
+  int m_active_tab = 0;
+  int m_requested_tab = -1;
+  int m_focus_tab_frames = 0;
+  int m_focus_tab_target = -1;
+  float m_applied_style_scale = -1.0f;
+
+  ImFont* m_font_body = nullptr;
+  ImFont* m_font_header = nullptr;
+};
+
+} // namespace mpt::ui

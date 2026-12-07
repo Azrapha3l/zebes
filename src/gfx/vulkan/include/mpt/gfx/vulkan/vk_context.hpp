@@ -1,0 +1,124 @@
+#pragma once
+
+#include "mpt/config/config.hpp"
+
+#include <vulkan/vulkan.h>
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <vector>
+
+struct SDL_Window;
+struct VmaAllocator_T;
+using VmaAllocator = VmaAllocator_T*;
+
+namespace mpt::vk {
+
+struct GpuInfo {
+  VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+  std::string name;
+  std::string uuid_hex;
+  std::uint32_t vendor_id = 0;
+  std::uint32_t device_id = 0;
+  std::uint32_t api_version = 0;
+  std::uint32_t graphics_queue_family = 0;
+  bool is_discrete = false;
+};
+
+class VkContext {
+public:
+  static constexpr std::uint32_t kFramesInFlight = 2;
+
+  VkContext() = default;
+  ~VkContext();
+
+  VkContext(const VkContext&) = delete;
+  VkContext& operator=(const VkContext&) = delete;
+
+  bool init(SDL_Window* window,
+            const mpt::config::AppConfig& cfg,
+            const std::filesystem::path& cache_dir,
+            std::string* error_out = nullptr);
+  void shutdown();
+
+  void set_vsync(bool vsync);
+  void request_swapchain_rebuild() noexcept { m_swapchain_dirty = true; }
+
+  // Renders one frame, calling `draw_overlay(cmd, extent)` inside dynamic rendering.
+  bool render_frame(const std::function<void(VkCommandBuffer, VkExtent2D)>& draw_overlay);
+
+  bool init_imgui_vulkan();
+  void shutdown_imgui_vulkan();
+
+  void clear_pipeline_cache();
+  void save_pipeline_cache() const;
+
+  const std::vector<GpuInfo>& available_gpus() const noexcept { return m_gpus; }
+  int active_gpu_index() const noexcept { return m_active_gpu_index; }
+  const GpuInfo* active_gpu() const noexcept;
+  bool validation_active() const noexcept { return m_validation_active; }
+  std::uint32_t validation_error_count() const noexcept;
+  VkExtent2D swapchain_extent() const noexcept { return m_swapchain_extent; }
+  std::uint64_t pipeline_cache_bytes() const noexcept;
+
+  void begin_debug_label(VkCommandBuffer cmd, const char* name, float r = 0.22f, float g = 0.85f, float b = 0.96f);
+  void end_debug_label(VkCommandBuffer cmd);
+
+private:
+  bool create_instance(bool enable_validation, std::string* error_out);
+  bool select_physical_device(const std::string& preferred_uuid, std::string* error_out);
+  bool create_logical_device(std::string* error_out);
+  bool create_vma_allocator(std::string* error_out);
+  bool create_swapchain(std::string* error_out);
+  void destroy_swapchain();
+  bool create_command_and_sync_objects(std::string* error_out);
+  void load_pipeline_cache();
+  void set_object_name(VkObjectType type, std::uint64_t handle, const char* name);
+
+  struct FrameSync {
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkSemaphore image_available = VK_NULL_HANDLE;
+    VkFence in_flight = VK_NULL_HANDLE;
+  };
+
+  SDL_Window* m_window = nullptr;
+  std::filesystem::path m_cache_dir;
+
+  VkInstance m_instance = VK_NULL_HANDLE;
+  VkDebugUtilsMessengerEXT m_debug_messenger = VK_NULL_HANDLE;
+  bool m_validation_active = false;
+  VkSurfaceKHR m_surface = VK_NULL_HANDLE;
+
+  std::vector<GpuInfo> m_gpus;
+  int m_active_gpu_index = -1;
+  VkPhysicalDevice m_phys = VK_NULL_HANDLE;
+  VkDevice m_device = VK_NULL_HANDLE;
+  VkQueue m_queue = VK_NULL_HANDLE;
+  std::uint32_t m_queue_family = 0;
+
+  VmaAllocator m_vma = nullptr;
+  VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
+
+  VkSwapchainKHR m_swapchain = VK_NULL_HANDLE;
+  VkFormat m_swapchain_format = VK_FORMAT_B8G8R8A8_UNORM;
+  VkExtent2D m_swapchain_extent{};
+  std::vector<VkImage> m_swapchain_images;
+  std::vector<VkImageView> m_swapchain_views;
+  std::vector<VkSemaphore> m_render_finished;
+  bool m_vsync = true;
+  bool m_swapchain_dirty = false;
+
+  std::array<FrameSync, kFramesInFlight> m_frames{};
+  std::uint32_t m_frame_index = 0;
+  bool m_imgui_initialized = false;
+
+  PFN_vkCmdBeginDebugUtilsLabelEXT m_pfn_begin_label = nullptr;
+  PFN_vkCmdEndDebugUtilsLabelEXT m_pfn_end_label = nullptr;
+  PFN_vkSetDebugUtilsObjectNameEXT m_pfn_set_name = nullptr;
+};
+
+} // namespace mpt::vk
