@@ -1,0 +1,32 @@
+# Third-Party Dependencies & Reference Inventory
+
+## 1. Build & Runtime Dependencies (Integrated / Linked)
+
+| Component | Version / Pin | License | Purpose | Location / Source |
+|---|---|---|---|---|
+| **SDL3** | System (`MSYS2 UCRT64` / Vulkan SDK) | **zlib** | Windowing, Vulkan surface, Gamepad/Gyro/Rumble input, Audio | `find_package(SDL3)` |
+| **Vulkan Loader & Headers** | `1.4.363.1` (`VULKAN_SDK` / MSYS2) | **Apache-2.0** | Vulkan 1.3 graphics API | `find_package(Vulkan)` |
+| **Vulkan Memory Allocator (VMA)** | Vulkan SDK `1.4.363.1` | **MIT** | GPU memory & buffer/image allocation (`vk_mem_alloc.h`) | `${VULKAN_SDK}/Include/vma` |
+| **shaderc** | System (`MSYS2 UCRT64`) | **Apache-2.0** | Runtime & ShaderPrep GLSL -> SPIR-V compilation | `shaderc_shared` |
+| **zstd** | System (`MSYS2 UCRT64`) | **BSD-3-Clause** | Decompression for RVZ disc chunks & caches | `zstd` |
+| **Dear ImGui** | Pinned in Stage 1A (see below) | **MIT** | F1 Visor configuration menu & diagnostic overlays | `third_party/imgui/` |
+
+*(Exact Dear ImGui release tag/commit hash will be recorded here immediately upon vendoring in Stage 1A.)*
+
+## 2. Reference Repositories (External, Read-Only in `C:\Projects\MPT\references\`)
+
+| Repository | Commit SHA | License | Usage Policy |
+|---|---|---|---|
+| `encounter/aurora` | `f77492f` | MIT | GX/TEV/XF/WPAD reference & permissive design inspiration |
+| `hedge-dev/XenonRecomp` | `ddd128b` | MIT | Static PPC recompiler design reference |
+| `N64Recomp/N64Recomp` | `598ce20` | MIT | Static recompiler pipeline & TOML patching reference |
+| `encounter/nod` | `ebd80ca` | MIT / Apache-2.0 | RVZ/WIA/Wii disc specification reference |
+| `encounter/decomp-toolkit` | `3eb7314` | MIT / Apache-2.0 | DOL/REL relocation reference |
+| `aldelaro5/ghidra-gekko-broadway-lang` | `48228fb` | Apache-2.0 / GPL | Broadway 750CL & Paired-Singles ISA reference |
+| `gminustwo/primerecomp` | `c17c8c6` | MIT | Build/runtime layout reference |
+| `Azrapha3l/trirod` (`C:\Projects\EoW\EoW-Recomp`) | Local | MIT | F1 menu UX, `LOG_FIRST`, GPU UUID, `VkPipelineCache`, `ShaderPrep` reference |
+| `shiiion/dolphin` (PrimeHack) | `53f53e0` | GPL-2.0-or-later | **Study-only** (camera/control/motion puzzle addresses; zero code copied) |
+| `dolphin-emu/dolphin` | `d15875a` | GPL-2.0-or-later | **Study-only** (RVZ & HD texture naming specs; zero code copied) |
+| `ExpansionPak/DolRecomp` | `02e27ac` | GPL-3.0 | **Study-only** (zero code copied) |
+| `OpenGP-dev/OpenGP` | `95417f5` | GPL-3.0 | **Study-only** (zero code copied) |
+| `BlackLineInteractive/NWiiRecomp` | `595f176` | Modified MIT (Non-Commercial) | **Study-only** (zero code copied) |

@@ -1,0 +1,59 @@
+# Roadmap — Metroid Prime Trilogy Native Recompilation
+
+## Milestone 0 — Research and Architecture *(Complete)*
+- [x] Clone and audit reference projects (`aurora`, `XenonRecomp`, `N64Recomp`, `nod`, `decomp-toolkit`, `ghidra-gekko-broadway-lang`, `primehack`, `dolphin`, `DolRecomp`, `OpenGP`, `NWiiRecomp`, `primerecomp`)
+- [x] Inspect TriRod (`C:\Projects\EoW\EoW-Recomp`) F1 menu, Vulkan pipeline warmup, and packaging architecture
+- [x] Inspect `Metroid Prime Trilogy (USA).rvz` header/partition metadata (`R3ME01`)
+- [x] Produce complete Milestone 0 documentation suite and architectural decisions
+
+## Milestone 1 — Foundation *(Active)*
+- [x] Repository layout, `.gitignore`, MIT `LICENSE`, pinned Dear ImGui vendor
+- [ ] CMake + Ninja + C++23 build system and `CMakePresets.json`
+- [ ] `mpt_platform` (Win32 + POSIX OS abstraction, crash handler, atomic file writes)
+- [ ] `mpt_diagnostics` (categorized logging, `LOG_FIRST`, ring buffer, frame timer, symbol registry)
+- [ ] `mpt_config` (INI settings persistence)
+- [ ] `mpt_memory` (big-endian helpers, Wii MEM1/MEM2/LC map, MMIO bus)
+- [ ] `mpt_disc` + `mpt_inspect` (RVZ/WIA, DOL, REL parsers + CLI inspector verified on `R3ME01`)
+- [ ] `mpt_input` (SDL3 gamepad detection, deadzones, prompt styles, rumble, hotplug)
+- [ ] `mpt_vk` (Vulkan 1.3 dynamic rendering, VMA, validation/RenderDoc markers, GPU UUID selection, persistent `VkPipelineCache`)
+- [ ] `mpt_ui` (Metroid Prime Visor F1 two-pane menu, controller-only nav, live status overlay)
+- [ ] `mpt_tests` CTest suite + `--smoke-test` verified green
+
+## Milestone 2 — Recompilation Proof of Concept
+- [ ] User-assisted Wii partition decryption / extraction workflow in setup tool (zero embedded keys)
+- [ ] Extract and analyze `rs5fe_p.dol`, `rs5mp1_p.dol`, `rs5mp2_p.dol`, `rs5mp3_p.dol`
+- [ ] Build `tools/mpt_recomp` (Broadway PPC750CL decoder, function boundary & jump-table analyzer, paired-single + GQR lifter, chunked C++ emitter)
+- [ ] Execute verified recompiled functions in `mpt_runtime` and cross-check register/memory results against Dolphin reference traces
+- [ ] Begin Revolution OS HLE (`OSInit`, `OSAlloc`, `OSThread`, `OSMutex`, `OSAlarm`, `OSTime`, `OSInterrupt`, `DVD`, `EXI`, `SI`, `IOS` IPC)
+
+## Milestone 3 — Initial Game Boot
+- [ ] Boot `rs5fe_p.dol` (Metroid Prime Trilogy launcher) through OS initialization into initial GX/VI frames
+- [ ] Implement GX FIFO / Write Gather Pipe command processor (`0xCC008000`)
+- [ ] Implement core GX -> Vulkan 1.3 pipeline (XF transforms, basic TEV stages, texture upload, EFB -> XFB swapchain presentation)
+- [ ] Implement basic SDL3 audio (`AI`/`DSP` mailbox HLE) and `WPAD`/`PAD` input mapping
+- [ ] Resolve boot blockers (RSO/REL dynamic loading, NAND/SYSCONF/ES/FS IOS stubs)
+
+## Milestone 4 — First Playable Game (*Metroid Prime*)
+- [ ] Boot and play `rs5mp1_p.dol` in-game
+- [ ] Complete full TEV/Indirect/XF lighting/Fog/Alpha-compare/EFB-copy accuracy
+- [ ] Implement modern dual-stick & classic controller schemes informed by PrimeHack
+- [ ] Implement Trilogy save/profile persistence (`nand/title/...`) with atomic writes & backups
+- [ ] Verify sustained gameplay progression and Visor/Beam switching
+
+## Milestone 5 — Complete Trilogy Support
+- [ ] Support `rs5mp2_p.dol` (*Metroid Prime 2: Echoes*) + dark/light portal & visor effects
+- [ ] Support `rs5mp3_p.dol` (*Metroid Prime 3: Corruption*) + `.rso` dynamic modules
+- [ ] Complete seamless `OSExec` switching between `rs5fe_p.dol` and all three games
+- [ ] Implement and verify 100% of mandatory Wii motion-control replacements across all 3 games + launcher
+
+## Milestone 6 — Enhancements & Polish
+- [ ] Dolphin-compatible HD texture pack loader (`tex1_*`, PNG/DDS, TLUT palettes, async cache, pack priority UI, texture dumping)
+- [ ] Portable `GxShaderKey` / `GxPipelineRecipe` catalog + `mpt_shaderprep` + `VK_EXT_graphics_pipeline_library` warmup
+- [ ] Internal resolution scaling, widescreen/ultrawide HUD/FOV handling, SMAA/FSR, anisotropic filtering
+- [ ] THP / Bink-style video & DSP streaming polish + optional enhanced cinematic replacement hook
+
+## Milestone 7 — Release Readiness
+- [ ] Full playthrough verification across MP1, MP2, MP3 with standard controller only (zero Wiimote/keyboard required)
+- [ ] End-to-end GUI/CLI setup utility for user-provided RVZ/ISO
+- [ ] Release packaging scripts and symbol archives
+- [ ] Linux & Steam Deck build/runtime verification
