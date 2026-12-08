@@ -60,6 +60,9 @@ constexpr std::uint32_t kDspMailRomReady = 0x8071FEEDu;
 constexpr std::uint32_t kDspBootInitVectorCmd = 0x80F3D001u; // __DSP_boot_task: next mail = init vector
 constexpr std::uint32_t kDspMailTaskInit = 0xDCD10000u;      // DSP_INIT reply from a booted task
 constexpr std::uint32_t kIrqDspDsp = 7u;                     // __OS_INTERRUPT_DSP_DSP
+constexpr std::uint32_t kIrqDspAi = 5u;                      // __OS_INTERRUPT_DSP_AI (AI DMA)
+constexpr std::uint32_t kDspCsrAidIntMask = 0x0010u;
+constexpr std::uint32_t kAiDmaControl = 0xCC005034u;         // AI_DMA_CONTROL_LEN in the low half
 constexpr std::uint32_t kIrqAiAi = 8u;                       // __OS_INTERRUPT_AI_AI
 
 } // namespace
@@ -83,6 +86,11 @@ void WiiHardwareMmio::reset() {
   m_dsp_out_mail.clear();
   m_dsp_last_cpu_mail = 0;
   m_dsp_tasks_booted = 0;
+  m_dsp_cpu_mails = 0;
+  m_ax.reset();
+  m_ai_dma_active = false;
+  m_ai_next_tb = 0;
+  m_ai_dma_blocks = 0;
 
   // Retail Wii Hollywood revision & defaults
   m_regs[0xCC00302Cu] = 0x246500B1u; // PI_CHIPID (RVL)
@@ -156,11 +164,16 @@ void WiiHardwareMmio::trigger_vi_retrace_irq() {
 
 void WiiHardwareMmio::push_dsp_mail(std::uint32_t mail, bool raise_dspint) {
   mail |= 0x80000000u;
-  if ((m_regs[kDspMailFromDsp] & 0x80000000u) == 0u) {
-    m_regs[kDspMailFromDsp] = mail;
-  } else {
-    m_dsp_out_mail.push_back(mail);
+  if ((m_regs[kDspMailFromDsp] & 0x80000000u) != 0u) {
+    // Mailbox still full: the mail (and its DSPINT) is delivered once the CPU reads the current one.
+    m_dsp_out_mail.emplace_back(mail, raise_dspint);
+    return;
   }
+  m_regs[kDspMailFromDsp] = mail;
+  raise_dsp_mail_int(raise_dspint);
+}
+
+void WiiHardwareMmio::raise_dsp_mail_int(bool raise_dspint) {
   if (raise_dspint) {
     std::uint32_t& csr = m_regs[kDspCsr];
     csr |= kDspCsrDspInt;
@@ -186,6 +199,35 @@ void WiiHardwareMmio::trigger_pe_token_irq(std::uint16_t token, bool raise_irq) 
     if ((sr_word & 0x00000001u) != 0u) { // PE_SR TOKEN enable (bit 0)
       m_pending_irqs |= (1u << 18); // __OS_INTERRUPT_PI_PE_TOKEN (0x12)
     }
+  }
+}
+
+void WiiHardwareMmio::advance_audio(std::uint64_t tb, std::uint32_t tb_hz) {
+  if (!m_ai_dma_active || tb_hz == 0u) {
+    return;
+  }
+  const std::uint32_t blocks = m_regs[kAiDmaControl] & 0x7FFFu;
+  if (blocks == 0u) {
+    return;
+  }
+  const std::uint32_t bytes = blocks * 32u;
+  // AI_CR bit 6 (AIDFR) selects the DMA sample rate: set = 32 kHz, clear = 48 kHz.
+  const std::uint64_t rate = (m_regs[kAiCr] & 0x40u) != 0u ? 32000u : 48000u;
+  const std::uint64_t period = std::max<std::uint64_t>(1u, static_cast<std::uint64_t>(bytes / 4u) * tb_hz / rate);
+  if (m_ai_next_tb != 0u && tb < m_ai_next_tb) {
+    return;
+  }
+  // A long gap (guest stalled or TB jump) restarts pacing instead of replaying a burst of blocks.
+  m_ai_next_tb = (m_ai_next_tb == 0u || tb - m_ai_next_tb > 8u * period) ? tb + period : m_ai_next_tb + period;
+  ++m_ai_dma_blocks;
+  const std::uint32_t dma_addr = (m_regs[0xCC005030u] & 0x1FFFFFE0u) | 0x80000000u;
+  if (m_ai_dma_cb) {
+    m_ai_dma_cb(dma_addr, bytes);
+  }
+  std::uint32_t& csr = m_regs[kDspCsr];
+  csr |= kDspCsrAidInt;
+  if ((csr & kDspCsrAidIntMask) != 0u) {
+    m_pending_irqs |= (1u << kIrqDspAi);
   }
 }
 
@@ -547,8 +589,10 @@ std::uint32_t WiiHardwareMmio::read_register(std::uint32_t addr, std::uint32_t s
       (word & 0x80000000u) != 0u) {
     // Reading the low half of the DSP->CPU mailbox consumes the mail; refill from the queue.
     if (!m_dsp_out_mail.empty()) {
-      m_regs[kDspMailFromDsp] = m_dsp_out_mail.front();
+      const auto [next_mail, raise] = m_dsp_out_mail.front();
       m_dsp_out_mail.pop_front();
+      m_regs[kDspMailFromDsp] = next_mail;
+      raise_dsp_mail_int(raise);
     } else {
       m_regs[kDspMailFromDsp] &= 0x7FFFFFFFu;
     }
@@ -582,12 +626,23 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
     // 0x80F3D001 "start at init vector" command and its vector word, the booted task replies
     // DSP_INIT (0xDCD10000) with DSPINT so __DSPHandler runs the task's init callback.
     const std::uint32_t mail = updated;
+    if (++m_dsp_cpu_mails <= 64u) {
+      MPT_LOG_DEBUG(mpt::diag::LogCategory::Audio, "CPU->DSP mail #{} 0x{:08X}", m_dsp_cpu_mails, mail);
+    }
     if (m_dsp_last_cpu_mail == kDspBootInitVectorCmd) {
       ++m_dsp_tasks_booted;
       MPT_LOG_INFO(mpt::diag::LogCategory::Audio,
                    "DSP task boot (init vector 0x{:04X}) -> DSP_INIT mail 0x{:08X}",
                    mail & 0xFFFFu, kDspMailTaskInit);
       push_dsp_mail(kDspMailTaskInit, true);
+    }
+    else if (m_dsp_tasks_booted != 0u && m_mem != nullptr && mail != kDspBootInitVectorCmd) {
+      // Mail for the running task: the AX microcode HLE (command lists, resume requests).
+      m_ax_replies.clear();
+      m_ax.handle_mail(mail, *m_mem, m_ax_replies);
+      for (const std::uint32_t reply : m_ax_replies) {
+        push_dsp_mail(reply, true);
+      }
     }
     m_dsp_last_cpu_mail = mail;
     updated &= 0x7FFFFFFFu; // the HLE DSP consumes mail instantly (never busy)
@@ -602,18 +657,14 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
       m_regs[kDspMailFromDsp] = kDspMailRomReady;
     }
   } else if (aligned == 0xCC005034u && (size == 4u || (addr & 3u) == 2u)) {
-    // AI_DMA_CONTROL_LEN (0xCC005036): bit 15 = start/enable, lower 15 bits = 32B block count.
-    const std::uint16_t v16 = static_cast<std::uint16_t>(updated & 0xFFFFu);
-    if ((v16 & 0x8000u) != 0u) {
-      const std::uint32_t raw_addr = m_regs[0xCC005030u];
-      const std::uint32_t dma_addr =
-          ((raw_addr & 0xFFFFFFE0u) | 0x80000000u);
-      const std::uint32_t bytes = static_cast<std::uint32_t>(v16 & 0x7FFFu) * 32u;
-      if (m_ai_dma_cb && bytes > 0u) {
-        m_ai_dma_cb(dma_addr, bytes);
-      }
-      updated &= ~0x00008000u;
+    // AI_DMA_CONTROL_LEN (0xCC005036): bit 15 = DMA enable, lower 15 bits = 32B block count.
+    // While enabled the AI replays the programmed block, raising AIDINT as each block starts
+    // (paced on guest time by advance_audio).
+    const bool enable = (updated & 0x8000u) != 0u;
+    if (enable && !m_ai_dma_active) {
+      m_ai_next_tb = 0; // first block starts at the next audio tick
     }
+    m_ai_dma_active = enable;
   }
   if (aligned == 0xCC001008u && (size == 4u || (addr & 3u) == 2u)) {
     const std::uint16_t old_sr = static_cast<std::uint16_t>(m_regs[0xCC001008u] & 0xFFFFu);

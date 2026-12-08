@@ -15,6 +15,7 @@ bool AudioOutput::init(int sample_rate) {
     sample_rate = 32000;
   }
 
+  m_sample_rate = sample_rate;
   SDL_AudioSpec spec{};
   spec.format = SDL_AUDIO_S16;
   spec.channels = 2;
@@ -70,6 +71,13 @@ void AudioOutput::push_pcm_be16(const std::uint8_t* be16_stereo, std::size_t byt
   convert_be16_to_le16(be16_stereo, m_scratch.data(), sample_count);
   m_samples_pushed += sample_count / 2u; // Stereo frames
 
+  if (m_stream && m_max_queued_ms > 0) {
+    const std::int64_t cap = static_cast<std::int64_t>(m_sample_rate) * 4 * m_max_queued_ms / 1000;
+    if (SDL_GetAudioStreamQueued(m_stream) > cap) {
+      m_samples_dropped += sample_count / 2u;
+      return;
+    }
+  }
   if (m_stream) {
     SDL_PutAudioStreamData(
         m_stream, m_scratch.data(), static_cast<int>(sample_count * sizeof(std::int16_t)));

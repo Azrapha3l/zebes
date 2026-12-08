@@ -55,6 +55,15 @@ public:
 
   void set_call_budget(std::uint64_t max_calls) noexcept { m_call_budget = max_calls; }
   void set_trace_enabled(bool enabled) noexcept { m_trace_enabled = enabled; }
+  // Diagnostics: counts calls whose target lies in [lo, hi).
+  void set_profile_range(std::uint32_t lo, std::uint32_t hi) {
+    m_profile_lo = lo;
+    m_profile_hi = hi;
+    m_profile_counts.clear();
+  }
+  const std::unordered_map<std::uint32_t, std::uint64_t>& profile_counts() const noexcept {
+    return m_profile_counts;
+  }
   using IrqCheckCallback =
       std::function<void(const RuntimeDispatcher&, PpcContext&, mpt::mem::GuestMemory&)>;
   using ViTickCallback = std::function<void()>;
@@ -107,6 +116,9 @@ private:
   IrqCheckCallback m_irq_cb;
   ViTickCallback m_vi_tick_cb;
   MissResolver m_miss_resolver;
+  std::uint32_t m_profile_lo = 0;
+  std::uint32_t m_profile_hi = 0;
+  mutable std::unordered_map<std::uint32_t, std::uint64_t> m_profile_counts;
   mutable std::atomic<bool> m_stop_requested{false};
   mutable std::mutex m_stop_mutex;
   mutable std::string m_stop_reason;

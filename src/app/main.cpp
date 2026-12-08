@@ -61,6 +61,8 @@ struct CliOptions {
   bool trace_calls = false;
   bool halt_on_unmapped = false;
   bool version = false;
+  bool no_guest = false;    // --no-guest: windowed shell without running the game
+  bool smoke_guest = false; // --smoke-guest: run the guest during --smoke-test
   int smoke_frames = 8;
   std::uint64_t max_calls = 50000;
   std::uint64_t timeout_ms = 15000;
@@ -69,6 +71,9 @@ struct CliOptions {
   std::string game_module = "fe";
   std::vector<std::pair<std::uint32_t, std::uint32_t>> dump_ranges; // --dump-mem addr:len
   std::filesystem::path dump_ram_dir;                                // --dump-ram <dir>
+  std::uint32_t profile_lo = 0;                                      // --profile-range lo:hi
+  std::uint16_t wpad_hold = 0;                                       // --wpad-hold <hex buttons>
+  std::uint32_t profile_hi = 0;
 };
 
 CliOptions parse_cli(int argc, char** argv) {
@@ -92,10 +97,22 @@ CliOptions parse_cli(int argc, char** argv) {
       const auto addr = static_cast<std::uint32_t>(std::strtoul(spec, &end, 16));
       const auto len = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0x40u;
       opts.dump_ranges.emplace_back(addr, len);
+    } else if (std::strcmp(argv[i], "--wpad-hold") == 0 && i + 1 < argc) {
+      opts.wpad_hold = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 16));
+    } else if (std::strcmp(argv[i], "--profile-range") == 0 && i + 1 < argc) {
+      char* end = nullptr;
+      opts.profile_lo = static_cast<std::uint32_t>(std::strtoul(argv[++i], &end, 16));
+      opts.profile_hi = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0u;
     } else if (std::strcmp(argv[i], "--dump-ram") == 0 && i + 1 < argc) {
       opts.dump_ram_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--halt-on-unmapped") == 0) {
       opts.halt_on_unmapped = true;
+    } else if (std::strcmp(argv[i], "--smoke-frames") == 0 && i + 1 < argc) {
+      opts.smoke_frames = std::max(2, std::atoi(argv[++i]));
+    } else if (std::strcmp(argv[i], "--no-guest") == 0) {
+      opts.no_guest = true;
+    } else if (std::strcmp(argv[i], "--smoke-guest") == 0) {
+      opts.smoke_guest = true;
     } else if (std::strcmp(argv[i], "--version") == 0) {
       opts.version = true;
     } else if (std::strcmp(argv[i], "--max-calls") == 0 && i + 1 < argc) {
@@ -219,7 +236,11 @@ int main(int argc, char** argv) {
   });
   dispatcher.set_irq_check_callback(
       [&mmio](const mpt::rt::RuntimeDispatcher& disp, mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& m) {
+        const std::uint32_t bus_hz = m.read_u32(0x800000F8u);
+        mmio.advance_audio((static_cast<std::uint64_t>(ctx.tbu) << 32) | ctx.tbl,
+                           bus_hz != 0u ? bus_hz / 4u : 60750000u);
         mmio.dispatch_pending_irqs(disp, ctx, m);
+        mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, m);
       });
   dispatcher.set_vi_tick_callback([&mmio]() { mmio.trigger_vi_retrace_irq(); });
 
@@ -336,6 +357,8 @@ int main(int argc, char** argv) {
     dispatcher.reset_run_state();
     dispatcher.set_call_budget(cli.max_calls);
     dispatcher.set_trace_enabled(cli.trace_calls);
+    dispatcher.set_profile_range(cli.profile_lo, cli.profile_hi);
+    mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold);
 
     // Records the guest call stack at the first unmapped access (and optionally halts there).
     std::uint32_t first_unmapped_addr = 0;
@@ -423,6 +446,30 @@ int main(int argc, char** argv) {
         }
       }
       std::printf("\n");
+    }
+    {
+      const auto& ax = mmio.ax_stats();
+      std::printf("Audio: AiDmaBlocks=%llu AxCmdLists=%llu AxFrames=%llu AxVoices=%llu AxUnknown=%llu AxFormat=%d AxPeak=%d\n",
+                  static_cast<unsigned long long>(mmio.ai_dma_blocks()),
+                  static_cast<unsigned long long>(ax.command_lists),
+                  static_cast<unsigned long long>(ax.frames_output),
+                  static_cast<unsigned long long>(ax.voices_mixed),
+                  static_cast<unsigned long long>(ax.unknown_lists), ax.format, ax.peak);
+    }
+    {
+      const auto ws = mpt::rt::SdkHleManager::wpad_stats();
+      std::printf("Wpad: ConnectCallbacks=%u ConnectDelivered=%u Connected=%d Samples=%u Reads=%u\n",
+                  ws.connect_registrations, ws.connect_deliveries, ws.connected ? 1 : 0, ws.samples_delivered,
+                  ws.reads);
+    }
+    if (cli.profile_hi > cli.profile_lo) {
+      std::vector<std::pair<std::uint32_t, std::uint64_t>> prof(dispatcher.profile_counts().begin(),
+                                                                 dispatcher.profile_counts().end());
+      std::sort(prof.begin(), prof.end());
+      std::printf("CallProfile: %zu targets in [0x%08X, 0x%08X)\n", prof.size(), cli.profile_lo, cli.profile_hi);
+      for (const auto& [addr, count] : prof) {
+        std::printf("  Profile 0x%08X %llu\n", addr, static_cast<unsigned long long>(count));
+      }
     }
     std::printf("FinalRegs: PC=0x%08X LR=0x%08X R1=0x%08X R2=0x%08X R13=0x%08X\n",
                 ppc_ctx.pc, ppc_ctx.lr, ppc_ctx.gpr[1], ppc_ctx.gpr[2], ppc_ctx.gpr[13]);
@@ -532,8 +579,12 @@ int main(int argc, char** argv) {
     mpt::diag::shutdown_logging();
     return 1;
   }
-  gx_fifo.set_xfb_copy_callback([&gx_renderer](const mpt::gx::GxFrameSnapshot& snap) {
+  // Guest XFB copies arrive on the guest thread; the renderer copies them under its own lock and
+  // the main thread presents the latest one each host frame.
+  std::atomic<std::uint64_t> guest_xfb_copies{0};
+  gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies](const mpt::gx::GxFrameSnapshot& snap) {
     gx_renderer.submit_frame(snap);
+    guest_xfb_copies.fetch_add(1, std::memory_order_relaxed);
   });
 
   mpt::ui::ConfigMenu menu;
@@ -553,6 +604,42 @@ int main(int argc, char** argv) {
     // Exercise the F1 menu overlay open & close during smoke test.
     menu.set_open(true, cfg, config_path);
   }
+
+  // Windowed runtime: the recompiled guest runs on its own thread (dispatcher.run blocks until a
+  // halt) while this thread pumps SDL events, publishes Wii Remote input and presents GX frames.
+  const bool run_guest = game_mod.is_loaded() && loaded_dol_entry != 0u && !cli.no_guest &&
+                         (!cli.smoke_test || cli.smoke_guest);
+  std::atomic<bool> guest_finished{false};
+  std::thread guest_thread;
+  mpt::rt::WpadHle wpad_input;
+  if (run_guest) {
+    sdk_hle.scan_and_install(mem, dispatcher, os_runtime);
+    dispatcher.reset_run_state();
+    dispatcher.set_call_budget(0);
+    dispatcher.set_trace_enabled(cli.trace_calls);
+    mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold);
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Starting guest at 0x{:08X} on the guest thread.",
+                 loaded_dol_entry);
+    guest_thread = std::thread([&]() {
+      try {
+        dispatcher.run(loaded_dol_entry, ppc_ctx, mem);
+      } catch (const std::exception& e) {
+        MPT_LOG_ERROR(mpt::diag::LogCategory::OS, "Guest thread exception: {}", e.what());
+      }
+      guest_finished.store(true, std::memory_order_release);
+    });
+  }
+  const auto stop_guest = [&]() {
+    if (guest_thread.joinable()) {
+      dispatcher.request_halt("Host shutdown");
+      guest_thread.join();
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+                   "Guest stopped: calls={} halt='{}' xfb_copies={} missing_targets={}",
+                   dispatcher.total_calls(), dispatcher.halt_reason(),
+                   guest_xfb_copies.load(std::memory_order_relaxed), dispatcher.missing_target_count());
+    }
+  };
+  bool guest_end_logged = false;
 
   mpt::diag::FrameTimer timer;
   std::uint64_t last_ns = mpt::platform::now_ns();
@@ -581,6 +668,35 @@ int main(int argc, char** argv) {
       menu.apply_window_requests(window, cfg, vk);
     }
     input.poll(cfg);
+    if (run_guest) {
+      const auto& pad = input.snapshot();
+      std::uint32_t pad_buttons = 0;
+      namespace pm = mpt::rt::pad_mask;
+      pad_buttons |= pad.a_south ? pm::kA : 0u;
+      pad_buttons |= pad.b_east ? pm::kB : 0u;
+      pad_buttons |= pad.x_west ? pm::kX : 0u;
+      pad_buttons |= pad.y_north ? pm::kY : 0u;
+      pad_buttons |= pad.lb ? pm::kLb : 0u;
+      pad_buttons |= pad.rb ? pm::kRb : 0u;
+      pad_buttons |= pad.left_trigger > 0.5f ? pm::kLt : 0u;
+      pad_buttons |= pad.right_trigger > 0.5f ? pm::kRt : 0u;
+      pad_buttons |= pad.back ? pm::kBack : 0u;
+      pad_buttons |= pad.start ? pm::kStart : 0u;
+      pad_buttons |= pad.guide ? pm::kGuide : 0u;
+      pad_buttons |= pad.dpad_up ? pm::kDpadUp : 0u;
+      pad_buttons |= pad.dpad_down ? pm::kDpadDown : 0u;
+      pad_buttons |= pad.dpad_left ? pm::kDpadLeft : 0u;
+      pad_buttons |= pad.dpad_right ? pm::kDpadRight : 0u;
+      // SDL stick Y grows downward; WpadHle expects positive = up.
+      wpad_input.update_from_gamepad(pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x,
+                                     -pad.right_stick.y, menu.is_open() ? 0u : pad_buttons, true);
+      mpt::rt::SdkHleManager::publish_wpad_input(wpad_input);
+      if (!guest_end_logged && guest_finished.load(std::memory_order_acquire)) {
+        guest_end_logged = true;
+        MPT_LOG_WARN(mpt::diag::LogCategory::OS, "Guest halted: '{}' (calls={})",
+                     dispatcher.halt_reason(), dispatcher.total_calls());
+      }
+    }
 
     const mpt::diag::FrameStats stats = timer.stats();
     const bool frame_ok = vk.render_frame([&](VkCommandBuffer cmd, VkExtent2D extent) {
@@ -610,6 +726,7 @@ int main(int argc, char** argv) {
     }
   }
 
+  stop_guest();
   const std::uint32_t val_errors = vk.validation_error_count();
   vk.shutdown_imgui_vulkan();
   menu.shutdown();
@@ -623,8 +740,15 @@ int main(int argc, char** argv) {
   mpt::config::save_config(config_path, cfg);
 
   MPT_LOG_INFO(mpt::diag::LogCategory::Core,
-               "Shutdown clean. Frames={}, VulkanValidationErrors={}",
-               rendered_frames, val_errors);
+               "Shutdown clean. Frames={}, GuestXfbCopies={}, VulkanValidationErrors={}",
+               rendered_frames, guest_xfb_copies.load(std::memory_order_relaxed), val_errors);
+  if (cli.smoke_test && run_guest) {
+    std::printf("SmokeGuest: Frames=%d GuestXfbCopies=%llu GuestCalls=%llu MissingTargets=%zu\n",
+                rendered_frames,
+                static_cast<unsigned long long>(guest_xfb_copies.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(dispatcher.total_calls()),
+                dispatcher.missing_target_count());
+  }
   mpt::diag::shutdown_logging();
 
   if (cli.smoke_test && (rendered_frames < cli.smoke_frames || val_errors > 0)) {

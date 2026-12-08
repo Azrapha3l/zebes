@@ -13,6 +13,8 @@
 
 namespace mpt::rt {
 
+class WpadHle;
+
 struct SdkDiscoverySummary {
   std::vector<std::string> sdk_version_strings;
   std::unordered_map<std::string, std::uint32_t> symbols;
@@ -31,6 +33,26 @@ public:
   void set_static_symbols(std::unordered_map<std::string, std::uint32_t> symbols);
   std::optional<std::uint32_t> static_symbol(std::string_view name) const;
 
+  // Deferred guest events raised by HLE (currently the emulated Wii Remote connection on channel 0),
+  // delivered from the interrupt check path.
+  static void deliver_deferred_events(const RuntimeDispatcher& disp,
+                                      PpcContext& ctx,
+                                      mpt::mem::GuestMemory& mem);
+  struct WpadEmulationStats {
+    std::uint32_t connect_registrations = 0;
+    std::uint32_t connect_deliveries = 0;
+    bool connected = false;
+    std::uint32_t samples_delivered = 0;
+    std::uint32_t reads = 0;
+  };
+  static WpadEmulationStats wpad_stats() noexcept;
+  static void reset_wpad_emulation() noexcept;
+  // Emulated Wii Remote input for WPADRead: a snapshot copied under a lock, so the host input
+  // thread may publish while the guest thread reads. Neutral until first published.
+  static void publish_wpad_input(const WpadHle& input);
+  // Diagnostics: buttons (WPAD_BUTTON_* bits) OR-ed into every channel 0 report.
+  static void set_wpad_forced_buttons(std::uint16_t buttons) noexcept;
+
   // Virtual IOS descriptor table for /dev/fs, /dev/es, /dev/di, /dev/stm/*, /dev/usb/*
   std::int32_t ios_open(std::string_view path);
   std::int32_t ios_close(std::int32_t fd);
@@ -48,6 +70,7 @@ private:
   void discover_wud_get_status(const std::uint8_t* mem1, RuntimeDispatcher& disp);
   void discover_os_report_panic(const std::uint8_t* mem1, RuntimeDispatcher& disp);
   void install_static_symbol_overrides(RuntimeDispatcher& disp);
+  void discover_wpad_sampling(const std::uint8_t* mem1, RuntimeDispatcher& disp);
 
   SdkDiscoverySummary m_summary;
   std::unordered_map<std::string, std::uint32_t> m_static_symbols;

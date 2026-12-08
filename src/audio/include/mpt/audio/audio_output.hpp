@@ -28,11 +28,18 @@ public:
 
   bool is_initialized() const noexcept { return m_initialized; }
   std::uint64_t samples_pushed() const noexcept { return m_samples_pushed; }
+  std::uint64_t samples_dropped() const noexcept { return m_samples_dropped; }
+  // Pushes that would grow the device queue beyond this much audio are dropped (the guest can
+  // produce audio faster than real time). 0 = unlimited.
+  void set_max_queued_ms(int ms) noexcept { m_max_queued_ms = ms; }
 
 private:
   SDL_AudioStream* m_stream = nullptr;
   std::vector<std::int16_t> m_scratch;
   std::uint64_t m_samples_pushed = 0;
+  std::uint64_t m_samples_dropped = 0;
+  int m_sample_rate = 32000;
+  int m_max_queued_ms = 150;
   bool m_initialized = false;
 };
 

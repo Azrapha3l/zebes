@@ -251,6 +251,10 @@ bool RuntimeDispatcher::call(std::uint32_t guest_address,
     m_trace_cursor = (m_trace_cursor + 1) % kTraceRingSize;
   }
 
+  if (guest_address >= m_profile_lo && guest_address < m_profile_hi) {
+    ++m_profile_counts[guest_address];
+  }
+
   if (m_trace_enabled) {
     MPT_LOG_DEBUG(mpt::diag::LogCategory::CPU,
                   "call #{} -> 0x{:08X} (LR=0x{:08X}, r3=0x{:08X}, r4=0x{:08X})",

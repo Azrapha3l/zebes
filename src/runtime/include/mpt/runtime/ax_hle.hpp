@@ -1,0 +1,98 @@
+#pragma once
+
+#include "mpt/memory/guest_memory.hpp"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace mpt::rt {
+
+// High-level emulation of the Wii AX DSP microcode: the CPU-side AX library sends a command list
+// (mail 0xBABExxxx followed by its address) once per 3 ms audio frame; the DSP walks the voice
+// parameter blocks (PBs), mixes them into its main/aux buses, writes the stereo output buffer that
+// the next AI DMA plays and answers DSP_SYNC + DSP_YIELD. Implemented from the mailbox/command-list interface
+// only (command ids, argument words, PB field offsets).
+struct AxHleStats {
+  std::uint64_t command_lists = 0;
+  std::uint64_t frames_output = 0;
+  std::uint64_t voices_mixed = 0;
+  std::uint64_t unknown_lists = 0;
+  std::int32_t peak = 0; // largest |sample| written to an output buffer
+  int format = -1;       // detected command-list dialect (CmdFormat), -1 = none yet
+};
+
+class AxDspHle {
+public:
+  static constexpr std::uint32_t kFrameSamples = 96; // 3 ms at 32 kHz
+  static constexpr std::uint32_t kMailCmdList = 0xBABE0000u;
+  static constexpr std::uint32_t kMailResume = 0xCDD10000u;
+  static constexpr std::uint32_t kDspResume = 0xDCD10001u;
+  static constexpr std::uint32_t kDspYield = 0xDCD10002u;
+  static constexpr std::uint32_t kDspSync = 0xDCD10004u;
+
+  // Command-list dialects of the Wii AX microcode family.
+  enum CmdFormat : int {
+    kFormatNew = 0,         // PROCESS carries the PB address, OUTPUT carries a volume
+    kFormatNewNoVolume = 1, // as kFormatNew without the OUTPUT volume word
+    kFormatOld = 2,         // separate PB_ADDR command, ids shifted by one
+  };
+
+  // PB layout (byte offsets) for the variant carrying the 10-byte "updates" block.
+  struct PbLayout {
+    std::uint32_t vol_env = 0x74;
+    std::uint32_t audio_addr = 0x78;
+    std::uint32_t adpcm = 0x88;
+    std::uint32_t src = 0xB0;
+    std::uint32_t adpcm_loop = 0xBE;
+  };
+
+  void reset();
+
+  // Handles one CPU->DSP mail addressed to the running AX task; DSP->CPU replies (each raising
+  // DSPINT) are appended to `replies`.
+  void handle_mail(std::uint32_t mail, mpt::mem::GuestMemory& mem, std::vector<std::uint32_t>& replies);
+
+  // Parses and executes one command list at `addr` (physical or virtual). Returns false when no
+  // known dialect parses it.
+  bool run_command_list(mpt::mem::GuestMemory& mem, std::uint32_t addr);
+
+  const AxHleStats& stats() const noexcept { return m_stats; }
+
+  static std::uint32_t to_va(std::uint32_t addr) noexcept { return (addr & 0x1FFFFFFFu) | 0x80000000u; }
+
+private:
+  struct Command {
+    std::uint16_t id = 0;
+    std::array<std::uint16_t, 13> args{};
+  };
+  enum class Op { Setup, Skip, PbAddr, Process, ProcessWithAddr, MixAux, Output, End, Invalid };
+  struct OpInfo {
+    Op op;
+    int words;
+    int aux;
+  };
+  static OpInfo decode(int format, std::uint16_t id) noexcept;
+  bool parse(mpt::mem::GuestMemory& mem, std::uint32_t va, int format, std::vector<Command>& out) const;
+  void execute(mpt::mem::GuestMemory& mem, int format, const std::vector<Command>& cmds);
+
+  void clear_buses();
+  void mix_pb_list(mpt::mem::GuestMemory& mem, std::uint32_t pb_addr);
+  void mix_voice(mpt::mem::GuestMemory& mem, std::uint32_t pb_va, const PbLayout& lay);
+  void mix_aux(mpt::mem::GuestMemory& mem, int aux, std::uint16_t volume, std::uint32_t up, std::uint32_t down);
+  void output(mpt::mem::GuestMemory& mem, std::uint16_t volume, std::uint32_t surround, std::uint32_t lr);
+
+  using Bus = std::array<std::int32_t, kFrameSamples>;
+  // [0] main, [1] aux A, [2] aux B, [3] aux C; each with left, right, surround.
+  std::array<std::array<Bus, 3>, 4> m_bus{};
+  bool m_expect_cmdlist_addr = false;
+  int m_format = -1;
+  AxHleStats m_stats;
+};
+
+// Decodes one 4-bit GameCube/Wii DSP-ADPCM sample. `coef1`/`coef2` are the predictor pair selected
+// by the frame header; `yn1`/`yn2` hold the two previous outputs and are updated.
+std::int16_t ax_decode_adpcm_nibble(int nibble, int scale, std::int16_t coef1, std::int16_t coef2,
+                                    std::int16_t& yn1, std::int16_t& yn2) noexcept;
+
+} // namespace mpt::rt

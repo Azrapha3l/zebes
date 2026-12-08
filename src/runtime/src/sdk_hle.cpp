@@ -1,10 +1,14 @@
 #include "mpt/runtime/sdk_hle.hpp"
+#include "mpt/runtime/wpad_hle.hpp"
 #include "mpt/runtime/guest_threads.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/memory/endian.hpp"
 
 #include <algorithm>
 #include <cstdio>
+#include <array>
+#include <atomic>
+#include <mutex>
 #include <cstring>
 #include <iterator>
 
@@ -76,6 +80,84 @@ RuntimeDispatcher* g_panic_dispatcher = nullptr;
 constexpr std::uint32_t kWpadErrNone = 0u;
 constexpr std::uint32_t kWpadErrNoController = 0xFFFFFFFFu; // -1
 constexpr std::uint32_t kWpadDevCore = 0u;
+
+// WPAD connection emulation. With the Bluetooth stack bypassed no Wii Remote ever connects, so the
+// guest connect callbacks (registered via WPADSetConnectCallback, e.g. by KPAD) are captured and a
+// "channel 0 connected" event is delivered later from interrupt context, as the BT stack would.
+struct WpadConnState {
+  GuestFn original_set_connect_cb = nullptr;
+  std::array<std::uint32_t, 4> connect_cbs{};
+  bool connect_pending = false;
+  bool connected = false;
+  std::uint32_t registrations = 0;
+  std::uint32_t deliveries = 0;
+};
+WpadConnState g_wpad;
+
+constexpr std::uint64_t kWpadSampleHz = 100u; // core Wii Remote continuous report rate
+
+struct WpadSamplingState {
+  GuestFn original_set_sampling_cb = nullptr;
+  GuestFn original_read = nullptr; // WPADRead before the HLE override (presence = discovered)
+  std::array<std::uint32_t, 4> sampling_cbs{};
+  std::uint64_t last_sample_tb = 0;
+  std::uint32_t samples_delivered = 0;
+};
+WpadSamplingState g_wpad_sampling;
+
+// Input for the emulated Wii Remote, published by the host input thread and read by the guest
+// (neutral until published, e.g. headless tests). Copied under a lock: the guest runs on its own
+// thread in windowed mode.
+std::mutex g_wpad_input_mutex;
+WpadHle g_wpad_input{};
+std::atomic<std::uint16_t> g_wpad_forced_buttons{0};
+std::atomic<std::uint32_t> g_wpad_reads{0};
+
+// WPADRead(s32 chan, WPADStatus* status): the emulated core Wii Remote state from WpadHle.
+void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  WpadHle src;
+  {
+    const std::lock_guard<std::mutex> lock(g_wpad_input_mutex);
+    src = g_wpad_input;
+  }
+  const std::uint32_t chan = ctx.gpr[3];
+  const std::uint32_t status = ctx.gpr[4];
+  ++g_wpad_reads;
+  src.write_wpad_status(mem, status, static_cast<int>(chan), false);
+  const std::uint16_t forced = g_wpad_forced_buttons.load(std::memory_order_relaxed);
+  if (chan == 0u && status != 0u && forced != 0u) {
+    mem.write_u16(status, static_cast<std::uint16_t>(mem.read_u16(status) | forced));
+  }
+}
+
+void wpad_set_sampling_callback_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const std::uint32_t chan = ctx.gpr[3];
+  const std::uint32_t cb = ctx.gpr[4];
+  if (g_wpad_sampling.original_set_sampling_cb != nullptr) {
+    g_wpad_sampling.original_set_sampling_cb(ctx, mem);
+  }
+  if (chan < g_wpad_sampling.sampling_cbs.size()) {
+    if (g_wpad_sampling.sampling_cbs[chan] != cb) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Input, "WPAD: channel {} sampling callback -> 0x{:08X}", chan, cb);
+    }
+    g_wpad_sampling.sampling_cbs[chan] = cb;
+  }
+}
+
+void wpad_set_connect_callback_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const std::uint32_t chan = ctx.gpr[3];
+  const std::uint32_t cb = ctx.gpr[4];
+  if (g_wpad.original_set_connect_cb != nullptr) {
+    g_wpad.original_set_connect_cb(ctx, mem); // keeps WPAD's own bookkeeping; returns the old cb
+  }
+  if (chan < g_wpad.connect_cbs.size()) {
+    g_wpad.connect_cbs[chan] = cb;
+    ++g_wpad.registrations;
+    if (chan == 0u && cb != 0u && !g_wpad.connected) {
+      g_wpad.connect_pending = true;
+    }
+  }
+}
 
 void wpad_probe_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   const std::uint32_t chan = ctx.gpr[3];
@@ -260,6 +342,7 @@ SdkDiscoverySummary SdkHleManager::scan_and_install(const mpt::mem::GuestMemory&
   discover_wud_get_status(mem1, disp);
   discover_os_report_panic(mem1, disp);
   install_static_symbol_overrides(disp);
+  discover_wpad_sampling(mem1, disp);
   if (GuestThreadSwitcher::instance().install(mem1, disp)) {
     m_summary.symbols["OSSaveContext"] = GuestThreadSwitcher::instance().save_context_addr();
     m_summary.symbols["OSLoadContext"] = GuestThreadSwitcher::instance().load_context_addr();
@@ -278,7 +361,163 @@ std::optional<std::uint32_t> SdkHleManager::static_symbol(std::string_view name)
   return std::nullopt;
 }
 
+void SdkHleManager::deliver_deferred_events(const RuntimeDispatcher& disp,
+                                            PpcContext& ctx,
+                                            mpt::mem::GuestMemory& mem) {
+  if (disp.is_halted()) {
+    return;
+  }
+  // Same frame discipline as interrupt delivery: run the callback on a scratch frame below the
+  // interrupted stack with external interrupts masked, then restore the interrupted context.
+  auto run_callback = [&](std::uint32_t cb, std::uint32_t r3, std::uint32_t r4) {
+    const PpcContext saved = ctx;
+    ctx.msr &= ~0x8000u;
+    ctx.gpr[1] = (ctx.gpr[1] - 64u) & ~15u;
+    ctx.gpr[3] = r3;
+    ctx.gpr[4] = r4;
+    ctx.lr = 0x80003000u;
+    try {
+      disp.call(cb, ctx, mem);
+    } catch (...) {
+      ctx = saved;
+      throw;
+    }
+    ctx = saved;
+  };
+
+  if (g_wpad.connect_pending) {
+    g_wpad.connect_pending = false;
+    g_wpad.connected = true;
+    if (const std::uint32_t cb = g_wpad.connect_cbs[0]; cb != 0u) {
+      ++g_wpad.deliveries;
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS, "WPAD: delivering channel 0 connect to callback 0x{:08X}", cb);
+      run_callback(cb, 0u, kWpadErrNone);
+    }
+    return;
+  }
+
+  // Wii Remote reports: invoke the channel 0 sampling callback at kWpadSampleHz of guest time.
+  const std::uint32_t sample_cb = g_wpad_sampling.sampling_cbs[0];
+  if (!g_wpad.connected || sample_cb == 0u || g_wpad_sampling.original_read == nullptr) {
+    return;
+  }
+  const std::uint64_t tb = (static_cast<std::uint64_t>(ctx.tbu) << 32) | ctx.tbl;
+  const std::uint32_t bus_hz = mem.read_u32(0x800000F8u);
+  const std::uint64_t ticks_per_sample = (bus_hz != 0u ? bus_hz / 4u : 60750000u) / kWpadSampleHz;
+  if (g_wpad_sampling.last_sample_tb != 0u && tb - g_wpad_sampling.last_sample_tb < ticks_per_sample) {
+    return;
+  }
+  g_wpad_sampling.last_sample_tb = tb;
+  ++g_wpad_sampling.samples_delivered;
+  run_callback(sample_cb, 0u, 0u);
+}
+
+void SdkHleManager::publish_wpad_input(const WpadHle& input) {
+  const std::lock_guard<std::mutex> lock(g_wpad_input_mutex);
+  g_wpad_input = input;
+}
+
+void SdkHleManager::set_wpad_forced_buttons(std::uint16_t buttons) noexcept {
+  g_wpad_forced_buttons.store(buttons, std::memory_order_relaxed);
+}
+
+SdkHleManager::WpadEmulationStats SdkHleManager::wpad_stats() noexcept {
+  return {g_wpad.registrations, g_wpad.deliveries, g_wpad.connected,
+          g_wpad_sampling.samples_delivered, g_wpad_reads.load(std::memory_order_relaxed)};
+}
+
+void SdkHleManager::reset_wpad_emulation() noexcept {
+  g_wpad = WpadConnState{};
+  g_wpad_sampling = WpadSamplingState{};
+  g_wpad_reads.store(0, std::memory_order_relaxed);
+  const std::lock_guard<std::mutex> lock(g_wpad_input_mutex);
+  g_wpad_input = WpadHle{};
+}
+
+// WPADSetSamplingCallback is not imported by any RSO (absent from selfile.sel); it is the function
+// referencing WPAD's "WPADSetSamplingCallback()\n" debug string.
+void SdkHleManager::discover_wpad_sampling(const std::uint8_t* mem1, RuntimeDispatcher& disp) {
+  const std::uint32_t str = find_cstring(mem1, "WPADSetSamplingCallback()\n");
+  if (str == 0u) {
+    return;
+  }
+  std::uint32_t found = 0;
+  for (const std::uint32_t xref : find_address_xrefs(mem1, str)) {
+    const std::uint32_t fn = find_function_start_backwards(mem1, xref);
+    if (fn == 0u || (found != 0u && fn != found)) {
+      return; // ambiguous
+    }
+    found = fn;
+  }
+  if (found == 0u) {
+    return;
+  }
+  g_wpad_sampling.original_set_sampling_cb = disp.resolve(found);
+  if (g_wpad_sampling.original_set_sampling_cb == nullptr) {
+    return;
+  }
+  disp.register_hle_override(found, &wpad_set_sampling_callback_hle);
+  m_summary.symbols["WPADSetSamplingCallback"] = found;
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+               "  SDK override: WPADSetSamplingCallback @ 0x{:08X} (captures sampling callbacks)", found);
+
+  // WPADRead(chan, status): within WPAD (around WPADSetSamplingCallback) the only function whose
+  // first 40 instructions select the channel's double-buffered 96-byte report
+  // (`lbz rX,0x8C8(rY)` index, `cntlzw`, `mulli rX,rY,96`, receive buffers at +0xA0) and check the
+  // report's error byte (`lbz rX,0xC9(rY)`).
+  const std::uint32_t lo = found > 0x80004000u + 0x4000u ? found - 0x4000u : 0x80004000u;
+  const std::uint32_t hi = found + 0x4000u;
+  std::uint32_t read_fn = 0;
+  int matches = 0;
+  for (std::uint32_t a = lo; a < hi; a += 4u) {
+    const std::uint32_t w0 = mpt::mem::read_be32(mem1 + (a - 0x80000000u));
+    if ((w0 & 0xFFFF8000u) != 0x94218000u) { // stwu r1,-N(r1)
+      continue;
+    }
+    bool has_idx = false;
+    bool has_clz = false;
+    bool has_mul = false;
+    bool has_rx = false;
+    bool has_err = false;
+    for (std::uint32_t k = 1; k < 40u; ++k) {
+      const std::uint32_t w = mpt::mem::read_be32(mem1 + (a + k * 4u - 0x80000000u));
+      if ((w & 0xFFFF8000u) == 0x94218000u || w == 0x4E800020u) {
+        break; // next function / return
+      }
+      has_idx |= (w & 0xFC00FFFFu) == 0x880008C8u;
+      has_clz |= (w & 0xFC00FFFFu) == 0x7C000034u;
+      has_mul |= (w & 0xFC00FFFFu) == 0x1C000060u;
+      has_rx |= (w & 0xFC00FFFFu) == 0x380000A0u;  // addi rX,rY,0xA0 (receive buffers)
+      has_err |= (w & 0xFC00FFFFu) == 0x880000C9u; // lbz rX,0xC9(rY) (status.err)
+    }
+    if (has_idx && has_clz && has_mul && has_rx && has_err) {
+      read_fn = a;
+      ++matches;
+    }
+  }
+  if (matches != 1) {
+    MPT_LOG_WARN(mpt::diag::LogCategory::OS, "  WPADRead not identified ({} candidates)", matches);
+    return;
+  }
+  g_wpad_sampling.original_read = disp.resolve(read_fn);
+  if (g_wpad_sampling.original_read == nullptr) {
+    return;
+  }
+  disp.register_hle_override(read_fn, &wpad_read_hle);
+  m_summary.symbols["WPADRead"] = read_fn;
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK override: WPADRead @ 0x{:08X} -> WpadHle", read_fn);
+}
+
 void SdkHleManager::install_static_symbol_overrides(RuntimeDispatcher& disp) {
+  if (const auto set_cb = static_symbol("WPADSetConnectCallback")) {
+    g_wpad.original_set_connect_cb = disp.resolve(*set_cb);
+    if (g_wpad.original_set_connect_cb != nullptr) {
+      disp.register_hle_override(*set_cb, &wpad_set_connect_callback_hle);
+      m_summary.symbols["WPADSetConnectCallback"] = *set_cb;
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+                   "  SDK override: WPADSetConnectCallback @ 0x{:08X} (captures connect callbacks)", *set_cb);
+    }
+  }
   if (const auto probe = static_symbol("WPADProbe")) {
     disp.register_hle_override(*probe, &wpad_probe_hle);
     m_summary.symbols["WPADProbe"] = *probe;

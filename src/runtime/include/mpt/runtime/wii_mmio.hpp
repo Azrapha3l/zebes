@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mpt/memory/guest_memory.hpp"
+#include "mpt/runtime/ax_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mpt::rt {
@@ -51,6 +53,12 @@ public:
   void push_dsp_mail(std::uint32_t mail, bool raise_dspint);
   std::uint64_t dsp_tasks_booted() const noexcept { return m_dsp_tasks_booted; }
 
+  // Paces AI DMA on guest time: while DMA is enabled, starts one programmed block per
+  // block-duration of timebase ticks (pushing it to the AI DMA callback) and raises AIDINT.
+  void advance_audio(std::uint64_t tb, std::uint32_t tb_hz);
+  std::uint64_t ai_dma_blocks() const noexcept { return m_ai_dma_blocks; }
+  const AxHleStats& ax_stats() const noexcept { return m_ax.stats(); }
+
   std::uint32_t read_register(std::uint32_t addr, std::uint32_t size);
   void write_register(std::uint32_t addr, std::uint32_t size, std::uint32_t value);
 
@@ -63,6 +71,7 @@ private:
 
   std::uint32_t compute_word_read(std::uint32_t aligned_addr);
   void handle_ipc_submit(std::uint32_t& ctrl_reg);
+  void raise_dsp_mail_int(bool raise_dspint);
 
   mpt::mem::GuestMemory* m_mem = nullptr;
   std::unordered_map<std::uint32_t, std::uint32_t> m_regs;
@@ -84,9 +93,15 @@ private:
   std::uint32_t m_vi_hcount = 0;
   std::uint32_t m_vi_read_div = 0;
   std::uint32_t m_di_last_error = 0;
-  std::deque<std::uint32_t> m_dsp_out_mail;
+  std::deque<std::pair<std::uint32_t, bool>> m_dsp_out_mail; // mail, raises DSPINT
   std::uint32_t m_dsp_last_cpu_mail = 0;
   std::uint64_t m_dsp_tasks_booted = 0;
+  std::uint64_t m_dsp_cpu_mails = 0;
+  AxDspHle m_ax;
+  std::vector<std::uint32_t> m_ax_replies;
+  bool m_ai_dma_active = false;
+  std::uint64_t m_ai_next_tb = 0;
+  std::uint64_t m_ai_dma_blocks = 0;
 };
 
 } // namespace mpt::rt

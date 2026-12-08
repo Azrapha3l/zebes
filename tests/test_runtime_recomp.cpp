@@ -9,6 +9,7 @@
 #include "mpt/recomp/analyzer.hpp"
 #include "mpt/recomp/emitter.hpp"
 #include "mpt/recomp/ppc_decode.hpp"
+#include "mpt/runtime/ax_hle.hpp"
 #include "mpt/runtime/dispatch.hpp"
 #include "mpt/runtime/guest_threads.hpp"
 #include "mpt/runtime/os_hle.hpp"
@@ -1152,10 +1153,12 @@ MPT_TEST(wpad_hle_gamepad_mapping_and_audio_be16_convert) {
   MPT_CHECK_EQ(static_cast<std::int32_t>(mem.read_u32(req_va + 4u)), -6);
 
   mem.write_u32(0xCC005030u, 0x00123400u);
-  mem.write_u16(0xCC005036u, 0x8010u); // start + 16 * 32 = 512 bytes
+  mem.write_u16(0xCC005036u, 0x8010u); // enable + 16 * 32 = 512 bytes
+  MPT_CHECK_EQ(cb_bytes, 0u);            // blocks start on the guest audio clock, not on enable
+  mmio.advance_audio(1u, 60750000u);
   MPT_CHECK_EQ(cb_addr, 0x80123400u);
   MPT_CHECK_EQ(cb_bytes, 512u);
-  MPT_CHECK_EQ(mem.read_u16(0xCC005036u) & 0x8000u, 0u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC005036u) & 0x8000u, 0x8000u); // stays enabled until stopped
 }
 
 MPT_TEST(sdk_hle_discovers_wud_and_bte_init) {
@@ -1617,4 +1620,273 @@ MPT_TEST(static_module_symbols_and_wpad_probe_hle) {
   ctx.gpr[3] = 1u;
   MPT_CHECK(disp.call(0x80006400u, ctx, mem));
   MPT_CHECK_EQ(ctx.gpr[3], 0xFFFFFFFFu); // WPAD_ERR_NO_CONTROLLER
+}
+
+namespace {
+struct WpadCbRecord {
+  std::uint32_t calls = 0;
+  std::uint32_t r3 = 0xFFu;
+  std::uint32_t r4 = 0xFFu;
+  std::uint32_t lr = 0;
+  std::uint32_t msr = 0;
+};
+WpadCbRecord g_wpad_connect_rec;
+WpadCbRecord g_wpad_sample_rec;
+void wpad_test_nop(mpt::rt::PpcContext&, mpt::mem::GuestMemory&) {}
+void wpad_test_connect_cb(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ++g_wpad_connect_rec.calls;
+  g_wpad_connect_rec.r3 = ctx.gpr[3];
+  g_wpad_connect_rec.r4 = ctx.gpr[4];
+  g_wpad_connect_rec.lr = ctx.lr;
+  g_wpad_connect_rec.msr = ctx.msr;
+  ctx.gpr[31] = 0x12345678u; // clobber: the interrupted context must be restored
+}
+void wpad_test_sample_cb(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ++g_wpad_sample_rec.calls;
+  g_wpad_sample_rec.r3 = ctx.gpr[3];
+  g_wpad_sample_rec.lr = ctx.lr;
+}
+} // namespace
+
+MPT_TEST(sdk_hle_wpad_connect_sampling_and_read_emulation) {
+  mpt::rt::SdkHleManager::reset_wpad_emulation();
+  g_wpad_connect_rec = {};
+  g_wpad_sample_rec = {};
+  mpt::mem::GuestMemory mem;
+  mem.write_u32(0x800000F8u, 243000000u); // bus clock -> TB = 60.75 MHz
+
+  // WPADSetSamplingCallback at 0x80006020 references its debug string.
+  const char sampling_str[] = "WPADSetSamplingCallback()\n";
+  mem.write_bytes(0x80007000u, sampling_str, sizeof(sampling_str));
+  mem.write_u32(0x80006000u, 0x4E800020u);
+  const std::uint32_t set_sampling[] = {0x9421FFF0u, 0x3C608000u, 0x38637000u, 0x38210010u,
+                                        0x4E800020u};
+  for (std::size_t i = 0; i < std::size(set_sampling); ++i) {
+    mem.write_u32(0x80006020u + static_cast<std::uint32_t>(i) * 4u, set_sampling[i]);
+  }
+  // WPADRead at 0x80006100: report index, cntlzw, *96, +0xA0 receive buffers, err byte.
+  const std::uint32_t wpad_read[] = {0x9421FFE0u, 0x880308C8u, 0x7C000034u, 0x1C000060u,
+                                     0x388300A0u, 0x88A300C9u, 0x38210020u, 0x4E800020u};
+  for (std::size_t i = 0; i < std::size(wpad_read); ++i) {
+    mem.write_u32(0x80006100u + static_cast<std::uint32_t>(i) * 4u, wpad_read[i]);
+  }
+  // A near miss (no err byte check) must not make the match ambiguous.
+  const std::uint32_t decoy[] = {0x9421FFE0u, 0x880308C8u, 0x7C000034u, 0x1C000060u,
+                                 0x388300A0u, 0x38210020u, 0x4E800020u};
+  for (std::size_t i = 0; i < std::size(decoy); ++i) {
+    mem.write_u32(0x80006180u + static_cast<std::uint32_t>(i) * 4u, decoy[i]);
+  }
+
+  mpt::rt::RuntimeDispatcher disp;
+  disp.register_function(0x80006020u, &wpad_test_nop); // WPADSetSamplingCallback
+  disp.register_function(0x80006100u, &wpad_test_nop); // WPADRead
+  disp.register_function(0x80006200u, &wpad_test_nop); // WPADSetConnectCallback
+  disp.register_function(0x80006300u, &wpad_test_connect_cb);
+  disp.register_function(0x80006400u, &wpad_test_sample_cb);
+  mpt::rt::WiiOsRuntime os;
+  mpt::rt::SdkHleManager sdk;
+  sdk.set_static_symbols({{"WPADSetConnectCallback", 0x80006200u}});
+  const auto summary = sdk.scan_and_install(mem, disp, os);
+  MPT_CHECK_EQ(summary.symbols.at("WPADSetConnectCallback"), 0x80006200u);
+  MPT_CHECK_EQ(summary.symbols.at("WPADSetSamplingCallback"), 0x80006020u);
+  MPT_CHECK_EQ(summary.symbols.at("WPADRead"), 0x80006100u);
+
+  mpt::rt::PpcContext ctx{};
+  ctx.gpr[1] = 0x80100000u;
+  ctx.msr = 0x8000u;
+  ctx.lr = 0x80001234u;
+  // Nothing registered yet: no deferred events.
+  mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, mem);
+  MPT_CHECK_EQ(g_wpad_connect_rec.calls, 0u);
+
+  // KPAD registers its connect callback -> next IRQ check delivers (chan 0, WPAD_ERR_NONE).
+  ctx.gpr[3] = 0u;
+  ctx.gpr[4] = 0x80006300u;
+  MPT_CHECK(disp.call(0x80006200u, ctx, mem));
+  ctx.gpr[31] = 0u;
+  mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, mem);
+  MPT_CHECK_EQ(g_wpad_connect_rec.calls, 1u);
+  MPT_CHECK_EQ(g_wpad_connect_rec.r3, 0u);
+  MPT_CHECK_EQ(g_wpad_connect_rec.r4, 0u);
+  MPT_CHECK_EQ(g_wpad_connect_rec.lr, 0x80003000u);
+  MPT_CHECK_EQ(g_wpad_connect_rec.msr & 0x8000u, 0u); // EE masked inside the callback
+  MPT_CHECK_EQ(ctx.gpr[31], 0u);                      // interrupted context restored
+  MPT_CHECK_EQ(ctx.lr, 0x80001234u);
+  MPT_CHECK_EQ(ctx.gpr[1], 0x80100000u);
+  mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, mem);
+  MPT_CHECK_EQ(g_wpad_connect_rec.calls, 1u); // delivered once
+
+  // Sampling callback: invoked at 100 Hz of guest timebase (607500 ticks at 60.75 MHz).
+  ctx.gpr[3] = 0u;
+  ctx.gpr[4] = 0x80006400u;
+  MPT_CHECK(disp.call(0x80006020u, ctx, mem));
+  ctx.tbl = 1000u;
+  mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, mem);
+  MPT_CHECK_EQ(g_wpad_sample_rec.calls, 1u);
+  MPT_CHECK_EQ(g_wpad_sample_rec.r3, 0u);
+  MPT_CHECK_EQ(g_wpad_sample_rec.lr, 0x80003000u);
+  ctx.tbl = 1000u + 607499u;
+  mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, mem);
+  MPT_CHECK_EQ(g_wpad_sample_rec.calls, 1u);
+  ctx.tbl = 1000u + 607500u;
+  mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, mem);
+  MPT_CHECK_EQ(g_wpad_sample_rec.calls, 2u);
+
+  // WPADRead -> WpadHle status (neutral source) with forced A button on channel 0.
+  mpt::rt::SdkHleManager::set_wpad_forced_buttons(mpt::rt::wpad_btn::kA);
+  mem.write_u16(0x80008000u, 0u);
+  ctx.gpr[3] = 0u;
+  ctx.gpr[4] = 0x80008000u;
+  MPT_CHECK(disp.call(0x80006100u, ctx, mem));
+  MPT_CHECK_EQ(mem.read_u16(0x80008000u), mpt::rt::wpad_btn::kA);
+
+  const auto stats = mpt::rt::SdkHleManager::wpad_stats();
+  MPT_CHECK_EQ(stats.connect_registrations, 1u);
+  MPT_CHECK_EQ(stats.connect_deliveries, 1u);
+  MPT_CHECK(stats.connected);
+  MPT_CHECK_EQ(stats.samples_delivered, 2u);
+  MPT_CHECK_EQ(stats.reads, 1u);
+
+  mpt::rt::SdkHleManager::set_wpad_forced_buttons(0u);
+  mpt::rt::SdkHleManager::reset_wpad_emulation();
+}
+
+MPT_TEST(dispatcher_profile_range_counts_calls) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::RuntimeDispatcher disp;
+  disp.register_function(0x80006000u, &wpad_test_nop);
+  disp.register_function(0x80009000u, &wpad_test_nop);
+  disp.set_profile_range(0x80006000u, 0x80007000u);
+  mpt::rt::PpcContext ctx{};
+  MPT_CHECK(disp.call(0x80006000u, ctx, mem));
+  MPT_CHECK(disp.call(0x80006000u, ctx, mem));
+  MPT_CHECK(disp.call(0x80009000u, ctx, mem));
+  MPT_CHECK_EQ(disp.profile_counts().size(), 1u);
+  MPT_CHECK_EQ(disp.profile_counts().at(0x80006000u), 2u);
+}
+
+MPT_TEST(ax_hle_adpcm_nibble_decode) {
+  std::int16_t yn1 = 0;
+  std::int16_t yn2 = 0;
+  MPT_CHECK_EQ(mpt::rt::ax_decode_adpcm_nibble(1, 0, 0, 0, yn1, yn2), 1);
+  MPT_CHECK_EQ(yn1, 1);
+  yn1 = 100;
+  yn2 = 7;
+  // coef1 = 1.0 in 5.11 fixed point: previous sample carried forward plus the scaled nibble.
+  MPT_CHECK_EQ(mpt::rt::ax_decode_adpcm_nibble(1, 2, 2048, 0, yn1, yn2), 104);
+  MPT_CHECK_EQ(yn2, 100);
+  // Negative nibble (0xF = -1), saturating at the s16 range.
+  yn1 = -32768;
+  yn2 = 0;
+  MPT_CHECK_EQ(mpt::rt::ax_decode_adpcm_nibble(0xF, 11, 2048, 0, yn1, yn2), -32768);
+}
+
+namespace {
+void ax_write_test_pb(mpt::mem::GuestMemory& mem, std::uint32_t pb, std::uint32_t start, std::uint32_t end) {
+  for (std::uint32_t i = 0; i < 0x140u; i += 4u) {
+    mem.write_u32(pb + i, 0u);
+  }
+  mem.write_u16(pb + 0x08u, 2u);       // src_type: no rate conversion
+  mem.write_u16(pb + 0x10u, 1u);       // running
+  mem.write_u16(pb + 0x14u, 0x8000u);  // main left volume (1.0)
+  mem.write_u16(pb + 0x18u, 0x4000u);  // main right volume (0.5)
+  mem.write_u16(pb + 0x74u, 0x8000u);  // envelope volume (1.0)
+  mem.write_u16(pb + 0x7Au, 0x000Au);  // PCM16
+  mem.write_u16(pb + 0x80u, static_cast<std::uint16_t>(end >> 16));
+  mem.write_u16(pb + 0x82u, static_cast<std::uint16_t>(end));
+  mem.write_u16(pb + 0x84u, static_cast<std::uint16_t>(start >> 16));
+  mem.write_u16(pb + 0x86u, static_cast<std::uint16_t>(start));
+}
+} // namespace
+
+MPT_TEST(ax_hle_command_list_mixes_pcm16_voice_and_replies) {
+  mpt::mem::GuestMemory mem;
+  constexpr std::uint32_t kSamples = 0x10000u; // sample address -> byte 0x20000
+  for (std::uint32_t i = 0; i < 256u; ++i) {
+    mem.write_u16(0x80020000u + i * 2u, 1000u);
+  }
+  ax_write_test_pb(mem, 0x80012000u, kSamples, kSamples + 199u);
+
+  const std::uint16_t cmdlist[] = {
+      0x0000, 0x0001, 0x1000,                         // SETUP
+      0x0004, 0x0001, 0x2000,                         // PROCESS pb list
+      0x000B, 0x8000, 0x0001, 0x3000, 0x0001, 0x4000, // OUTPUT vol, surround, lr
+      0x000E};                                        // END
+  for (std::size_t i = 0; i < std::size(cmdlist); ++i) {
+    mem.write_u16(0x80010000u + static_cast<std::uint32_t>(i) * 2u, cmdlist[i]);
+  }
+
+  mpt::rt::AxDspHle ax;
+  std::vector<std::uint32_t> replies;
+  ax.handle_mail(0xBABE0020u, mem, replies);
+  MPT_CHECK(replies.empty());
+  ax.handle_mail(0x00010000u, mem, replies);
+  MPT_CHECK_EQ(replies.size(), 2u);
+  MPT_CHECK_EQ(replies[0], mpt::rt::AxDspHle::kDspSync);
+  MPT_CHECK_EQ(replies[1], mpt::rt::AxDspHle::kDspYield);
+  MPT_CHECK_EQ(ax.stats().format, static_cast<int>(mpt::rt::AxDspHle::kFormatNew));
+  MPT_CHECK_EQ(ax.stats().voices_mixed, 1u);
+  MPT_CHECK_EQ(ax.stats().frames_output, 1u);
+
+  // Interleaved big-endian L/R output for all 96 frames.
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u), 1000u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014002u), 500u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 95u * 4u), 1000u);
+  MPT_CHECK_EQ(ax.stats().peak, 1000);
+  // The DSP advanced the voice by one frame and kept it running.
+  MPT_CHECK_EQ(mem.read_u16(0x80012086u), static_cast<std::uint16_t>(kSamples + 96u));
+  MPT_CHECK_EQ(mem.read_u16(0x80012010u), 1u);
+
+  // A one-shot voice ending mid-frame stops, and the rest of the frame is silent.
+  ax_write_test_pb(mem, 0x80012000u, kSamples, kSamples + 49u);
+  replies.clear();
+  ax.handle_mail(0xBABE0020u, mem, replies);
+  ax.handle_mail(0x80010000u, mem, replies); // virtual addresses are accepted too
+  MPT_CHECK_EQ(mem.read_u16(0x80012010u), 0u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 49u * 4u), 1000u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 50u * 4u), 0u);
+
+  // Resume request -> DSP_RESUME; garbage command lists are counted but still answered.
+  replies.clear();
+  ax.handle_mail(mpt::rt::AxDspHle::kMailResume, mem, replies);
+  MPT_CHECK_EQ(replies.size(), 1u);
+  MPT_CHECK_EQ(replies[0], mpt::rt::AxDspHle::kDspResume);
+  mem.write_u16(0x80018000u, 0x00FFu);
+  replies.clear();
+  ax.handle_mail(0xBABE0020u, mem, replies);
+  ax.handle_mail(0x00018000u, mem, replies);
+  MPT_CHECK_EQ(ax.stats().unknown_lists, 1u);
+  MPT_CHECK_EQ(replies.size(), 2u);
+}
+
+MPT_TEST(mmio_ai_dma_paces_blocks_and_raises_aidint) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> dmas;
+  mmio.set_ai_dma_callback([&dmas](std::uint32_t addr, std::uint32_t bytes) { dmas.emplace_back(addr, bytes); });
+
+  mem.write_u32(0xCC006C00u, 0x40u);      // AI_CR: 32 kHz DMA
+  mem.write_u32(0xCC005030u, 0x00020000u); // DMA start address
+  mem.write_u16(0xCC00500Au, static_cast<std::uint16_t>(mem.read_u16(0xCC00500Au) | 0x0010u)); // AIDINTMSK
+  mem.write_u16(0xCC005036u, 0x8000u | 12u); // enable, 12 x 32 bytes = 96 stereo frames
+
+  constexpr std::uint32_t kTbHz = 60750000u;
+  constexpr std::uint64_t kPeriod = 96ull * kTbHz / 32000u;
+  MPT_CHECK_EQ(mem.read_u16(0xCC005036u), 0x800Cu);
+  MPT_CHECK_EQ(mem.read_u32(0xCC006C00u) & 0x40u, 0x40u);
+  mmio.advance_audio(1000u, kTbHz);
+  MPT_CHECK_EQ(dmas.size(), 1u);
+  MPT_CHECK_EQ(dmas[0].first, 0x80020000u);
+  MPT_CHECK_EQ(dmas[0].second, 384u);
+  MPT_CHECK((mem.read_u16(0xCC00500Au) & 0x0008u) != 0u); // AIDINT
+  mmio.advance_audio(1000u + kPeriod - 1u, kTbHz);
+  MPT_CHECK_EQ(dmas.size(), 1u);
+  mmio.advance_audio(1000u + kPeriod, kTbHz);
+  MPT_CHECK_EQ(dmas.size(), 2u);
+  MPT_CHECK_EQ(mmio.ai_dma_blocks(), 2u);
+
+  mem.write_u16(0xCC005036u, 12u); // disable
+  mmio.advance_audio(1000u + 4u * kPeriod, kTbHz);
+  MPT_CHECK_EQ(dmas.size(), 2u);
 }
