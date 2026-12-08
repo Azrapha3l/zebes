@@ -201,6 +201,22 @@ void RuntimeDispatcher::register_hle_override(std::uint32_t guest_address, Guest
   }
 }
 
+void RuntimeDispatcher::unregister_function(std::uint32_t guest_address) {
+  if (m_hle_overrides.contains(guest_address)) {
+    return;
+  }
+  if (guest_address >= kMem1Base && guest_address < kMem1Base + mpt::mem::GuestMemory::kMem1Size &&
+      (guest_address & 3u) == 0u) {
+    GuestFn& slot = m_mem1_table[(guest_address - kMem1Base) >> 2];
+    if (slot != nullptr) {
+      slot = nullptr;
+      --m_count;
+    }
+  } else if (m_ext_table.erase(guest_address) != 0u) {
+    --m_count;
+  }
+}
+
 GuestFn RuntimeDispatcher::resolve(std::uint32_t guest_address) const noexcept {
   // Fast O(1) path for MEM1 (m_mem1_table already stores HLE overrides directly)
   if (guest_address >= kMem1Base && guest_address < kMem1Base + mpt::mem::GuestMemory::kMem1Size &&
@@ -258,6 +274,24 @@ bool RuntimeDispatcher::call(std::uint32_t guest_address,
     const ShadowFrame frame{t_shadow_stack};
     fn(ctx, mem);
     return true;
+  }
+
+  if (m_miss_resolver) {
+    const std::uint32_t redirect = m_miss_resolver(guest_address, ctx, mem);
+    if (redirect == guest_address) {
+      if (GuestFn fn = resolve(guest_address)) {
+        struct ShadowFrame {
+          std::vector<std::uint32_t>& stack;
+          ~ShadowFrame() { stack.pop_back(); }
+        };
+        t_shadow_stack.push_back(guest_address);
+        const ShadowFrame frame{t_shadow_stack};
+        fn(ctx, mem);
+        return true;
+      }
+    } else if (redirect != 0u) {
+      return call(redirect, ctx, mem);
+    }
   }
 
   m_missing_targets.insert(guest_address);

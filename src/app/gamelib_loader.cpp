@@ -2,6 +2,7 @@
 
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/platform/platform.hpp"
+#include "mpt/runtime/rso_modules.hpp"
 
 #include <string>
 
@@ -80,6 +81,19 @@ bool LoadedGameModule::load(const std::filesystem::path& module_path,
   if (tbl->set_dispatcher) {
     tbl->set_dispatcher(&dispatcher);
   }
+
+  // Optional: ahead-of-time recompiled `.rso` modules, bound lazily when the guest links them.
+  auto& rso_binder = mpt::rt::RsoModuleBinder::instance();
+  rso_binder.reset();
+  if (auto rso_fn = reinterpret_cast<mpt::rt::MptGameLibRsoFn>(
+          mpt::platform::get_library_symbol(handle, mpt::rt::kGameLibRsoSymbol))) {
+    const mpt::rt::MptRsoModuleList* list = rso_fn();
+    if (list != nullptr && list->abi_version == mpt::rt::kGameLibAbiVersion && list->modules != nullptr) {
+      rso_binder.add_modules({list->modules, list->count});
+      MPT_LOG_INFO(mpt::diag::LogCategory::Core, "RSO modules available: {}", list->count);
+    }
+  }
+  rso_binder.install(dispatcher);
 
   m_handle = handle;
   m_tables = tbl;

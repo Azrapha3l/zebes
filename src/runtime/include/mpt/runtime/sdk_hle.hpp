@@ -5,7 +5,9 @@
 #include "mpt/runtime/os_hle.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +26,11 @@ public:
 
   const SdkDiscoverySummary& summary() const noexcept { return m_summary; }
 
+  // Static module symbols (name -> DOL address) from the game's `selfile.sel`: the SDK functions
+  // dynamically linked modules import. Used to place HLE overrides by name (e.g. WPADProbe).
+  void set_static_symbols(std::unordered_map<std::string, std::uint32_t> symbols);
+  std::optional<std::uint32_t> static_symbol(std::string_view name) const;
+
   // Virtual IOS descriptor table for /dev/fs, /dev/es, /dev/di, /dev/stm/*, /dev/usb/*
   std::int32_t ios_open(std::string_view path);
   std::int32_t ios_close(std::int32_t fd);
@@ -40,8 +47,10 @@ public:
 private:
   void discover_wud_get_status(const std::uint8_t* mem1, RuntimeDispatcher& disp);
   void discover_os_report_panic(const std::uint8_t* mem1, RuntimeDispatcher& disp);
+  void install_static_symbol_overrides(RuntimeDispatcher& disp);
 
   SdkDiscoverySummary m_summary;
+  std::unordered_map<std::string, std::uint32_t> m_static_symbols;
   std::unordered_map<std::int32_t, std::string> m_ios_fds;
   std::int32_t m_next_fd = 1;
 };

@@ -1,6 +1,8 @@
 #include "test_harness.hpp"
 #include "mpt/audio/audio_output.hpp"
 #include "mpt/disc/dol_image.hpp"
+#include "mpt/disc/rso_image.hpp"
+#include "mpt/disc/static_module.hpp"
 #include "mpt/gx/gx_fifo.hpp"
 #include "mpt/memory/endian.hpp"
 #include "mpt/memory/guest_memory.hpp"
@@ -12,6 +14,7 @@
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 #include "mpt/runtime/ppc_helpers.hpp"
+#include "mpt/runtime/rso_modules.hpp"
 #include "mpt/runtime/sdk_hle.hpp"
 #include "mpt/runtime/wii_mmio.hpp"
 #include "mpt/runtime/wpad_hle.hpp"
@@ -19,6 +22,8 @@
 #include <bit>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <vector>
 
@@ -1413,4 +1418,203 @@ MPT_TEST(guest_thread_switcher_spawns_and_resumes_coroutines) {
   // Reloading the running thread's own context is a no-op (SelectThread self-resume).
   sw.on_load_context(main_ctx, mem, kMainCtx);
   MPT_CHECK_EQ(sw.switches(), 2u);
+}
+
+namespace {
+
+// Synthetic RSO: text (section 1) at file 0x80, data (section 2) at 0x98, relocations + name after.
+std::vector<std::uint8_t> make_test_rso() {
+  std::vector<std::uint8_t> b(0xE0, 0);
+  auto w32 = [&](std::size_t off, std::uint32_t v) { mpt::mem::write_be32(b.data() + off, v); };
+  w32(0x08, 3u);    // section_count
+  w32(0x0C, 0x58u); // section_info_offset
+  w32(0x10, 0xD0u); // name_offset
+  w32(0x14, 6u);    // name_size
+  b[0x20] = 1;      // prolog section
+  w32(0x24, 0u);    // prolog offset
+  w32(0x30, 0xA0u); // internal relocations
+  w32(0x34, 36u);
+  w32(0x38, 0xC4u); // external relocations
+  w32(0x3C, 12u);
+  w32(0x58 + 8, 0x80u); // section 1 (text)
+  w32(0x58 + 12, 0x18u);
+  w32(0x58 + 16, 0x98u); // section 2 (data)
+  w32(0x58 + 20, 0x04u);
+  w32(0x80, 0x48000001u); // bl <sec1+0x10>     (internal REL24)
+  w32(0x84, 0x48000001u); // bl <import 0>      (external REL24)
+  w32(0x88, 0x3C600000u); // lis r3, sec2@ha    (ADDR16_HA)
+  w32(0x8C, 0x4E800020u); // blr
+  w32(0x90, 0x38630000u); // addi r3, r3, sec2@l (ADDR16_LO)
+  w32(0x94, 0x4E800020u); // blr
+  const std::uint32_t intrel[][3] = {{0x80u, (1u << 8) | 10u, 0x10u},
+                                     {0x8Au, (2u << 8) | 6u, 0u},
+                                     {0x92u, (2u << 8) | 4u, 0u}};
+  for (std::size_t i = 0; i < 3; ++i) {
+    for (std::size_t k = 0; k < 3; ++k) {
+      w32(0xA0 + i * 12 + k * 4, intrel[i][k]);
+    }
+  }
+  w32(0xC4, 0x84u);
+  w32(0xC8, (0u << 8) | 10u);
+  w32(0xCC, 0u);
+  const char name[] = "t.plf";
+  std::copy(std::begin(name), std::end(name), b.begin() + 0xD0);
+  return b;
+}
+
+std::uint32_t g_test_rso_bias = 0;
+
+void rso_fn_entry(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.gpr[3] = 0x5150u;
+}
+
+} // namespace
+
+MPT_TEST(recomp_analyze_and_emit_relocatable_rso) {
+  const auto bytes = make_test_rso();
+  mpt::disc::RsoImage rso;
+  std::string err;
+  MPT_CHECK(rso.parse(bytes, &err));
+  MPT_CHECK_EQ(rso.internal_relocations().size(), 3u);
+  MPT_CHECK_EQ(rso.external_relocations().size(), 1u);
+  MPT_CHECK(rso.name() == "t.plf");
+
+  const auto analysis = mpt::recomp::analyze_rso(rso, bytes, 0x40000000u);
+  MPT_CHECK(analysis.reloc.enabled);
+  MPT_CHECK(analysis.find_function(0x40000080u) != nullptr); // prolog
+  MPT_CHECK(analysis.find_function(0x40000090u) != nullptr); // internal REL24 target
+  // Internal REL24 resolved section-relative: bl +0x10.
+  MPT_CHECK_EQ(*analysis.read_word(0x40000080u), 0x48000011u);
+  using Kind = mpt::recomp::RelocSiteKind;
+  MPT_CHECK(analysis.reloc.sites.at(0x40000084u) == Kind::ExtBranch);
+  MPT_CHECK(analysis.reloc.sites.at(0x40000088u) == Kind::Imm16);
+  MPT_CHECK(analysis.reloc.sites.at(0x40000090u) == Kind::Imm16);
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "mpt_unit_recomp_rso";
+  std::filesystem::remove_all(tmp_dir);
+  mpt::recomp::EmitOptions opts;
+  opts.module_prefix = "unit_test_rso";
+  opts.output_dir = tmp_dir;
+  mpt::recomp::EmitStats stats;
+  MPT_CHECK(mpt::recomp::emit_cpp_module(analysis, opts, stats, &err));
+  MPT_CHECK_EQ(stats.fallback_insns, 0u);
+  auto slurp = [](const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), {});
+  };
+  const std::string chunk = slurp(tmp_dir / "unit_test_rso_000.cpp");
+  const std::string table = slurp(tmp_dir / "unit_test_rso_table.cpp");
+  MPT_CHECK(chunk.find("g_rso_bias + 0x40000090u") != std::string::npos);       // biased call
+  MPT_CHECK(chunk.find("mem.read_u16((mpt::generated::unit_test_rso::g_rso_bias + 0x40000088u) + 2u)") !=
+            std::string::npos);                                                  // runtime immediate
+  MPT_CHECK(chunk.find("const std::uint32_t w = mem.read_u32(site);") != std::string::npos); // import
+  MPT_CHECK(table.find("kRsoModule") != std::string::npos);
+  MPT_CHECK(table.find("mpt_gamelib_tables") == std::string::npos);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+MPT_TEST(rso_binder_binds_linked_module_and_resolves_veneers) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::RuntimeDispatcher disp;
+  disp.register_function(0x80006000u, &dummy_fn_a);
+
+  // Linked module header in MEM2 (+0x08 section count, +0x10 absolute name pointer).
+  constexpr std::uint32_t kBase = 0x90100000u;
+  mem.write_u32(kBase + 0x08u, 3u);
+  mem.write_u32(kBase + 0x10u, kBase + 0xD0u);
+  const char name[] = "t.plf";
+  mem.write_bytes(kBase + 0xD0u, name, sizeof(name));
+
+  static const mpt::rt::GuestFunctionEntry kEntries[] = {{0x40000080u, &rso_fn_entry}};
+  static const mpt::rt::MptRsoModule kModule{"t.plf", "unit_rso", 0x40000000u, 0xE0u, 3u, 0xD0u,
+                                             kEntries, 1u, &g_test_rso_bias, nullptr};
+  const mpt::rt::MptRsoModule* const mods[] = {&kModule};
+  auto& binder = mpt::rt::RsoModuleBinder::instance();
+  binder.reset();
+  binder.add_modules(mods);
+  binder.install(disp);
+
+  mpt::rt::PpcContext ctx{};
+  MPT_CHECK(disp.call(kBase + 0x80u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0x5150u);
+  MPT_CHECK_EQ(g_test_rso_bias, kBase - 0x40000000u);
+  MPT_CHECK_EQ(binder.bound_count(), 1u);
+  MPT_CHECK(disp.resolve(kBase + 0x80u) == &rso_fn_entry);
+
+  // Far-call veneer: stw r12,4(r1); lis r12,0x8000; addi r12,r12,0x6000; mtctr r12; lwz r12,4(r1); bctr
+  const std::uint32_t veneer[] = {0x91810004u, 0x3D808000u, 0x398C6000u,
+                                  0x7D8903A6u, 0x81810004u, 0x4E800420u};
+  for (std::size_t i = 0; i < std::size(veneer); ++i) {
+    mem.write_u32(0x90200000u + static_cast<std::uint32_t>(i) * 4u, veneer[i]);
+  }
+  ctx.gpr[3] = 0;
+  MPT_CHECK(disp.call(0x90200000u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0x1111u);
+  MPT_CHECK_EQ(ctx.ctr, 0x80006000u);
+  MPT_CHECK_EQ(binder.veneer_count(), 1u);
+
+  // Unknown MEM2 code stays a missing target.
+  MPT_CHECK(!disp.call(0x90300000u, ctx, mem));
+  MPT_CHECK_EQ(disp.missing_target_count(), 1u);
+
+  // Relinking the module elsewhere moves its functions.
+  constexpr std::uint32_t kBase2 = 0x90400000u;
+  mem.write_u32(kBase2 + 0x08u, 3u);
+  mem.write_u32(kBase2 + 0x10u, kBase2 + 0xD0u);
+  mem.write_bytes(kBase2 + 0xD0u, name, sizeof(name));
+  MPT_CHECK(disp.call(kBase2 + 0x80u, ctx, mem));
+  MPT_CHECK_EQ(g_test_rso_bias, kBase2 - 0x40000000u);
+  MPT_CHECK(disp.resolve(kBase + 0x80u) == nullptr);
+  binder.reset();
+  disp.set_miss_resolver({});
+}
+
+MPT_TEST(static_module_symbols_and_wpad_probe_hle) {
+  std::vector<std::uint8_t> dol_bytes(0x120, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x18u);
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+
+  // `.sel`: one text export (section 1 + 0x10) and one data export (section 5).
+  std::vector<std::uint8_t> sel(0xA0, 0);
+  mpt::mem::write_be32(sel.data() + 0x08, 6u);
+  mpt::mem::write_be32(sel.data() + 0x0C, 0x58u);
+  mpt::mem::write_be32(sel.data() + 0x40, 0x88u - 0x18u); // exports at 0x70
+  mpt::mem::write_be32(sel.data() + 0x44, 32u);
+  mpt::mem::write_be32(sel.data() + 0x48, 0x90u);
+  mpt::mem::write_be32(sel.data() + 0x70, 0u);  // "Foo"
+  mpt::mem::write_be32(sel.data() + 0x74, 0x10u);
+  mpt::mem::write_be32(sel.data() + 0x78, 1u);
+  mpt::mem::write_be32(sel.data() + 0x80, 4u);  // "Bar"
+  mpt::mem::write_be32(sel.data() + 0x84, 0x10u);
+  mpt::mem::write_be32(sel.data() + 0x88, 5u);
+  const char names[] = "Foo\0Bar";
+  std::copy(std::begin(names), std::end(names), sel.begin() + 0x90);
+  mpt::disc::RsoImage sel_img;
+  MPT_CHECK(sel_img.parse(sel, &err));
+  const auto syms = mpt::disc::resolve_static_module_text_symbols(sel_img, dol);
+  MPT_CHECK_EQ(syms.size(), 1u);
+  MPT_CHECK_EQ(syms.at("Foo"), 0x80003110u);
+
+  mpt::mem::GuestMemory mem;
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::WiiOsRuntime os;
+  mpt::rt::SdkHleManager sdk;
+  sdk.set_static_symbols({{"WPADProbe", 0x80006400u}});
+  const auto summary = sdk.scan_and_install(mem, disp, os);
+  MPT_CHECK_EQ(summary.symbols.at("WPADProbe"), 0x80006400u);
+  mpt::rt::PpcContext ctx{};
+  mem.write_u32(0x80007000u, 0xDEADBEEFu);
+  ctx.gpr[3] = 0u;
+  ctx.gpr[4] = 0x80007000u;
+  MPT_CHECK(disp.call(0x80006400u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0u);
+  MPT_CHECK_EQ(mem.read_u32(0x80007000u), 0u); // WPAD_DEV_CORE
+  ctx.gpr[3] = 1u;
+  MPT_CHECK(disp.call(0x80006400u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0xFFFFFFFFu); // WPAD_ERR_NO_CONTROLLER
 }

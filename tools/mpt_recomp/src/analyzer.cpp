@@ -130,32 +130,17 @@ const FunctionInfo* AnalysisResult::find_function(std::uint32_t addr) const noex
   return nullptr;
 }
 
-AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
-                           std::span<const std::uint8_t> dol_bytes) {
-  AnalysisResult res{};
-  res.entry_point = dol.entry_point();
+namespace {
 
-  for (const auto& sec : dol.sections()) {
-    if (!sec.is_text || sec.size == 0) {
-      continue;
-    }
-    TextSectionData td{};
-    td.base_addr = sec.load_address;
-    td.size = sec.size;
-    const std::size_t count = sec.size / 4u;
-    td.words.resize(count);
-    for (std::size_t i = 0; i < count; ++i) {
-      td.words[i] = mpt::mem::read_be32(dol_bytes.data() + sec.file_offset + i * 4u);
-    }
-    res.text_sections.push_back(std::move(td));
-  }
-
+// Shared function discovery over `res.text_sections`. `raw_data_words` are candidate pointers
+// (data-section words or relocation targets); only those landing on decodable text are used.
+void analyze_core(AnalysisResult& res,
+                  std::set<std::uint32_t> func_starts,
+                  const std::vector<std::uint32_t>& raw_data_words) {
   std::sort(res.text_sections.begin(), res.text_sections.end(),
             [](const TextSectionData& a, const TextSectionData& b) {
               return a.base_addr < b.base_addr;
             });
-
-  std::set<std::uint32_t> func_starts;
   if (res.is_in_text(res.entry_point)) {
     func_starts.insert(res.entry_point);
   }
@@ -214,18 +199,12 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
   // Pass 2: Collect all .data pointers into .text and iteratively discover function starts
   // (including .ctors/vtable thunks preceded by terminator/zero padding or tail-call `b` to known functions).
   std::vector<std::uint32_t> data_text_ptrs;
-  for (const auto& sec : dol.sections()) {
-    if (sec.is_text || sec.size < 4) {
-      continue;
-    }
-    for (std::uint32_t off = 0; off + 4 <= sec.size; off += 4) {
-      const std::uint32_t ptr = mpt::mem::read_be32(dol_bytes.data() + sec.file_offset + off);
-      if (res.is_in_text(ptr)) {
-        if (const auto w = res.read_word(ptr)) {
-          const PpcInsn insn = decode_ppc(*w);
-          if (insn.op != PpcOp::Unknown && insn.op != PpcOp::ZeroPadding) {
-            data_text_ptrs.push_back(ptr);
-          }
+  for (const std::uint32_t ptr : raw_data_words) {
+    if (res.is_in_text(ptr)) {
+      if (const auto w = res.read_word(ptr)) {
+        const PpcInsn insn = decode_ppc(*w);
+        if (insn.op != PpcOp::Unknown && insn.op != PpcOp::ZeroPadding) {
+          data_text_ptrs.push_back(ptr);
         }
       }
     }
@@ -476,7 +455,191 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
       res.functions.push_back(std::move(fn));
     }
   }
+}
 
+} // namespace
+
+AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
+                           std::span<const std::uint8_t> dol_bytes,
+                           std::span<const std::uint32_t> seed_starts) {
+  AnalysisResult res{};
+  res.entry_point = dol.entry_point();
+
+  for (const auto& sec : dol.sections()) {
+    if (!sec.is_text || sec.size == 0) {
+      continue;
+    }
+    TextSectionData td{};
+    td.base_addr = sec.load_address;
+    td.size = sec.size;
+    const std::size_t count = sec.size / 4u;
+    td.words.resize(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      td.words[i] = mpt::mem::read_be32(dol_bytes.data() + sec.file_offset + i * 4u);
+    }
+    res.text_sections.push_back(std::move(td));
+  }
+
+  // Collect all .data words as pointer candidates (vtables, .ctors, callback tables).
+  std::vector<std::uint32_t> raw_words;
+  for (const auto& sec : dol.sections()) {
+    if (sec.is_text || sec.size < 4) {
+      continue;
+    }
+    for (std::uint32_t off = 0; off + 4 <= sec.size; off += 4) {
+      raw_words.push_back(mpt::mem::read_be32(dol_bytes.data() + sec.file_offset + off));
+    }
+  }
+
+  std::set<std::uint32_t> seeds;
+  for (const std::uint32_t a : seed_starts) {
+    if (res.is_in_text(a)) {
+      seeds.insert(a);
+    }
+  }
+  analyze_core(res, std::move(seeds), raw_words);
+  return res;
+}
+
+AnalysisResult analyze_rso(const mpt::disc::RsoImage& rso,
+                           std::span<const std::uint8_t> rso_bytes,
+                           std::uint32_t fake_base) {
+  AnalysisResult res{};
+  const auto& hdr = rso.header();
+  const auto& secs = rso.sections();
+
+  res.reloc.enabled = true;
+  res.reloc.fake_base = fake_base;
+  res.reloc.image_size = static_cast<std::uint32_t>(rso_bytes.size());
+  res.reloc.section_count = hdr.section_count;
+  res.reloc.name_offset = hdr.name_offset;
+  res.reloc.name = rso.name();
+
+  // Text sections: section 1 by convention, plus any section holding the prolog/epilog/unresolved
+  // entry points. Sections live at `fake_base + file_offset` (the RSO linker keeps them in place).
+  std::set<std::uint32_t> text_indices;
+  for (const std::uint8_t idx : {static_cast<std::uint8_t>(1), hdr.prolog_section, hdr.epilog_section,
+                                 hdr.unresolved_section}) {
+    if (idx != 0 && idx < secs.size() && secs[idx].size > 0 && secs[idx].file_offset != 0) {
+      text_indices.insert(idx);
+    }
+  }
+  auto section_addr = [&](std::uint32_t idx, std::uint32_t addend) -> std::optional<std::uint32_t> {
+    if (idx >= secs.size() || secs[idx].file_offset == 0) {
+      return std::nullopt; // bss (allocated separately) or invalid
+    }
+    return fake_base + secs[idx].file_offset + addend;
+  };
+
+  for (const std::uint32_t idx : text_indices) {
+    const auto& sec = secs[idx];
+    if (static_cast<std::uint64_t>(sec.file_offset) + sec.size > rso_bytes.size()) {
+      continue;
+    }
+    TextSectionData td{};
+    td.base_addr = fake_base + sec.file_offset;
+    td.size = sec.size & ~3u;
+    td.words.resize(td.size / 4u);
+    for (std::size_t i = 0; i < td.words.size(); ++i) {
+      td.words[i] = mpt::mem::read_be32(rso_bytes.data() + sec.file_offset + i * 4u);
+    }
+    res.text_sections.push_back(std::move(td));
+  }
+  if (res.text_sections.empty()) {
+    return res;
+  }
+  auto patch_word = [&](std::uint32_t addr, std::uint32_t word) {
+    for (auto& sec : res.text_sections) {
+      if (addr >= sec.base_addr && addr < sec.base_addr + sec.size) {
+        sec.words[(addr - sec.base_addr) >> 2] = word;
+      }
+    }
+  };
+
+  std::set<std::uint32_t> func_starts;
+  std::vector<std::uint32_t> raw_ptrs;
+  for (const auto& [idx, off] : {std::pair{hdr.prolog_section, hdr.prolog_offset},
+                                 std::pair{hdr.epilog_section, hdr.epilog_offset},
+                                 std::pair{hdr.unresolved_section, hdr.unresolved_offset}}) {
+    if (idx != 0 && text_indices.contains(idx)) {
+      if (const auto a = section_addr(idx, off)) {
+        func_starts.insert(*a);
+      }
+    }
+  }
+  for (const auto& e : rso.exports()) {
+    if (text_indices.contains(e.section_index)) {
+      if (const auto a = section_addr(e.section_index, e.offset)) {
+        func_starts.insert(*a);
+      }
+    }
+  }
+
+  for (const auto& r : rso.internal_relocations()) {
+    const std::uint32_t site = fake_base + r.offset;
+    const bool site_in_text = res.is_in_text(site & ~3u);
+    const auto target = section_addr(r.symbol, r.addend);
+    switch (r.type) {
+    case mpt::disc::kRsoRelRel24:
+      if (site_in_text && target && res.is_in_text(*target)) {
+        const std::uint32_t w = *res.read_word(site);
+        patch_word(site, (w & 0xFC000003u) | ((*target - site) & 0x03FFFFFCu));
+        if ((w & 1u) != 0u) {
+          func_starts.insert(*target);
+        }
+      } else if (site_in_text) {
+        res.reloc.sites[site] = RelocSiteKind::ExtBranch;
+      }
+      break;
+    case mpt::disc::kRsoRelAddr16Lo:
+    case mpt::disc::kRsoRelAddr16Hi:
+    case mpt::disc::kRsoRelAddr16Ha:
+      if (site_in_text || res.is_in_text((site - 2u) & ~3u)) {
+        res.reloc.sites[(site - 2u) & ~3u] = RelocSiteKind::Imm16;
+      }
+      if (r.type == mpt::disc::kRsoRelAddr16Lo && target && res.is_in_text(*target)) {
+        raw_ptrs.push_back(*target); // address of a function materialized via lis/addi
+      }
+      break;
+    case mpt::disc::kRsoRelAddr32:
+      if (target && res.is_in_text(*target)) {
+        raw_ptrs.push_back(*target); // vtables, callback tables, .ctors/.dtors
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  for (const auto& r : rso.external_relocations()) {
+    const std::uint32_t site = fake_base + r.offset;
+    switch (r.type) {
+    case mpt::disc::kRsoRelRel24:
+      if (res.is_in_text(site)) {
+        res.reloc.sites[site] = RelocSiteKind::ExtBranch;
+      }
+      break;
+    case mpt::disc::kRsoRelAddr16Lo:
+    case mpt::disc::kRsoRelAddr16Hi:
+    case mpt::disc::kRsoRelAddr16Ha:
+      if (res.is_in_text((site - 2u) & ~3u)) {
+        res.reloc.sites[(site - 2u) & ~3u] = RelocSiteKind::Imm16;
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  // Imported branch sites hold `bl 0` until linked: point them outside the text so discovery
+  // never mistakes them for self-calls (the emitter reads the linked word at runtime instead).
+  for (const auto& [site, kind] : res.reloc.sites) {
+    if (kind == RelocSiteKind::ExtBranch) {
+      const std::uint32_t w = *res.read_word(site);
+      patch_word(site, (w & 0xFC000003u) | 0x01FFFFFCu);
+    }
+  }
+
+  res.entry_point = func_starts.empty() ? res.text_sections.front().base_addr : *func_starts.begin();
+  analyze_core(res, std::move(func_starts), raw_ptrs);
   return res;
 }
 

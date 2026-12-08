@@ -5,6 +5,7 @@
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/disc/dol_image.hpp"
+#include "mpt/disc/static_module.hpp"
 #include "mpt/disc/rvz_reader.hpp"
 #include "mpt/gx/gx_fifo.hpp"
 #include "mpt/gfx/vulkan/gx_vk_renderer.hpp"
@@ -14,6 +15,7 @@
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/platform/platform.hpp"
 #include "mpt/runtime/guest_threads.hpp"
+#include "mpt/runtime/rso_modules.hpp"
 #include "mpt/runtime/dispatch.hpp"
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
@@ -65,6 +67,8 @@ struct CliOptions {
   std::filesystem::path data_dir;
   std::filesystem::path rvz_path;
   std::string game_module = "fe";
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> dump_ranges; // --dump-mem addr:len
+  std::filesystem::path dump_ram_dir;                                // --dump-ram <dir>
 };
 
 CliOptions parse_cli(int argc, char** argv) {
@@ -82,6 +86,14 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.boot_test = true;
     } else if (std::strcmp(argv[i], "--trace-calls") == 0) {
       opts.trace_calls = true;
+    } else if (std::strcmp(argv[i], "--dump-mem") == 0 && i + 1 < argc) {
+      const char* spec = argv[++i];
+      char* end = nullptr;
+      const auto addr = static_cast<std::uint32_t>(std::strtoul(spec, &end, 16));
+      const auto len = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0x40u;
+      opts.dump_ranges.emplace_back(addr, len);
+    } else if (std::strcmp(argv[i], "--dump-ram") == 0 && i + 1 < argc) {
+      opts.dump_ram_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--halt-on-unmapped") == 0) {
       opts.halt_on_unmapped = true;
     } else if (std::strcmp(argv[i], "--version") == 0) {
@@ -231,6 +243,17 @@ int main(int argc, char** argv) {
         MPT_LOG_INFO(mpt::diag::LogCategory::Disc,
                      "Loaded DOL '{}' into GuestMemory (entry=0x{:08X}, arena_lo=0x{:08X})",
                      dol_path.filename().string(), loaded_dol_entry, mem1_arena_lo);
+        // Static module symbol table shipped next to the RSOs (names of SDK functions they import).
+        const std::filesystem::path sel_path =
+            data_dir / "extracted" / "rso" / cli.game_module / "selfile.sel";
+        if (std::filesystem::is_regular_file(sel_path)) {
+          std::string sel_err;
+          auto symbols = mpt::disc::load_static_module_text_symbols(sel_path, dol, &sel_err);
+          MPT_LOG_INFO(mpt::diag::LogCategory::Disc, "Static module symbols: {} from '{}'{}",
+                       symbols.size(), sel_path.filename().string(),
+                       sel_err.empty() ? std::string() : " (" + sel_err + ")");
+          sdk_hle.set_static_symbols(std::move(symbols));
+        }
       } else {
         MPT_LOG_ERROR(mpt::diag::LogCategory::Disc,
                       "Failed to load DOL '{}': {}", dol_path.string(), derr);
@@ -390,8 +413,24 @@ int main(int argc, char** argv) {
                     mpt::rt::GuestThreadSwitcher::instance().threads_started()),
                 static_cast<unsigned long long>(mpt::rt::GuestThreadSwitcher::instance().switches()),
                 static_cast<unsigned long long>(mmio.dsp_tasks_booted()));
+    {
+      const auto& binder = mpt::rt::RsoModuleBinder::instance();
+      std::printf("RsoModules: Available=%zu Bound=%zu Veneers=%zu",
+                  binder.module_count(), binder.bound_count(), binder.veneer_count());
+      for (const auto& b : binder.bindings()) {
+        if (b.link_base != 0u) {
+          std::printf(" %s@0x%08X", b.module->prefix ? b.module->prefix : "?", b.link_base);
+        }
+      }
+      std::printf("\n");
+    }
     std::printf("FinalRegs: PC=0x%08X LR=0x%08X R1=0x%08X R2=0x%08X R13=0x%08X\n",
                 ppc_ctx.pc, ppc_ctx.lr, ppc_ctx.gpr[1], ppc_ctx.gpr[2], ppc_ctx.gpr[13]);
+    std::printf("FinalGprs: TB=%08X%08X MSR=%08X", ppc_ctx.tbu, ppc_ctx.tbl, ppc_ctx.msr);
+    for (int r = 0; r < 32; ++r) {
+      std::printf(" r%d=%08X", r, ppc_ctx.gpr[r]);
+    }
+    std::printf("\n");
     std::printf("LastCalls (%zu):", trace.size());
     for (std::uint32_t addr : trace) {
       std::printf(" 0x%08X", addr);
@@ -414,6 +453,27 @@ int main(int argc, char** argv) {
       std::printf(" 0x%08X", addr);
     }
     std::printf("\n");
+    for (const auto& [base, len] : cli.dump_ranges) {
+      for (std::uint32_t off = 0; off < len; off += 16u) {
+        std::printf("Mem %08X:", base + off);
+        for (std::uint32_t k = 0; k < 16u && off + k < len; k += 4u) {
+          std::printf(" %08X", mem.read_u32(base + off + k));
+        }
+        std::printf("\n");
+      }
+    }
+    if (!cli.dump_ram_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(cli.dump_ram_dir, ec);
+      const auto m1 = mem.mem1();
+      const auto m2 = mem.mem2();
+      const bool ok1 = mpt::platform::atomic_write_file(
+          cli.dump_ram_dir / "mem1.bin", std::span<const std::uint8_t>(m1.data(), m1.size()));
+      const bool ok2 = mpt::platform::atomic_write_file(
+          cli.dump_ram_dir / "mem2.bin", std::span<const std::uint8_t>(m2.data(), m2.size()));
+      std::printf("RamDump: %s (mem1=%s mem2=%s)\n", cli.dump_ram_dir.string().c_str(),
+                  ok1 ? "ok" : "FAILED", ok2 ? "ok" : "FAILED");
+    }
     mem.set_unmapped_access_hook({});
     game_mod.unload();
     mpt::diag::shutdown_logging();

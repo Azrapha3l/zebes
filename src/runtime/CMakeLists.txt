@@ -2,6 +2,7 @@ add_library(mpt_runtime STATIC
   src/dispatch.cpp
   src/guest_threads.cpp
   src/os_hle.cpp
+  src/rso_modules.cpp
   src/sdk_hle.cpp
   src/wii_mmio.cpp
   src/wpad_hle.cpp

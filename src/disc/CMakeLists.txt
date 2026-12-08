@@ -6,6 +6,7 @@ add_library(mpt_disc STATIC
   src/dol_image.cpp
   src/rel_image.cpp
   src/rso_image.cpp
+  src/static_module.cpp
   src/game_identifier.cpp
 )
 target_include_directories(mpt_disc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

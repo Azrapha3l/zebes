@@ -22,6 +22,9 @@ bool RsoImage::parse(std::span<const std::uint8_t> bytes, std::string* error_out
   m_sections.clear();
   m_exports.clear();
   m_imports.clear();
+  m_internal_relocs.clear();
+  m_external_relocs.clear();
+  m_name.clear();
 
   if (bytes.size() < kHeaderSize) {
     if (error_out) {
@@ -105,6 +108,34 @@ bool RsoImage::parse(std::span<const std::uint8_t> bytes, std::string* error_out
       sym.offset = mpt::mem::read_be32(bytes.data() + off + 4);
       sym.section_index = mpt::mem::read_be32(bytes.data() + off + 8);
       m_imports.push_back(std::move(sym));
+    }
+  }
+
+  auto read_relocs = [&](std::uint32_t offset, std::uint32_t size, std::vector<RsoRelocation>& out) {
+    if (size == 0 || static_cast<std::uint64_t>(offset) + size > bytes.size()) {
+      return;
+    }
+    const std::uint32_t count = size / 12u;
+    out.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const std::size_t off = static_cast<std::size_t>(offset) + i * 12u;
+      const std::uint32_t info = mpt::mem::read_be32(bytes.data() + off + 4);
+      RsoRelocation r{};
+      r.offset = mpt::mem::read_be32(bytes.data() + off);
+      r.symbol = info >> 8;
+      r.type = static_cast<std::uint8_t>(info & 0xFFu);
+      r.addend = mpt::mem::read_be32(bytes.data() + off + 8);
+      out.push_back(r);
+    }
+  };
+  read_relocs(m_header.internal_rel_offset, m_header.internal_rel_size, m_internal_relocs);
+  read_relocs(m_header.external_rel_offset, m_header.external_rel_size, m_external_relocs);
+
+  if (m_header.name_size > 0 &&
+      static_cast<std::uint64_t>(m_header.name_offset) + m_header.name_size <= bytes.size()) {
+    m_name.assign(reinterpret_cast<const char*>(bytes.data() + m_header.name_offset), m_header.name_size);
+    while (!m_name.empty() && m_name.back() == '\0') {
+      m_name.pop_back();
     }
   }
 

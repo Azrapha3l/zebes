@@ -41,6 +41,13 @@ public:
   void register_module_table(std::span<const GuestFunctionEntry> entries);
   void register_function(std::uint32_t guest_address, GuestFn fn);
   void register_hle_override(std::uint32_t guest_address, GuestFn fn);
+  void unregister_function(std::uint32_t guest_address);
+
+  // Called when a call target is not registered. Returns the address to call instead (the same
+  // address after registering it, e.g. when binding a dynamically linked module), or 0.
+  using MissResolver =
+      std::function<std::uint32_t(std::uint32_t, PpcContext&, const mpt::mem::GuestMemory&)>;
+  void set_miss_resolver(MissResolver resolver) { m_miss_resolver = std::move(resolver); }
 
   GuestFn resolve(std::uint32_t guest_address) const noexcept;
   bool call(std::uint32_t guest_address, PpcContext& ctx, mpt::mem::GuestMemory& mem) const;
@@ -99,6 +106,7 @@ private:
   bool m_trace_enabled = false;
   IrqCheckCallback m_irq_cb;
   ViTickCallback m_vi_tick_cb;
+  MissResolver m_miss_resolver;
   mutable std::atomic<bool> m_stop_requested{false};
   mutable std::mutex m_stop_mutex;
   mutable std::string m_stop_reason;

@@ -71,6 +71,25 @@ std::vector<std::uint32_t> find_address_xrefs(const std::uint8_t* mem1, std::uin
 
 RuntimeDispatcher* g_panic_dispatcher = nullptr;
 
+// WPADProbe(s32 chan, u32* type): channel 0 is a connected core Wii Remote (WpadHle input source);
+// the other channels report WPAD_ERR_NO_CONTROLLER.
+constexpr std::uint32_t kWpadErrNone = 0u;
+constexpr std::uint32_t kWpadErrNoController = 0xFFFFFFFFu; // -1
+constexpr std::uint32_t kWpadDevCore = 0u;
+
+void wpad_probe_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const std::uint32_t chan = ctx.gpr[3];
+  const std::uint32_t type_ptr = ctx.gpr[4];
+  if (chan == 0u) {
+    if (type_ptr != 0u) {
+      mem.write_u32(type_ptr, kWpadDevCore);
+    }
+    ctx.gpr[3] = kWpadErrNone;
+  } else {
+    ctx.gpr[3] = kWpadErrNoController;
+  }
+}
+
 void log_guest_text(std::string_view prefix, std::string text) {
   while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
     text.pop_back();
@@ -240,11 +259,33 @@ SdkDiscoverySummary SdkHleManager::scan_and_install(const mpt::mem::GuestMemory&
   }
   discover_wud_get_status(mem1, disp);
   discover_os_report_panic(mem1, disp);
+  install_static_symbol_overrides(disp);
   if (GuestThreadSwitcher::instance().install(mem1, disp)) {
     m_summary.symbols["OSSaveContext"] = GuestThreadSwitcher::instance().save_context_addr();
     m_summary.symbols["OSLoadContext"] = GuestThreadSwitcher::instance().load_context_addr();
   }
   return m_summary;
+}
+
+void SdkHleManager::set_static_symbols(std::unordered_map<std::string, std::uint32_t> symbols) {
+  m_static_symbols = std::move(symbols);
+}
+
+std::optional<std::uint32_t> SdkHleManager::static_symbol(std::string_view name) const {
+  if (auto it = m_static_symbols.find(std::string(name)); it != m_static_symbols.end()) {
+    return it->second;
+  }
+  return std::nullopt;
+}
+
+void SdkHleManager::install_static_symbol_overrides(RuntimeDispatcher& disp) {
+  if (const auto probe = static_symbol("WPADProbe")) {
+    disp.register_hle_override(*probe, &wpad_probe_hle);
+    m_summary.symbols["WPADProbe"] = *probe;
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+                 "  SDK override: WPADProbe @ 0x{:08X} (static module symbol) -> channel 0 core",
+                 *probe);
+  }
 }
 
 void SdkHleManager::discover_os_report_panic(const std::uint8_t* mem1, RuntimeDispatcher& disp) {

@@ -23,9 +23,59 @@ std::string hex32_bare(std::uint32_t v) {
   return std::string(buf);
 }
 
+// Relocatable (RSO) emission state for the module being emitted (single-threaded emitter).
+const RelocatableModuleInfo* g_rel = nullptr;
+std::string g_bias_expr;
+// True while emitting an instruction whose 16-bit immediate is patched by the guest RSO linker:
+// the immediate is then the local `rimm`, read from guest memory at runtime.
+bool g_imm_rt = false;
+
+// Address constant inside the module being emitted, as a runtime expression when relocatable.
+std::string addr_expr(std::uint32_t a) {
+  if (g_rel != nullptr && g_rel->contains(a)) {
+    return "(" + g_bias_expr + " + " + hex32(a) + ")";
+  }
+  return hex32(a);
+}
+
+constexpr const char* kRimmS32 = "static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(rimm)))";
+
+// Sign-extended D-form immediate as `int` source text.
+std::string simm_s(std::int16_t simm) {
+  if (g_imm_rt) {
+    return "static_cast<int>(static_cast<std::int16_t>(rimm))";
+  }
+  return std::to_string(static_cast<int>(simm));
+}
+
+// Sign-extended D-form immediate as a 32-bit unsigned source expression.
+std::string simm_u32(std::int16_t simm) {
+  if (g_imm_rt) {
+    return kRimmS32;
+  }
+  return hex32(static_cast<std::uint32_t>(static_cast<std::int32_t>(simm)));
+}
+
+std::string uimm_s(std::uint16_t uimm) {
+  if (g_imm_rt) {
+    return "static_cast<std::uint32_t>(rimm)";
+  }
+  return hex32(uimm);
+}
+
+std::string uimm_hi_s(std::uint16_t uimm) {
+  if (g_imm_rt) {
+    return "(static_cast<std::uint32_t>(rimm) << 16)";
+  }
+  return hex32(static_cast<std::uint32_t>(uimm) << 16);
+}
+
 std::string ea_d(std::uint8_t ra, std::int16_t simm) {
   if (ra == 0) {
-    return hex32(static_cast<std::uint32_t>(static_cast<std::int32_t>(simm)));
+    return simm_u32(simm);
+  }
+  if (g_imm_rt) {
+    return "(ctx.gpr[" + std::to_string(ra) + "] + " + kRimmS32 + ")";
   }
   if (simm == 0) {
     return "ctx.gpr[" + std::to_string(ra) + "]";
@@ -82,12 +132,50 @@ bool emit_instruction(std::ostringstream& out,
         << " (" << hex32(insn.raw) << ")\n";
   }
 
+  if (g_rel != nullptr) {
+    if (auto it = g_rel->sites.find(addr); it != g_rel->sites.end()) {
+      if (it->second == RelocSiteKind::ExtBranch && insn.op == PpcOp::B) {
+        // Imported symbol: the guest RSO linker patched this branch (usually to a far-call veneer).
+        out << "    { const std::uint32_t site = " << addr_expr(addr) << ";\n"
+            << "      const std::uint32_t w = mem.read_u32(site);\n"
+            << "      const std::uint32_t li = static_cast<std::uint32_t>(static_cast<std::int32_t>(w << 6) >> 6) & ~3u;\n"
+            << "      const std::uint32_t target = (w & 2u) ? li : site + li;\n";
+        if (insn.lk) {
+          out << "      ctx.lr = site + 4u;\n"
+              << "      if (disp) disp->call(target, ctx, mem); }\n";
+        } else {
+          out << "      if (disp) disp->call(target, ctx, mem);\n"
+              << "      return; }\n";
+        }
+        return true;
+      }
+      if (it->second == RelocSiteKind::Imm16) {
+        out << "    { const std::uint16_t rimm = mem.read_u16(" << addr_expr(addr) << " + 2u);\n";
+        g_imm_rt = true;
+        const bool ok = [&] {
+          struct Reset {
+            ~Reset() { g_imm_rt = false; }
+          } reset;
+          const RelocatableModuleInfo* saved = g_rel;
+          g_rel = nullptr; // avoid re-entering the site lookup for the same instruction
+          struct Restore {
+            const RelocatableModuleInfo* p;
+            ~Restore() { g_rel = p; }
+          } restore{saved};
+          return emit_instruction(out, addr, insn, fn, analysis, emitted_set, false, fallback_count);
+        }();
+        out << "    (void)rimm; }\n";
+        return ok;
+      }
+    }
+  }
+
   auto call_or_dispatch = [&](std::uint32_t target, bool tail_call) {
     if (emitted_set.contains(target) && analysis.find_function(target) != nullptr) {
-      out << "    if (disp) disp->call(" << hex32(target) << ", ctx, mem); else fn_"
+      out << "    if (disp) disp->call(" << addr_expr(target) << ", ctx, mem); else fn_"
           << hex32_bare(target) << "(ctx, mem);\n";
     } else {
-      out << "    if (disp) disp->call(" << hex32(target) << ", ctx, mem);\n";
+      out << "    if (disp) disp->call(" << addr_expr(target) << ", ctx, mem);\n";
     }
     if (tail_call) {
       out << "    return;\n";
@@ -111,39 +199,39 @@ bool emit_instruction(std::ostringstream& out,
   // ---- Integer D-form / arithmetic ----
   case PpcOp::Addi:
     out << "    " << rd << " = "
-        << (insn.ra == 0 ? hex32(static_cast<std::uint32_t>(static_cast<std::int32_t>(insn.simm)))
-                         : "(" + ra + " + static_cast<std::uint32_t>(" + std::to_string(static_cast<int>(insn.simm)) + "))")
+        << (insn.ra == 0 ? simm_u32(insn.simm)
+                         : "(" + ra + " + static_cast<std::uint32_t>(" + simm_s(insn.simm) + "))")
         << ";\n";
     return true;
   case PpcOp::Addis: {
-    const std::uint32_t hi = static_cast<std::uint32_t>(static_cast<std::int32_t>(insn.simm)) << 16;
-    out << "    " << rd << " = " << (insn.ra == 0 ? hex32(hi) : "(" + ra + " + " + hex32(hi) + ")") << ";\n";
+    const std::string hi = uimm_hi_s(static_cast<std::uint16_t>(insn.simm));
+    out << "    " << rd << " = " << (insn.ra == 0 ? hi : "(" + ra + " + " + hi + ")") << ";\n";
     return true;
   }
   case PpcOp::Addic:
     out << "    " << rd << " = add_carry(ctx, " << ra << ", static_cast<std::uint32_t>("
-        << static_cast<int>(insn.simm) << "));\n";
+        << simm_s(insn.simm) << "));\n";
     return true;
   case PpcOp::AddicDot:
     out << "    " << rd << " = add_carry(ctx, " << ra << ", static_cast<std::uint32_t>("
-        << static_cast<int>(insn.simm) << ")); cr_update_cr0(ctx, " << rd << ");\n";
+        << simm_s(insn.simm) << ")); cr_update_cr0(ctx, " << rd << ");\n";
     return true;
   case PpcOp::Subfic:
     out << "    " << rd << " = subf_carry(ctx, " << ra << ", static_cast<std::uint32_t>("
-        << static_cast<int>(insn.simm) << "));\n";
+        << simm_s(insn.simm) << "));\n";
     return true;
   case PpcOp::Mulli:
     out << "    " << rd << " = static_cast<std::uint32_t>(static_cast<std::int32_t>(" << ra
-        << ") * " << static_cast<int>(insn.simm) << ");\n";
+        << ") * " << simm_s(insn.simm) << ");\n";
     return true;
 
   case PpcOp::Cmpi:
     out << "    cr_set_s32(ctx, " << static_cast<int>(insn.crfd) << "u, static_cast<std::int32_t>("
-        << ra << "), " << static_cast<int>(insn.simm) << ");\n";
+        << ra << "), " << simm_s(insn.simm) << ");\n";
     return true;
   case PpcOp::Cmpli:
     out << "    cr_set_u32(ctx, " << static_cast<int>(insn.crfd) << "u, " << ra << ", "
-        << hex32(insn.uimm) << ");\n";
+        << uimm_s(insn.uimm) << ");\n";
     return true;
   case PpcOp::Cmp:
     out << "    cr_set_s32(ctx, " << static_cast<int>(insn.crfd) << "u, static_cast<std::int32_t>("
@@ -222,25 +310,25 @@ bool emit_instruction(std::ostringstream& out,
 
   // ---- Logical & Shifts & Rotates ----
   case PpcOp::AndiDot:
-    out << "    " << ra << " = " << rs << " & " << hex32(insn.uimm) << "; cr_update_cr0(ctx, " << ra << ");\n";
+    out << "    " << ra << " = " << rs << " & " << uimm_s(insn.uimm) << "; cr_update_cr0(ctx, " << ra << ");\n";
     return true;
   case PpcOp::AndisDot:
-    out << "    " << ra << " = " << rs << " & " << hex32(static_cast<std::uint32_t>(insn.uimm) << 16)
+    out << "    " << ra << " = " << rs << " & " << uimm_hi_s(insn.uimm)
         << "; cr_update_cr0(ctx, " << ra << ");\n";
     return true;
   case PpcOp::Ori:
     if (insn.raw != 0x60000000u) {
-      out << "    " << ra << " = " << rs << " | " << hex32(insn.uimm) << ";\n";
+      out << "    " << ra << " = " << rs << " | " << uimm_s(insn.uimm) << ";\n";
     }
     return true;
   case PpcOp::Oris:
-    out << "    " << ra << " = " << rs << " | " << hex32(static_cast<std::uint32_t>(insn.uimm) << 16) << ";\n";
+    out << "    " << ra << " = " << rs << " | " << uimm_hi_s(insn.uimm) << ";\n";
     return true;
   case PpcOp::Xori:
-    out << "    " << ra << " = " << rs << " ^ " << hex32(insn.uimm) << ";\n";
+    out << "    " << ra << " = " << rs << " ^ " << uimm_s(insn.uimm) << ";\n";
     return true;
   case PpcOp::Xoris:
-    out << "    " << ra << " = " << rs << " ^ " << hex32(static_cast<std::uint32_t>(insn.uimm) << 16) << ";\n";
+    out << "    " << ra << " = " << rs << " ^ " << uimm_hi_s(insn.uimm) << ";\n";
     return true;
   case PpcOp::And:
     out << "    " << ra << " = " << rs << " & " << rb << ";\n";
@@ -444,14 +532,14 @@ bool emit_instruction(std::ostringstream& out,
     const std::uint32_t target = insn.aa ? static_cast<std::uint32_t>(insn.li)
                                          : (addr + static_cast<std::uint32_t>(insn.li));
     if (insn.lk) {
-      out << "    ctx.lr = " << hex32(addr + 4u) << ";\n";
+      out << "    ctx.lr = " << addr_expr(addr + 4u) << ";\n";
       call_or_dispatch(target, false);
     } else if (target == addr) {
       out << "    if (disp) disp->halt_now(\"Guest infinite self-loop at 0x" << hex32_bare(addr) << "\");\n"
           << "    return;\n";
     } else if (target >= fn.entry_addr && target < fn.end_addr) {
       if (target <= addr) {
-        out << "    if (disp && disp->poll_watchdog(" << hex32(addr) << ")) return;\n";
+        out << "    if (disp && disp->poll_watchdog(" << addr_expr(addr) << ")) return;\n";
       }
       out << "    goto L_" << hex32_bare(target) << ";\n";
     } else {
@@ -464,12 +552,12 @@ bool emit_instruction(std::ostringstream& out,
                                          : (addr + static_cast<std::uint32_t>(insn.bd));
     emit_branch_cond(out, insn);
     if (insn.lk) {
-      out << "      ctx.lr = " << hex32(addr + 4u) << ";\n";
+      out << "      ctx.lr = " << addr_expr(addr + 4u) << ";\n";
       out << "  ";
       call_or_dispatch(target, false);
     } else if (target >= fn.entry_addr && target < fn.end_addr) {
       if (target <= addr) {
-        out << "      if (disp && disp->poll_watchdog(" << hex32(addr) << ")) return;\n";
+        out << "      if (disp && disp->poll_watchdog(" << addr_expr(addr) << ")) return;\n";
       }
       out << "      goto L_" << hex32_bare(target) << ";\n";
     } else {
@@ -487,7 +575,7 @@ bool emit_instruction(std::ostringstream& out,
     emit_branch_cond(out, insn);
     if (insn.lk) {
       out << "      const std::uint32_t target = ctx.lr & ~3u;\n";
-      out << "      ctx.lr = " << hex32(addr + 4u) << ";\n";
+      out << "      ctx.lr = " << addr_expr(addr + 4u) << ";\n";
       out << "      if (disp) disp->call(target, ctx, mem);\n";
     } else {
       out << "      return;\n";
@@ -498,10 +586,10 @@ bool emit_instruction(std::ostringstream& out,
   case PpcOp::Bcctr: {
     emit_branch_cond(out, insn);
     if (insn.lk) {
-      out << "      ctx.lr = " << hex32(addr + 4u) << ";\n";
+      out << "      ctx.lr = " << addr_expr(addr + 4u) << ";\n";
       out << "      if (disp) disp->call(ctx.ctr & ~3u, ctx, mem);\n";
     } else if (!fn.switch_targets.empty()) {
-      out << "      switch (ctx.ctr & ~3u) {\n";
+      out << "      switch (" << (g_rel != nullptr ? "(ctx.ctr & ~3u) - " + g_bias_expr : std::string("ctx.ctr & ~3u")) << ") {\n";
       for (std::uint32_t t : fn.switch_targets) {
         out << "      case " << hex32(t) << ": goto L_" << hex32_bare(t) << ";\n";
       }
@@ -727,6 +815,12 @@ bool emit_cpp_module(const AnalysisResult& analysis,
                      EmitStats& out_stats,
                      std::string* error_out) {
   out_stats = EmitStats{};
+  const bool relocatable = analysis.reloc.enabled;
+  g_rel = relocatable ? &analysis.reloc : nullptr;
+  g_bias_expr = "mpt::generated::" + opts.module_prefix + "::g_rso_bias";
+  struct ClearRel {
+    ~ClearRel() { g_rel = nullptr; }
+  } clear_rel;
   std::vector<const FunctionInfo*> selected;
 
   if (opts.single_func_addr != 0) {
@@ -795,8 +889,13 @@ bool emit_cpp_module(const AnalysisResult& analysis,
         << "namespace mpt::generated::" << opts.module_prefix << " {\n"
         << "inline mpt::rt::RuntimeDispatcher* g_dispatcher = nullptr;\n"
         << "inline void set_dispatcher(mpt::rt::RuntimeDispatcher* d) { g_dispatcher = d; }\n"
-        << "std::span<const mpt::rt::GuestFunctionEntry> function_table();\n"
-        << "} // namespace\n\n";
+        << "std::span<const mpt::rt::GuestFunctionEntry> function_table();\n";
+    if (relocatable) {
+      hdr << "// Runtime bias of this relocatable module: guest link base - " << hex32(analysis.reloc.fake_base) << "\n"
+          << "inline std::uint32_t g_rso_bias = 0;\n"
+          << "extern const mpt::rt::MptRsoModule kRsoModule;\n";
+    }
+    hdr << "} // namespace\n\n";
 
     for (const auto* f : selected) {
       hdr << "void " << f->name << "(mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& mem);\n";
@@ -850,7 +949,7 @@ bool emit_cpp_module(const AnalysisResult& analysis,
         if (emitted_set.contains(fn->end_addr)) {
           cpp << "  fn_" << hex32_bare(fn->end_addr) << "(ctx, mem);\n";
         } else {
-          cpp << "  if (disp) disp->call(" << hex32(fn->end_addr) << ", ctx, mem);\n";
+          cpp << "  if (disp) disp->call(" << addr_expr(fn->end_addr) << ", ctx, mem);\n";
         }
       }
       cpp << "}\n\n";
@@ -880,8 +979,30 @@ bool emit_cpp_module(const AnalysisResult& analysis,
         << "std::span<const mpt::rt::GuestFunctionEntry> function_table() {\n"
         << "  return kTable;\n"
         << "}\n"
-        << "} // namespace\n\n"
-        << "#ifndef MPT_STATIC_MODULE\n"
+        << "} // namespace\n\n";
+    if (relocatable) {
+      std::string escaped;
+      for (const char c : analysis.reloc.name) {
+        if (c == '\\' || c == '"') {
+          escaped += '\\';
+        }
+        escaped += c;
+      }
+      const std::string ns = "mpt::generated::" + opts.module_prefix;
+      tbl << "namespace " << ns << " {\n"
+          << "const mpt::rt::MptRsoModule kRsoModule{\n"
+          << "    \"" << escaped << "\",\n"
+          << "    \"" << opts.module_prefix << "\",\n"
+          << "    " << hex32(analysis.reloc.fake_base) << ","
+          << " " << hex32(analysis.reloc.image_size) << ","
+          << " " << analysis.reloc.section_count << "u,"
+          << " " << hex32(analysis.reloc.name_offset) << ",\n"
+          << "    kTable, sizeof(kTable) / sizeof(mpt::rt::GuestFunctionEntry),\n"
+          << "    &g_rso_bias, &set_dispatcher,\n"
+          << "};\n"
+          << "} // namespace\n";
+    } else {
+      tbl << "#ifndef MPT_STATIC_MODULE\n"
         << "extern \"C\" MPT_GAMELIB_EXPORT const mpt::rt::MptGameLibTables* mpt_gamelib_tables() {\n"
         << "  static constexpr mpt::rt::MptGameLibTables kAbi{\n"
         << "      mpt::rt::kGameLibAbiVersion,\n"
@@ -895,6 +1016,7 @@ bool emit_cpp_module(const AnalysisResult& analysis,
         << "  return &kAbi;\n"
         << "}\n"
         << "#endif\n";
+    }
     const std::string s = tbl.str();
     if (!mpt::platform::atomic_write_file(
             opts.output_dir / (opts.module_prefix + "_table.cpp"),

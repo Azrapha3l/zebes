@@ -48,13 +48,15 @@ std::size_t find_game_partition(const mpt::disc::RvzMetadata& m) {
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
-                 "Usage: mpt_inspect <path-to-rvz-iso-dol-or-rso> [--list-dols] [--list-rsos] [--extract <fst-path> <out-file>]\n");
+                 "Usage: mpt_inspect <path-to-rvz-iso-dol-or-rso> [--list-dols] [--list-rsos] [--list <fst-prefix>] [--extract <fst-path> <out-file>]\n");
     return 2;
   }
 
   const std::filesystem::path target = argv[1];
   bool list_dols = false;
   bool list_rsos = false;
+  std::string list_prefix;
+  bool list_files = false;
   std::string extract_src;
   std::filesystem::path extract_dst;
 
@@ -63,6 +65,9 @@ int main(int argc, char** argv) {
       list_dols = true;
     } else if (std::strcmp(argv[i], "--list-rsos") == 0) {
       list_rsos = true;
+    } else if (std::strcmp(argv[i], "--list") == 0 && i + 1 < argc) {
+      list_files = true;
+      list_prefix = argv[++i];
     } else if (std::strcmp(argv[i], "--extract") == 0 && i + 2 < argc) {
       extract_src = argv[++i];
       extract_dst = argv[++i];
@@ -142,7 +147,7 @@ int main(int argc, char** argv) {
                   p.data_entries[1].group_index, p.data_entries[1].group_count);
     }
 
-    if (list_dols || list_rsos || !extract_src.empty()) {
+    if (list_dols || list_rsos || list_files || !extract_src.empty()) {
       const std::size_t part_idx = find_game_partition(m);
       mpt::disc::WiiFst fst;
       if (!fst.load_from_rvz(reader, part_idx, &err)) {
@@ -165,6 +170,14 @@ int main(int argc, char** argv) {
                           static_cast<unsigned long long>(e.partition_offset),
                           e.size, static_cast<double>(e.size) / (1024.0 * 1024.0));
             }
+          }
+        }
+      }
+
+      if (list_files) {
+        for (const auto& e : fst.entries()) {
+          if (!e.is_dir && std::string_view(e.full_path).starts_with(list_prefix)) {
+            std::printf("  %s | size=%u bytes\n", e.full_path.c_str(), e.size);
           }
         }
       }
