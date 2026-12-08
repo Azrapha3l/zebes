@@ -4,9 +4,11 @@
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/disc/dol_image.hpp"
+#include "mpt/disc/rvz_reader.hpp"
 #include "mpt/gx/gx_fifo.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/input/input_manager.hpp"
+#include "mpt/memory/endian.hpp"
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/platform/platform.hpp"
 #include "mpt/runtime/dispatch.hpp"
@@ -19,12 +21,17 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef MPT_GAMELIB_ID
@@ -49,7 +56,9 @@ struct CliOptions {
   bool version = false;
   int smoke_frames = 8;
   std::uint64_t max_calls = 50000;
+  std::uint64_t timeout_ms = 15000;
   std::filesystem::path data_dir;
+  std::filesystem::path rvz_path;
   std::string game_module = "fe";
 };
 
@@ -72,13 +81,38 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.version = true;
     } else if (std::strcmp(argv[i], "--max-calls") == 0 && i + 1 < argc) {
       opts.max_calls = std::strtoull(argv[++i], nullptr, 10);
+    } else if (std::strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc) {
+      opts.timeout_ms = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
       opts.data_dir = argv[++i];
+    } else if (std::strcmp(argv[i], "--rvz") == 0 && i + 1 < argc) {
+      opts.rvz_path = argv[++i];
     } else if (std::strcmp(argv[i], "--game") == 0 && i + 1 < argc) {
       opts.game_module = argv[++i];
     }
   }
   return opts;
+}
+
+std::filesystem::path resolve_rvz_path(const CliOptions& cli, const std::filesystem::path& data_dir) {
+  if (!cli.rvz_path.empty()) {
+    return cli.rvz_path;
+  }
+  const std::filesystem::path manifest = data_dir / "mpt-install.json";
+  std::ifstream mf(manifest);
+  if (mf.is_open()) {
+    std::string text((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+    const auto key_pos = text.find("\"source_image\"");
+    if (key_pos != std::string::npos) {
+      const auto colon = text.find(':', key_pos + 14);
+      const auto q1 = (colon != std::string::npos) ? text.find('"', colon + 1) : std::string::npos;
+      const auto q2 = (q1 != std::string::npos) ? text.find('"', q1 + 1) : std::string::npos;
+      if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+        return std::filesystem::path(text.substr(q1 + 1, q2 - q1 - 1));
+      }
+    }
+  }
+  return {};
 }
 
 std::string dol_filename_for_module(std::string_view mod) {
@@ -150,6 +184,10 @@ int main(int argc, char** argv) {
   mmio.set_wgp_callback([&gx_fifo](std::uint32_t size, std::uint32_t value) {
     gx_fifo.push_write(size, value);
   });
+  gx_fifo.set_pe_finish_callback([&mmio]() { mmio.trigger_pe_finish_irq(); });
+  gx_fifo.set_pe_token_callback([&mmio](std::uint16_t tok, bool irq) {
+    mmio.trigger_pe_token_irq(tok, irq);
+  });
   dispatcher.set_irq_check_callback(
       [&mmio](const mpt::rt::RuntimeDispatcher& disp, mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& m) {
         mmio.dispatch_pending_irqs(disp, ctx, m);
@@ -184,6 +222,46 @@ int main(int argc, char** argv) {
   }
 
   os_runtime.init_boot_memory(mem, "R3ME01", mem1_arena_lo);
+
+  mpt::disc::RvzReader rvz;
+  const std::filesystem::path rvz_path = resolve_rvz_path(cli, data_dir);
+  if (!rvz_path.empty()) {
+    std::string rvz_err;
+    if (rvz.open(rvz_path, &rvz_err) && rvz.metadata().partitions.size() > 1) {
+      std::array<std::uint8_t, 0x440> boot_hdr{};
+      if (rvz.read_partition_data(1, 0, boot_hdr.data(), boot_hdr.size(), &rvz_err)) {
+        const std::uint64_t fst_offset =
+            static_cast<std::uint64_t>(mpt::mem::read_be32(boot_hdr.data() + 0x424)) << 2;
+        const std::uint32_t fst_size = mpt::mem::read_be32(boot_hdr.data() + 0x428) << 2;
+        if (fst_size >= 12u && fst_size <= 8u * 1024u * 1024u) {
+          std::vector<std::uint8_t> fst_bytes(fst_size);
+          if (rvz.read_partition_data(1, fst_offset, fst_bytes.data(), fst_bytes.size(), &rvz_err)) {
+            const std::uint32_t fst_va = (0x817FE000u - fst_size) & ~31u;
+            mem.write_bytes(fst_va, fst_bytes.data(), fst_bytes.size());
+            mem.write_u32(0x80000034u, fst_va);
+            mem.write_u32(0x80003110u, fst_va);
+            mem.write_u32(0x80000038u, fst_va);
+            mem.write_u32(0x8000003Cu, fst_size);
+            MPT_LOG_INFO(mpt::diag::LogCategory::Disc,
+                         "Loaded Wii FST from '{}' into 0x{:08X} ({} bytes, disc_off=0x{:X})",
+                         rvz_path.filename().string(), fst_va, fst_size, fst_offset);
+          } else {
+            MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
+                         "Failed reading Wii FST from '{}': {}", rvz_path.string(), rvz_err);
+          }
+        }
+      }
+      mmio.set_disc_backend(
+          rvz.metadata().disc_header,
+          [&rvz](std::uint64_t offset, std::uint8_t* dst, std::uint32_t size) {
+            std::string err;
+            return rvz.read_partition_data(1, offset, dst, size, &err);
+          });
+    } else {
+      MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
+                   "Failed opening RVZ '{}': {}", rvz_path.string(), rvz_err);
+    }
+  }
 
   mpt::app::LoadedGameModule game_mod;
   const std::filesystem::path module_path =
@@ -220,25 +298,47 @@ int main(int argc, char** argv) {
     dispatcher.set_trace_enabled(cli.trace_calls);
 
     MPT_LOG_INFO(mpt::diag::LogCategory::OS,
-                 "Starting guest boot bring-up at 0x{:08X} (max_calls={})...",
-                 loaded_dol_entry, cli.max_calls);
+                 "Starting guest boot bring-up at 0x{:08X} (max_calls={}, timeout_ms={})...",
+                 loaded_dol_entry, cli.max_calls, cli.timeout_ms);
+    std::atomic<bool> boot_done{false};
+    std::thread watchdog_thread;
+    if (cli.timeout_ms > 0u) {
+      watchdog_thread = std::thread([&]() {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(cli.timeout_ms);
+        while (!boot_done.load(std::memory_order_acquire)) {
+          if (std::chrono::steady_clock::now() >= deadline) {
+            dispatcher.request_halt("Wall-clock timeout (" + std::to_string(cli.timeout_ms) + " ms)");
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+      });
+    }
     dispatcher.run(loaded_dol_entry, ppc_ctx, mem);
+    boot_done.store(true, std::memory_order_release);
+    if (watchdog_thread.joinable()) {
+      watchdog_thread.join();
+    }
 
     const auto mstats = mmio.stats();
     const auto& gstats = gx_fifo.stats();
     const auto trace = dispatcher.recent_trace();
     std::printf("\n=== MPT Boot Bring-Up Report ===\n");
-    std::printf("TotalCalls=%llu Halted=%s HaltReason='%s' MissingTargets=%zu\n",
+    std::printf("TotalCalls=%llu Halted=%s HaltReason='%s' HaltPC=0x%08X MissingTargets=%zu\n",
                 static_cast<unsigned long long>(dispatcher.total_calls()),
                 dispatcher.is_halted() ? "YES" : "NO",
                 dispatcher.halt_reason().c_str(),
+                dispatcher.halt_pc(),
                 dispatcher.missing_target_count());
-    std::printf("MmioReads=%llu MmioWrites=%llu WgpBytes=%llu IpcRequests=%llu ViRetraces=%llu UniqueMmioRegs=%zu\n",
+    std::printf("MmioReads=%llu MmioWrites=%llu WgpBytes=%llu IpcRequests=%llu ViRetraces=%llu DiReads=%llu DiBytes=%llu UniqueMmioRegs=%zu\n",
                 static_cast<unsigned long long>(mstats.reads),
                 static_cast<unsigned long long>(mstats.writes),
                 static_cast<unsigned long long>(mstats.wgp_bytes),
                 static_cast<unsigned long long>(mstats.ipc_requests),
                 static_cast<unsigned long long>(mstats.vi_retraces),
+                static_cast<unsigned long long>(mstats.di_reads),
+                static_cast<unsigned long long>(mstats.di_bytes_read),
                 mstats.unique_registers);
     std::printf("GxStats: CP=%llu XF=%llu BP=%llu Draws=%llu Vertices=%llu XfbCopies=%llu Unknown=%llu\n",
                 static_cast<unsigned long long>(gstats.cp_writes),

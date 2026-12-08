@@ -277,9 +277,9 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
       std::unique(candidate_entry_ptrs.begin(), candidate_entry_ptrs.end()),
       candidate_entry_ptrs.end());
 
-  bool added_start = true;
-  while (added_start) {
-    added_start = false;
+  bool any_added = true;
+  while (any_added) {
+    any_added = false;
     for (std::uint32_t ptr : candidate_entry_ptrs) {
       if (func_starts.contains(ptr)) {
         continue;
@@ -292,6 +292,11 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
         const PpcInsn prev = decode_ppc(*prev_w);
         if (is_function_return_or_pad(prev)) {
           is_entry = true;
+        } else if (*prev_w == 0x4E800420u) {
+          const auto prev2_w = res.read_word(ptr - 8u);
+          if (prev2_w && *prev2_w == 0x7D8903A6u) {
+            is_entry = true; // mtctr r12; bctr tail-call thunk
+          }
         } else if (prev.op == PpcOp::B && !prev.lk) {
           const std::uint32_t tail_target =
               prev.aa ? static_cast<std::uint32_t>(prev.li)
@@ -302,31 +307,81 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
         }
       }
       if (is_entry && func_starts.insert(ptr).second) {
-        added_start = true;
+        any_added = true;
       }
     }
-  }
 
-  // Pass 2b: Recover standalone `b <known_fn>` trampolines placed immediately after blr/rfi/zero
-  // (used as callback pointers loaded via arithmetic/lis+addi in SDK code such as SCInit).
-  for (const auto& sec : res.text_sections) {
-    for (std::size_t i = 1; i < sec.words.size(); ++i) {
-      const std::uint32_t addr = sec.base_addr + static_cast<std::uint32_t>(i * 4u);
-      if (func_starts.contains(addr)) {
-        continue;
+    // Pass 2b: Recover standalone `b <known_fn>` trampolines placed immediately after blr/rfi/zero
+    // (used as callback pointers loaded via arithmetic/lis+addi in SDK code such as SCInit).
+    for (const auto& sec : res.text_sections) {
+      for (std::size_t i = 1; i < sec.words.size(); ++i) {
+        const std::uint32_t addr = sec.base_addr + static_cast<std::uint32_t>(i * 4u);
+        if (func_starts.contains(addr)) {
+          continue;
+        }
+        const PpcInsn insn = decode_ppc(sec.words[i]);
+        if (insn.op != PpcOp::B || insn.lk) {
+          continue;
+        }
+        const PpcInsn prev = decode_ppc(sec.words[i - 1]);
+        if (!is_function_return_or_pad(prev)) {
+          continue;
+        }
+        const std::uint32_t target = insn.aa ? static_cast<std::uint32_t>(insn.li)
+                                             : (addr + static_cast<std::uint32_t>(insn.li));
+        if (func_starts.contains(target) && func_starts.insert(addr).second) {
+          any_added = true;
+        }
       }
-      const PpcInsn insn = decode_ppc(sec.words[i]);
-      if (insn.op != PpcOp::B || insn.lk) {
-        continue;
+    }
+
+    // Pass 2c: Recover inter-function tail-call targets (`b target`) positioned immediately
+    // after blr/rfi/zero padding (such as small leaf helpers merged behind a preceding return).
+    for (const auto& sec : res.text_sections) {
+      const std::uint32_t sec_end = sec.base_addr + sec.size;
+      std::vector<std::uint32_t> sec_starts;
+      for (std::uint32_t s : func_starts) {
+        if (s >= sec.base_addr && s < sec_end) {
+          sec_starts.push_back(s);
+        }
       }
-      const PpcInsn prev = decode_ppc(sec.words[i - 1]);
-      if (!is_function_return_or_pad(prev)) {
-        continue;
-      }
-      const std::uint32_t target = insn.aa ? static_cast<std::uint32_t>(insn.li)
-                                           : (addr + static_cast<std::uint32_t>(insn.li));
-      if (func_starts.contains(target)) {
-        func_starts.insert(addr);
+      for (std::size_t fi = 0; fi < sec_starts.size(); ++fi) {
+        const std::uint32_t start = sec_starts[fi];
+        const std::uint32_t next_start = (fi + 1 < sec_starts.size()) ? sec_starts[fi + 1] : sec_end;
+        for (std::uint32_t addr = start; addr < next_start; addr += 4u) {
+          const auto w = res.read_word(addr);
+          if (!w) {
+            continue;
+          }
+          const PpcInsn insn = decode_ppc(*w);
+          if (insn.op != PpcOp::B || insn.lk) {
+            continue;
+          }
+          const std::uint32_t target =
+              insn.aa ? static_cast<std::uint32_t>(insn.li)
+                      : (addr + static_cast<std::uint32_t>(insn.li));
+          if (!res.is_in_text(target) || (target >= start && target < next_start) ||
+              func_starts.contains(target)) {
+            continue;
+          }
+          const auto prev_w = res.read_word(target - 4u);
+          bool is_after_boundary =
+              !prev_w || *prev_w == 0u || is_function_return_or_pad(decode_ppc(*prev_w));
+          if (!is_after_boundary) {
+            const PpcInsn prev = decode_ppc(*prev_w);
+            if (prev.op == PpcOp::B && !prev.lk) {
+              const std::uint32_t prev_target =
+                  prev.aa ? static_cast<std::uint32_t>(prev.li)
+                          : ((target - 4u) + static_cast<std::uint32_t>(prev.li));
+              is_after_boundary = func_starts.contains(prev_target);
+            }
+          }
+          if (is_after_boundary) {
+            if (func_starts.insert(target).second) {
+              any_added = true;
+            }
+          }
+        }
       }
     }
   }

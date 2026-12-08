@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace mpt::gx {
@@ -15,14 +16,21 @@ struct GxFifoStats {
   std::uint64_t draw_calls = 0;
   std::uint64_t vertices_submitted = 0;
   std::uint64_t xfb_copies = 0;
+  std::uint64_t pe_finishes = 0;
+  std::uint64_t pe_tokens = 0;
   std::uint64_t unknown_opcodes = 0;
 };
+
+using PeFinishCallback = std::function<void()>;
+using PeTokenCallback = std::function<void(std::uint16_t token, bool raise_irq)>;
 
 class GxFifoProcessor {
 public:
   GxFifoProcessor();
 
   void reset();
+  void set_pe_finish_callback(PeFinishCallback cb) { m_pe_finish_cb = std::move(cb); }
+  void set_pe_token_callback(PeTokenCallback cb) { m_pe_token_cb = std::move(cb); }
   void push_write(std::uint32_t size, std::uint32_t value);
 
   const GxFifoStats& stats() const noexcept { return m_stats; }
@@ -39,6 +47,8 @@ private:
   std::array<std::uint32_t, 256> m_bp_regs{};
   std::array<std::uint32_t, 0x1058> m_xf_regs{};
   GxFifoStats m_stats{};
+  PeFinishCallback m_pe_finish_cb;
+  PeTokenCallback m_pe_token_cb;
 };
 
 } // namespace mpt::gx

@@ -788,3 +788,300 @@ MPT_TEST(gx_fifo_decodes_cp_xf_bp_and_draw_commands) {
   MPT_CHECK_EQ(fifo.xf_reg(0x1001u), 0xCAFEBABEu);
   MPT_CHECK_EQ(fifo.bp_reg(0x52u), 0x00004801u);
 }
+
+MPT_TEST(wii_mmio_di_ioctls_and_setting_txt) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+
+  std::array<std::uint8_t, 0x20> hdr{};
+  hdr[0] = 'R'; hdr[1] = '3'; hdr[2] = 'M'; hdr[3] = 'E'; hdr[4] = '0'; hdr[5] = '1';
+  hdr[0x18] = 0x5Du; hdr[0x19] = 0x1Cu; hdr[0x1A] = 0x9Eu; hdr[0x1B] = 0xA3u;
+  std::vector<std::uint8_t> disc_payload(0x1000u, 0u);
+  for (std::size_t i = 0; i < disc_payload.size(); ++i) {
+    disc_payload[i] = static_cast<std::uint8_t>((i * 13u + 7u) & 0xFFu);
+  }
+  mmio.set_disc_backend(hdr, [&disc_payload](std::uint64_t off, std::uint8_t* dst, std::uint32_t sz) {
+    if (off + sz > disc_payload.size()) {
+      return false;
+    }
+    std::memcpy(dst, disc_payload.data() + off, sz);
+    return true;
+  });
+
+  const std::uint32_t req_phys = 0x133E0000u;
+  const std::uint32_t req_va = req_phys | 0x80000000u;
+  const std::uint32_t path_phys = 0x133E0100u;
+  const std::uint32_t path_va = path_phys | 0x80000000u;
+  const std::uint32_t in_phys = 0x133E0200u;
+  const std::uint32_t in_va = in_phys | 0x80000000u;
+  const std::uint32_t out_phys = 0x133E0400u;
+  const std::uint32_t out_va = out_phys | 0x80000000u;
+
+  auto submit = [&]() {
+    mem.write_u32(0xCD000000u, req_phys);
+    mem.write_u32(0xCD000004u, 0x01u);
+    return static_cast<std::int32_t>(mem.read_u32(req_va + 4u));
+  };
+
+  // 1) Open /dev/di
+  const char di_path[] = "/dev/di";
+  mem.write_bytes(path_va, di_path, sizeof(di_path));
+  mem.write_u32(req_va + 0u, 1u);
+  mem.write_u32(req_va + 12u, path_phys);
+  const std::int32_t di_fd = submit();
+  MPT_CHECK(di_fd >= 1);
+
+  auto submit_di_ioctl = [&](std::uint32_t ioctl_op, std::uint32_t out_len) {
+    mem.write_u32(req_va + 0u, 6u);
+    mem.write_u32(req_va + 8u, static_cast<std::uint32_t>(di_fd));
+    mem.write_u32(req_va + 12u, ioctl_op);
+    mem.write_u32(req_va + 16u, in_phys);
+    mem.write_u32(req_va + 20u, 0x20u);
+    mem.write_u32(req_va + 24u, out_phys);
+    mem.write_u32(req_va + 28u, out_len);
+    return submit();
+  };
+
+  // 2) DVDLowInquiry (0x12) -> result=1, dev code 0x0002
+  MPT_CHECK_EQ(submit_di_ioctl(0x12u, 0x20u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0x00000002u);
+
+  // 3) DVDLowReadDiskID (0x70) -> "R3ME" at out_va + 0
+  MPT_CHECK_EQ(submit_di_ioctl(0x70u, 0x20u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0x52334D45u);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0x18u), 0x5D1C9EA3u);
+
+  // 4) DVDLowGetCoverStatus (0x95) -> 2 (closed with disc)
+  MPT_CHECK_EQ(submit_di_ioctl(0x95u, 4u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 2u);
+
+  // 5) DVDLowRead (0x71) from word offset (0x100 >> 2)
+  mem.write_u32(in_va + 4u, 0x40u);
+  mem.write_u32(in_va + 8u, 0x100u >> 2);
+  MPT_CHECK_EQ(submit_di_ioctl(0x71u, 0x40u), 1);
+  MPT_CHECK_EQ(mmio.stats().di_reads, 1u);
+  MPT_CHECK_EQ(mmio.stats().di_bytes_read, 0x40u);
+  for (std::uint32_t i = 0; i < 0x40u; ++i) {
+    MPT_CHECK_EQ(mem.read_u8(out_va + i), disc_payload[0x100u + i]);
+  }
+
+  // 6) Open & decrypt /title/00000001/00000002/data/setting.txt
+  const char setting_path[] = "/title/00000001/00000002/data/setting.txt";
+  mem.write_bytes(path_va, setting_path, sizeof(setting_path));
+  mem.write_u32(req_va + 0u, 1u);
+  mem.write_u32(req_va + 12u, path_phys);
+  const std::int32_t set_fd = submit();
+  MPT_CHECK(set_fd >= 1);
+
+  mem.write_u32(req_va + 0u, 3u);
+  mem.write_u32(req_va + 8u, static_cast<std::uint32_t>(set_fd));
+  mem.write_u32(req_va + 12u, out_phys);
+  mem.write_u32(req_va + 16u, 0x100u);
+  MPT_CHECK_EQ(submit(), 0x100);
+
+  std::uint32_t key = 0x73B5DBFAu;
+  std::string decoded;
+  for (std::uint32_t i = 0; i < 0x100u; ++i) {
+    const std::uint8_t ch = static_cast<std::uint8_t>(mem.read_u8(out_va + i) ^ (key & 0xFFu));
+    key = (key << 1) | (key >> 31);
+    if (ch == 0) {
+      break;
+    }
+    decoded.push_back(static_cast<char>(ch));
+  }
+  MPT_CHECK(decoded.find("AREA=USA\r\n") != std::string::npos);
+  MPT_CHECK(decoded.find("VIDEO=NTSC\r\n") != std::string::npos);
+
+  // 7) Error #001 checks: out-of-range 0x8D and 0xA4 return 2 + sticky 0xE0 error codes
+  mem.write_u32(in_va + 4u, 0x20u);
+  mem.write_u32(in_va + 8u, 0x460A0000u);
+  MPT_CHECK_EQ(submit_di_ioctl(0x8Du, 0x20u), 2);
+  MPT_CHECK_EQ(submit_di_ioctl(0xE0u, 4u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0x00052100u);
+  MPT_CHECK_EQ(submit_di_ioctl(0xE0u, 4u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0u);
+
+  MPT_CHECK_EQ(submit_di_ioctl(0xA4u, 0x20u), 2);
+  MPT_CHECK_EQ(submit_di_ioctl(0xE0u, 4u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0x00052000u);
+}
+
+MPT_TEST(recomp_discovers_tail_call_leaf_after_blr) {
+  std::vector<std::uint8_t> dol_bytes(0x11Cu, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x1Cu);
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);
+
+  // 0x80003100: bl 0x8000310C
+  // 0x80003104: b 0x80003114   (tail-call across 0x8000310C function boundary!)
+  // 0x80003108: blr
+  // 0x8000310C: nop
+  // 0x80003110: blr
+  // 0x80003114: li r3, 0       (2-insn leaf immediately after blr)
+  // 0x80003118: blr
+  mpt::mem::write_be32(dol_bytes.data() + 0x100, 0x4800000Du);
+  mpt::mem::write_be32(dol_bytes.data() + 0x104, 0x48000010u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x108, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x10C, 0x60000000u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x110, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x114, 0x38600000u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x118, 0x4E800020u);
+
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  MPT_CHECK(analysis.find_function(0x8000310Cu) != nullptr);
+  MPT_CHECK(analysis.find_function(0x80003114u) != nullptr);
+}
+
+MPT_TEST(recomp_discovers_ctor_after_mtctr_r12_bctr_and_watchdog) {
+  // Verify `.data` function pointer immediately after `mtctr r12; bctr` is discovered as its own function.
+  std::vector<std::uint8_t> dol_bytes(0x130u, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);        // text0 offset
+  mpt::mem::write_be32(dol_bytes.data() + 0x1C, 0x120u);        // data0 offset
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);   // text0 VA
+  mpt::mem::write_be32(dol_bytes.data() + 0x64, 0x80004000u);   // data0 VA (.ctors)
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, 0x20u);         // text0 size
+  mpt::mem::write_be32(dol_bytes.data() + 0xAC, 0x10u);         // data0 size
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);   // entry
+
+  // 0x80003100: lwz r12, 0(r3) (0x81830000)
+  // 0x80003104: mtctr r12      (0x7D8903A6)
+  // 0x80003108: bctr           (0x4E800420)
+  // 0x8000310C: li r3, 1       (0x38600001) -> ctor target following mtctr r12; bctr
+  // 0x80003110: blr            (0x4E800020)
+  // 0x80003114: mtctr r0       (0x7C0903A6)
+  // 0x80003118: bctr           (0x4E800420)
+  // 0x8000311C: blr            (0x4E800020) -> NOT in data0 / preceded by mtctr r0
+  mpt::mem::write_be32(dol_bytes.data() + 0x100, 0x81830000u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x104, 0x7D8903A6u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x108, 0x4E800420u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x10C, 0x38600001u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x110, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x114, 0x7C0903A6u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x118, 0x4E800420u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x11C, 0x4E800020u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x120, 0x8000310Cu);
+
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  MPT_CHECK(analysis.find_function(0x8000310Cu) != nullptr);
+  MPT_CHECK(analysis.find_function(0x8000311Cu) == nullptr);
+
+  // Also test RuntimeDispatcher::request_halt + poll_watchdog unwinding cleanly.
+  mpt::mem::GuestMemory mem;
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::PpcContext ctx{};
+  static mpt::rt::RuntimeDispatcher* s_disp = nullptr;
+  s_disp = &disp;
+  disp.register_function(0x80005200u, [](mpt::rt::PpcContext&, mpt::mem::GuestMemory&) {
+    s_disp->request_halt("Test watchdog stop");
+    s_disp->poll_watchdog(0x80005214u);
+  });
+  disp.reset_run_state();
+  disp.run(0x80005200u, ctx, mem);
+  MPT_CHECK(disp.is_halted());
+  MPT_CHECK_EQ(disp.halt_pc(), 0x80005214u);
+  MPT_CHECK(disp.halt_reason().find("0x80005214") != std::string::npos);
+}
+
+MPT_TEST(runtime_dispatcher_watchdog_pumps_vi_irq_in_spin_loop) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::PpcContext ctx{};
+  ctx.gpr[1] = 0x817FF000u;
+  ctx.msr = 0x00008000u; // MSR.EE enabled
+
+  mmio.attach(mem);
+  disp.set_vi_tick_interval(8u);
+  disp.set_vi_tick_callback([&mmio]() { mmio.trigger_vi_retrace_irq(); });
+  disp.set_irq_check_callback(
+      [&mmio](const mpt::rt::RuntimeDispatcher& d, mpt::rt::PpcContext& c, mpt::mem::GuestMemory& m) {
+        mmio.dispatch_pending_irqs(d, c, m);
+      });
+
+  static mpt::rt::RuntimeDispatcher* s_disp = nullptr;
+  s_disp = &disp;
+  constexpr std::uint32_t kFlagVa = 0x80006000u;
+  mem.write_u32(kFlagVa, 0u);
+
+  disp.register_function(0x80005300u, [](mpt::rt::PpcContext&, mpt::mem::GuestMemory& m) {
+    m.write_u16(0xCC002038u, static_cast<std::uint16_t>(m.read_u16(0xCC002038u) & 0x7FFFu));
+    m.write_u32(kFlagVa, m.read_u32(kFlagVa) + 1u);
+  });
+  mem.write_u32(0x80003040u + 24u * 4u, 0x80005300u);
+
+  disp.register_function(0x80005320u, [](mpt::rt::PpcContext&, mpt::mem::GuestMemory& m) {
+    m.write_u16(0xCC002038u, 0x1000u); // Enable VI_DI2 IRQ
+    std::uint32_t spins = 0;
+    while (m.read_u32(kFlagVa) == 0u && spins < 1000u) {
+      ++spins;
+      s_disp->poll_watchdog(0x80005330u);
+    }
+  });
+
+  disp.reset_run_state();
+  disp.run(0x80005320u, ctx, mem);
+  MPT_CHECK(!disp.is_halted());
+  MPT_CHECK_EQ(mem.read_u32(kFlagVa), 1u);
+  MPT_CHECK_EQ(mmio.stats().vi_retraces, 1u);
+}
+
+MPT_TEST(gx_fifo_pe_finish_and_token_irqs) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mpt::gx::GxFifoProcessor fifo;
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::PpcContext ctx{};
+  ctx.gpr[1] = 0x817FF000u;
+  ctx.msr = 0x00008000u;
+
+  mmio.attach(mem);
+  mmio.set_wgp_callback([&fifo](std::uint32_t size, std::uint32_t val) { fifo.push_write(size, val); });
+  fifo.set_pe_finish_callback([&mmio]() { mmio.trigger_pe_finish_irq(); });
+  fifo.set_pe_token_callback([&mmio](std::uint16_t tok, bool irq) { mmio.trigger_pe_token_irq(tok, irq); });
+  disp.set_irq_check_callback(
+      [&mmio](const mpt::rt::RuntimeDispatcher& d, mpt::rt::PpcContext& c, mpt::mem::GuestMemory& m) {
+        mmio.dispatch_pending_irqs(d, c, m);
+      });
+
+  constexpr std::uint32_t kDoneSeenVa = 0x80006010u;
+  constexpr std::uint32_t kTokSeenVa = 0x80006014u;
+  mem.write_u32(kDoneSeenVa, 0u);
+  mem.write_u32(kTokSeenVa, 0u);
+
+  disp.register_function(0x80005400u, [](mpt::rt::PpcContext&, mpt::mem::GuestMemory& m) {
+    m.write_u32(kDoneSeenVa, m.read_u16(0xCC00100Au));
+    m.write_u16(0xCC00100Au, 0x000Au); // Clear FINISH (0x0008), keep FINISH enable (0x0002)
+  });
+  disp.register_function(0x80005420u, [](mpt::rt::PpcContext&, mpt::mem::GuestMemory& m) {
+    m.write_u32(kTokSeenVa, m.read_u16(0xCC00100Eu));
+    m.write_u16(0xCC00100Au, 0x0007u); // Clear TOKEN (0x0004), keep enables (0x0003)
+  });
+  mem.write_u32(0x80003040u + 19u * 4u, 0x80005400u);
+  mem.write_u32(0x80003040u + 18u * 4u, 0x80005420u);
+
+  // 1) Enable PE_SR FINISH (bit 1 = 0x0002) & TOKEN (bit 0 = 0x0001), submit BP 0x45 (PE_FINISH)
+  mem.write_u16(0xCC00100Au, 0x0003u);
+  mem.write_u8(0xCC008000u, 0x61u);
+  mem.write_u32(0xCC008000u, 0x45000001u);
+  disp.check_interrupts(ctx, mem);
+  MPT_CHECK_EQ(fifo.stats().pe_finishes, 1u);
+  MPT_CHECK_EQ(mem.read_u32(kDoneSeenVa), 0x000Bu);
+  MPT_CHECK_EQ(mem.read_u16(0xCC00100Au), 0x0002u);
+
+  // 2) Re-enable TOKEN (0x0001), submit BP 0x48 (PE_TOKEN_INT with 0x1234)
+  mem.write_u16(0xCC00100Au, 0x0003u);
+  mem.write_u8(0xCC008000u, 0x61u);
+  mem.write_u32(0xCC008000u, 0x48001234u);
+  disp.check_interrupts(ctx, mem);
+  MPT_CHECK_EQ(fifo.stats().pe_tokens, 1u);
+  MPT_CHECK_EQ(mem.read_u32(kTokSeenVa), 0x1234u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC00100Au), 0x0003u);
+}

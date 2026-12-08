@@ -3,6 +3,7 @@
 #include "mpt/runtime/dispatch.hpp"
 #include "mpt/runtime/os_hle.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 
@@ -51,9 +52,12 @@ void WiiHardwareMmio::reset() {
   m_wgp_bytes = 0;
   m_ipc_requests = 0;
   m_vi_retraces = 0;
+  m_di_reads = 0;
+  m_di_bytes_read = 0;
   m_vi_halfline = 0;
   m_vi_hcount = 0;
   m_vi_read_div = 0;
+  m_di_last_error = 0;
 
   // Retail Wii Hollywood revision & defaults
   m_regs[0xCC00302Cu] = 0x246500B1u; // PI_CHIPID (RVL)
@@ -92,8 +96,21 @@ void WiiHardwareMmio::attach(mpt::mem::GuestMemory& mem) {
   });
 }
 
+void WiiHardwareMmio::set_disc_backend(std::span<const std::uint8_t> disc_header,
+                                       DiscReadCallback read_cb) {
+  m_disc_header.assign(disc_header.begin(), disc_header.end());
+  m_disc_read_cb = std::move(read_cb);
+}
+
 MmioStats WiiHardwareMmio::stats() const noexcept {
-  return MmioStats{m_reads, m_writes, m_wgp_bytes, m_ipc_requests, m_vi_retraces, m_regs.size()};
+  return MmioStats{m_reads,
+                   m_writes,
+                   m_wgp_bytes,
+                   m_ipc_requests,
+                   m_vi_retraces,
+                   m_di_reads,
+                   m_di_bytes_read,
+                   m_regs.size()};
 }
 
 void WiiHardwareMmio::trigger_vi_retrace_irq() {
@@ -109,6 +126,25 @@ void WiiHardwareMmio::trigger_vi_retrace_irq() {
   if (fired) {
     ++m_vi_retraces;
     m_pending_irqs |= (1u << 24);
+  }
+}
+
+void WiiHardwareMmio::trigger_pe_finish_irq() {
+  std::uint32_t& sr_word = m_regs[0xCC001008u];
+  sr_word |= 0x00000008u; // PE_SR FINISH status (bit 3)
+  if ((sr_word & 0x00000002u) != 0u) { // PE_SR FINISH enable (bit 1)
+    m_pending_irqs |= (1u << 19); // __OS_INTERRUPT_PI_PE_FINISH (0x13)
+  }
+}
+
+void WiiHardwareMmio::trigger_pe_token_irq(std::uint16_t token, bool raise_irq) {
+  m_regs[0xCC00100Cu] = (m_regs[0xCC00100Cu] & 0xFFFF0000u) | token;
+  if (raise_irq) {
+    std::uint32_t& sr_word = m_regs[0xCC001008u];
+    sr_word |= 0x00000004u; // PE_SR TOKEN status (bit 2)
+    if ((sr_word & 0x00000001u) != 0u) { // PE_SR TOKEN enable (bit 0)
+      m_pending_irqs |= (1u << 18); // __OS_INTERRUPT_PI_PE_TOKEN (0x12)
+    }
   }
 }
 
@@ -165,6 +201,24 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
       vf.data.assign(0x4000u, 0u);
       vf.data[0] = 'S'; vf.data[1] = 'C'; vf.data[2] = 'v'; vf.data[3] = '0';
       vf.data[0x3FFCu] = 'S'; vf.data[0x3FFDu] = 'C'; vf.data[0x3FFEu] = 'v'; vf.data[0x3FFFu] = '0';
+    } else if (path == "/title/00000001/00000002/data/setting.txt") {
+      static constexpr const char kSettingTxt[] =
+          "AREA=USA\r\n"
+          "MODEL=RVL-001(USA)\r\n"
+          "DVD=0\r\n"
+          "MPCH=0x7FFE\r\n"
+          "CODE=LU\r\n"
+          "SERNO=123456789\r\n"
+          "VIDEO=NTSC\r\n"
+          "GAME=US\r\n";
+      vf.data.assign(0x100u, 0u);
+      std::uint32_t key = 0x73B5DBFAu;
+      const std::size_t len = sizeof(kSettingTxt) - 1u;
+      for (std::size_t i = 0; i < vf.data.size(); ++i) {
+        const std::uint8_t plain = (i < len) ? static_cast<std::uint8_t>(kSettingTxt[i]) : 0u;
+        vf.data[i] = static_cast<std::uint8_t>(plain ^ (key & 0xFFu));
+        key = (key << 1) | (key >> 31);
+      }
     }
     m_ios_fds.emplace(new_fd, std::move(vf));
     result = new_fd;
@@ -227,6 +281,129 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     if (dev == "/dev/stm/eventhook" && arg0 == 0x1000u) {
       // Eventhook blocks until Power/Reset event; only acknowledge X1 submission (Y2), do not reply (Y1).
       send_reply = false;
+    } else if (dev == "/dev/di") {
+      std::uint32_t in_va = 0;
+      std::uint32_t in_len = 0;
+      std::uint32_t out_va = 0;
+      std::uint32_t out_len = 0;
+      if (cmd == 6u) {
+        const std::uint32_t in_phys = arg1;
+        in_len = m_mem->read_u32(va + 20u);
+        const std::uint32_t out_phys = m_mem->read_u32(va + 24u);
+        out_len = m_mem->read_u32(va + 28u);
+        in_va = (in_phys != 0u) ? (in_phys | 0x80000000u) : 0u;
+        out_va = (out_phys != 0u) ? (out_phys | 0x80000000u) : 0u;
+      } else {
+        const std::uint32_t num_in = arg1;
+        const std::uint32_t num_io = m_mem->read_u32(va + 20u);
+        const std::uint32_t vec_phys = m_mem->read_u32(va + 24u);
+        if (vec_phys != 0u) {
+          const std::uint32_t vec_va = vec_phys | 0x80000000u;
+          if (num_in > 0u) {
+            const std::uint32_t p = m_mem->read_u32(vec_va);
+            in_len = m_mem->read_u32(vec_va + 4u);
+            in_va = (p != 0u) ? (p | 0x80000000u) : 0u;
+          }
+          if (num_io > 0u) {
+            const std::uint32_t io_base = vec_va + num_in * 8u;
+            const std::uint32_t p = m_mem->read_u32(io_base);
+            out_len = m_mem->read_u32(io_base + 4u);
+            out_va = (p != 0u) ? (p | 0x80000000u) : 0u;
+          }
+        }
+      }
+
+      result = 1; // DI_RETURN_SUCCESS
+      switch (arg0) {
+      case 0x12u: { // DVDLowInquiry
+        if (out_va != 0u && out_len > 0u) {
+          std::vector<std::uint8_t> info(out_len, 0u);
+          if (info.size() >= 8u) {
+            info[0] = 0x00u; info[1] = 0x00u; // Revision
+            info[2] = 0x00u; info[3] = 0x02u; // Device code
+            info[4] = 0x20u; info[5] = 0x07u; info[6] = 0x02u; info[7] = 0x13u; // Release date
+          }
+          m_mem->write_bytes(out_va, info.data(), info.size());
+        }
+        break;
+      }
+      case 0x70u: { // DVDLowReadDiskID
+        if (out_va != 0u && out_len > 0u) {
+          std::vector<std::uint8_t> id(out_len, 0u);
+          const std::size_t copy_n = std::min<std::size_t>(out_len, m_disc_header.size());
+          if (copy_n > 0u) {
+            std::copy_n(m_disc_header.begin(), copy_n, id.begin());
+          }
+          m_mem->write_bytes(out_va, id.data(), id.size());
+        }
+        break;
+      }
+      case 0x71u: // DVDLowRead
+      case 0xA8u: // DVDLowRead (alt)
+      case 0x8Du: { // DVDLowUnencryptedRead
+        if (out_va != 0u && out_len > 0u && in_va != 0u && in_len >= 12u) {
+          const std::uint32_t req_len = m_mem->read_u32(in_va + 4u);
+          const std::uint64_t byte_off = static_cast<std::uint64_t>(m_mem->read_u32(in_va + 8u)) << 2;
+          const std::uint32_t n = std::min(req_len, out_len);
+          if (arg0 == 0x8Du && byte_off >= 0x50000ULL) {
+            m_di_last_error = 0x00052100u; // LBA_OUT_OF_RANGE (Error #001 probe)
+            result = 2;                    // DI_RETURN_ERROR
+            MPT_LOG_DEBUG(mpt::diag::LogCategory::Disc,
+                          "/dev/di unencrypted read out-of-range off=0x{:X} len=0x{:X} -> LBA_OUT_OF_RANGE",
+                          byte_off, n);
+            break;
+          }
+          std::vector<std::uint8_t> buf(n, 0u);
+          bool ok = false;
+          if (arg0 == 0x8Du) {
+            if (byte_off < m_disc_header.size()) {
+              const std::size_t avail = m_disc_header.size() - static_cast<std::size_t>(byte_off);
+              const std::size_t copy_n = std::min<std::size_t>(n, avail);
+              std::copy_n(m_disc_header.begin() + static_cast<std::ptrdiff_t>(byte_off), copy_n, buf.begin());
+            }
+            ok = true;
+          } else if (m_disc_read_cb) {
+            ok = m_disc_read_cb(byte_off, buf.data(), n);
+          }
+          m_mem->write_bytes(out_va, buf.data(), n);
+          if (ok) {
+            ++m_di_reads;
+            m_di_bytes_read += n;
+            m_di_last_error = 0u;
+            MPT_LOG_DEBUG(mpt::diag::LogCategory::Disc,
+                          "/dev/di read ioctl=0x{:X} off=0x{:X} len=0x{:X}",
+                          arg0, byte_off, n);
+          } else {
+            MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
+                         "/dev/di read ioctl=0x{:X} off=0x{:X} len=0x{:X} had no backing data",
+                         arg0, byte_off, n);
+          }
+        }
+        break;
+      }
+      case 0xA4u: // DVDLowReportKey
+        m_di_last_error = 0x00052000u; // INVALID_COMMAND
+        result = 2;                    // DI_RETURN_ERROR
+        break;
+      case 0x88u: // DVDLowGetCoverRegister
+        if (out_va != 0u && out_len >= 4u) {
+          m_mem->write_u32(out_va, 0u);
+        }
+        break;
+      case 0xE0u: // DVDLowRequestError
+        if (out_va != 0u && out_len >= 4u) {
+          m_mem->write_u32(out_va, m_di_last_error);
+        }
+        m_di_last_error = 0u;
+        break;
+      case 0x95u: // DVDLowGetCoverStatus
+        if (out_va != 0u && out_len >= 4u) {
+          m_mem->write_u32(out_va, 2u); // Disc inserted & closed
+        }
+        break;
+      default:
+        break;
+      }
     } else if (cmd == 6u && arg0 == 11u && it != m_ios_fds.end()) {
       // ISFS_IOCTL_GETFILESTATS: out_buf @ arg3 (min 8 bytes): {u32 size, u32 pos}
       const std::uint32_t out_phys = m_mem->read_u32(va + 24u);
@@ -332,7 +509,13 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
     // Clearing CPU->DSP mailbox resets pending DSP->CPU handshake before next init pass.
     m_regs[0xCC005004u] = 0x00000000u;
   }
-  if (aligned == 0xCC00680Cu || aligned == 0xCC006820u || aligned == 0xCC006834u ||
+  if (aligned == 0xCC001008u && (size == 4u || (addr & 3u) == 2u)) {
+    const std::uint16_t old_sr = static_cast<std::uint16_t>(m_regs[0xCC001008u] & 0xFFFFu);
+    const std::uint16_t v16 = static_cast<std::uint16_t>(updated & 0xFFFFu);
+    const std::uint16_t new_sr =
+        static_cast<std::uint16_t>((old_sr & ~(v16 & 0x000Cu) & 0x000Cu) | (v16 & 0x0003u));
+    updated = (updated & 0xFFFF0000u) | new_sr;
+  } else if (aligned == 0xCC00680Cu || aligned == 0xCC006820u || aligned == 0xCC006834u ||
       aligned == 0xCD00680Cu || aligned == 0xCD006820u || aligned == 0xCD006834u) {
     updated &= ~1u; // EXI TSTART auto-completes immediately
   } else if (aligned == 0xCD000004u) {

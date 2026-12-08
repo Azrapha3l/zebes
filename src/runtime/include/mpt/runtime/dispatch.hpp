@@ -3,9 +3,11 @@
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -55,9 +57,21 @@ public:
   void check_interrupts(PpcContext& ctx, mpt::mem::GuestMemory& mem) const;
   void request_halt(std::string reason) const;
   [[noreturn]] void halt_now(std::string reason) const;
+  [[noreturn]] void halt_from_watchdog(std::uint32_t pc) const;
+  void tick_loop_interrupts() const;
+  bool poll_watchdog(std::uint32_t pc) const {
+    if (m_stop_requested.load(std::memory_order_relaxed)) {
+      halt_from_watchdog(pc);
+    }
+    if (m_vi_tick_interval > 0u && (++m_loop_ticks % m_vi_tick_interval) == 0u) {
+      tick_loop_interrupts();
+    }
+    return false;
+  }
   void reset_run_state() const;
 
   bool is_halted() const noexcept { return m_halted; }
+  std::uint32_t halt_pc() const noexcept { return m_halt_pc; }
   const std::string& halt_reason() const noexcept { return m_halt_reason; }
   std::uint64_t total_calls() const noexcept { return m_total_calls; }
   std::size_t missing_target_count() const noexcept { return m_missing_targets.size(); }
@@ -75,10 +89,17 @@ private:
   bool m_trace_enabled = false;
   IrqCheckCallback m_irq_cb;
   ViTickCallback m_vi_tick_cb;
+  mutable std::atomic<bool> m_stop_requested{false};
+  mutable std::mutex m_stop_mutex;
+  mutable std::string m_stop_reason;
+  mutable std::uint32_t m_halt_pc = 0;
   mutable bool m_halted = false;
   mutable bool m_in_irq = false;
   mutable std::string m_halt_reason;
   mutable std::uint64_t m_total_calls = 0;
+  mutable std::uint64_t m_loop_ticks = 0;
+  mutable PpcContext* m_active_ctx = nullptr;
+  mutable mpt::mem::GuestMemory* m_active_mem = nullptr;
   mutable std::unordered_set<std::uint32_t> m_missing_targets;
   mutable std::vector<std::uint32_t> m_trace_ring;
   mutable std::size_t m_trace_cursor = 0;

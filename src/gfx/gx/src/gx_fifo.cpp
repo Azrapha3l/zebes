@@ -186,9 +186,20 @@ void GxFifoProcessor::try_consume() {
       if (avail - off < 5u) break;
       const std::uint32_t data = read_be32_buf(&m_buffer[off + 1u]);
       const std::uint8_t reg = static_cast<std::uint8_t>((data >> 24) & 0xFFu);
-      m_bp_regs[reg] = data & 0x00FFFFFFu;
+      const std::uint32_t val = data & 0x00FFFFFFu;
+      m_bp_regs[reg] = val;
       ++m_stats.bp_writes;
-      if (reg == 0x52u) { // PE_COPY_EXECUTE
+      if (reg == 0x45u) { // PE_DONE_INT (PE_FINISH)
+        ++m_stats.pe_finishes;
+        if (m_pe_finish_cb) {
+          m_pe_finish_cb();
+        }
+      } else if (reg == 0x47u || reg == 0x48u) { // PE_TOKEN / PE_TOKEN_INT
+        ++m_stats.pe_tokens;
+        if (m_pe_token_cb) {
+          m_pe_token_cb(static_cast<std::uint16_t>(val & 0xFFFFu), reg == 0x48u);
+        }
+      } else if (reg == 0x52u) { // PE_COPY_EXECUTE
         ++m_stats.xfb_copies;
       }
       off += 5u;

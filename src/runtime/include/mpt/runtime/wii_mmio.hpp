@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -19,10 +20,13 @@ struct MmioStats {
   std::uint64_t wgp_bytes = 0;
   std::uint64_t ipc_requests = 0;
   std::uint64_t vi_retraces = 0;
+  std::uint64_t di_reads = 0;
+  std::uint64_t di_bytes_read = 0;
   std::size_t unique_registers = 0;
 };
 
 using WgpWriteCallback = std::function<void(std::uint32_t size, std::uint32_t value)>;
+using DiscReadCallback = std::function<bool(std::uint64_t offset, std::uint8_t* dst, std::uint32_t size)>;
 
 class WiiHardwareMmio {
 public:
@@ -30,12 +34,15 @@ public:
   void reset();
 
   void set_wgp_callback(WgpWriteCallback cb) { m_wgp_cb = std::move(cb); }
+  void set_disc_backend(std::span<const std::uint8_t> disc_header, DiscReadCallback read_cb);
   MmioStats stats() const noexcept;
 
   void dispatch_pending_irqs(const RuntimeDispatcher& disp,
                              PpcContext& ctx,
                              mpt::mem::GuestMemory& mem);
   void trigger_vi_retrace_irq();
+  void trigger_pe_finish_irq();
+  void trigger_pe_token_irq(std::uint16_t token, bool raise_irq);
 
   std::uint32_t read_register(std::uint32_t addr, std::uint32_t size);
   void write_register(std::uint32_t addr, std::uint32_t size, std::uint32_t value);
@@ -56,14 +63,19 @@ private:
   std::int32_t m_next_ios_fd = 1;
   std::uint32_t m_pending_irqs = 0;
   WgpWriteCallback m_wgp_cb;
+  std::vector<std::uint8_t> m_disc_header;
+  DiscReadCallback m_disc_read_cb;
   std::uint64_t m_reads = 0;
   std::uint64_t m_writes = 0;
   std::uint64_t m_wgp_bytes = 0;
   std::uint64_t m_ipc_requests = 0;
   std::uint64_t m_vi_retraces = 0;
+  std::uint64_t m_di_reads = 0;
+  std::uint64_t m_di_bytes_read = 0;
   std::uint32_t m_vi_halfline = 0;
   std::uint32_t m_vi_hcount = 0;
   std::uint32_t m_vi_read_div = 0;
+  std::uint32_t m_di_last_error = 0;
 };
 
 } // namespace mpt::rt

@@ -2,6 +2,7 @@
 #include "mpt/diagnostics/log.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace mpt::rt {
 
@@ -21,30 +22,75 @@ void RuntimeDispatcher::clear() {
 }
 
 void RuntimeDispatcher::reset_run_state() const {
+  std::lock_guard<std::mutex> lock(m_stop_mutex);
+  m_stop_requested.store(false, std::memory_order_relaxed);
+  m_stop_reason.clear();
+  m_halt_pc = 0;
   m_halted = false;
   m_in_irq = false;
   m_halt_reason.clear();
   m_total_calls = 0;
+  m_loop_ticks = 0;
   m_missing_targets.clear();
   m_trace_ring.clear();
   m_trace_cursor = 0;
 }
 
 void RuntimeDispatcher::request_halt(std::string reason) const {
+  std::lock_guard<std::mutex> lock(m_stop_mutex);
+  if (m_stop_reason.empty()) {
+    m_stop_reason = reason;
+  }
   if (!m_halted) {
     m_halted = true;
     m_halt_reason = std::move(reason);
   }
+  m_stop_requested.store(true, std::memory_order_release);
 }
 
 [[noreturn]] void RuntimeDispatcher::halt_now(std::string reason) const {
   request_halt(std::move(reason));
-  throw GuestHaltException(m_halt_reason);
+  std::string msg;
+  {
+    std::lock_guard<std::mutex> lock(m_stop_mutex);
+    msg = m_halt_reason;
+  }
+  throw GuestHaltException(std::move(msg));
+}
+
+[[noreturn]] void RuntimeDispatcher::halt_from_watchdog(std::uint32_t pc) const {
+  std::string msg;
+  {
+    std::lock_guard<std::mutex> lock(m_stop_mutex);
+    if (m_halt_pc == 0u) {
+      m_halt_pc = pc;
+    }
+    const std::string& base = !m_stop_reason.empty() ? m_stop_reason : m_halt_reason;
+    char hexbuf[16];
+    std::snprintf(hexbuf, sizeof(hexbuf), "0x%08X", pc);
+    msg = (base.empty() ? std::string("Halted") : base) + " at " + hexbuf;
+    m_halted = true;
+    m_halt_reason = msg;
+    m_stop_requested.store(true, std::memory_order_release);
+  }
+  throw GuestHaltException(std::move(msg));
 }
 
 void RuntimeDispatcher::run(std::uint32_t entry_address,
                             PpcContext& ctx,
                             mpt::mem::GuestMemory& mem) const {
+  struct ActiveGuard {
+    const RuntimeDispatcher* self;
+    PpcContext* prev_ctx;
+    mpt::mem::GuestMemory* prev_mem;
+    ~ActiveGuard() {
+      self->m_active_ctx = prev_ctx;
+      self->m_active_mem = prev_mem;
+    }
+  } guard{this, m_active_ctx, m_active_mem};
+  m_active_ctx = &ctx;
+  m_active_mem = &mem;
+
   try {
     call(entry_address, ctx, mem);
   } catch (const GuestHaltException&) {
@@ -52,8 +98,19 @@ void RuntimeDispatcher::run(std::uint32_t entry_address,
   }
 }
 
+void RuntimeDispatcher::tick_loop_interrupts() const {
+  if (!m_active_ctx || !m_active_mem || (m_active_ctx->msr & 0x8000u) == 0u || m_in_irq ||
+      m_stop_requested.load(std::memory_order_relaxed)) {
+    return;
+  }
+  if (m_vi_tick_cb) {
+    m_vi_tick_cb();
+  }
+  check_interrupts(*m_active_ctx, *m_active_mem);
+}
+
 void RuntimeDispatcher::check_interrupts(PpcContext& ctx, mpt::mem::GuestMemory& mem) const {
-  if ((ctx.msr & 0x8000u) == 0u || m_halted || m_in_irq || !m_irq_cb) {
+  if ((ctx.msr & 0x8000u) == 0u || m_stop_requested.load(std::memory_order_acquire) || m_in_irq || !m_irq_cb) {
     return;
   }
   m_in_irq = true;
@@ -144,14 +201,13 @@ GuestFn RuntimeDispatcher::resolve(std::uint32_t guest_address) const noexcept {
 bool RuntimeDispatcher::call(std::uint32_t guest_address,
                              PpcContext& ctx,
                              mpt::mem::GuestMemory& mem) const {
-  if (m_halted) {
-    throw GuestHaltException(m_halt_reason);
+  if (m_stop_requested.load(std::memory_order_acquire)) {
+    halt_from_watchdog(guest_address);
   }
 
   ++m_total_calls;
   if (m_call_budget > 0 && m_total_calls > m_call_budget) {
-    request_halt("Call budget reached (" + std::to_string(m_call_budget) + ")");
-    throw GuestHaltException(m_halt_reason);
+    halt_now("Call budget reached (" + std::to_string(m_call_budget) + ")");
   }
 
   if (m_trace_ring.size() < kTraceRingSize) {

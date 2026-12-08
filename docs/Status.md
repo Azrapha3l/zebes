@@ -3,10 +3,25 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-07 (Stage 3D Complete — VI VBlank IRQ 24, `GxFifoProcessor`, & `OSInit` -> Post-Retrace Bring-Up)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3D Verified)
+**Last Updated**: 2026-12-08 (Stage 3E Complete — RVZ `/dev/di` + MEM1 FST, `PE_FINISH`/`PE_TOKEN` IRQs, Watchdog, & Live `main()`/`GXInit` Boot)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3E Verified)
 
 ## 1. Completed Work (Verified)
+
+### Stage 3E — RVZ `/dev/di` + MEM1 FST, `PE_FINISH`/`PE_TOKEN` IRQs, Watchdog & Live `main()`/`GXInit` Boot
+- **Analyzer Recovery (`tools/mpt_recomp/`)**:
+  - Added `.data` function discovery after `mtctr r12; bctr` (`0x7D8903A6` / `0x4E800420`) tail-call thunks, Pass 2c inter-function tail-call target splitting (`b <fn>` across function boundaries including tail-call boundaries), and a unified fixed-point loop over Passes 2, 2b, and 2c (`analyzer.cpp`).
+  - Lifted `rs5fe_p.dol` to `20,514` functions across `42` C++23 chunks (`fallback_insns=14`), achieving **`MissingTargets=0`** across all `.ctors` and boot execution.
+- **Spin-Loop & Wall-Clock Watchdog (`src/runtime/`, `tools/mpt_recomp/`, `src/app/`)**:
+  - Emitted backward-branch `disp->poll_watchdog(addr)` guards in `emitter.cpp` and added thread-safe `request_halt` / `halt_from_watchdog` / `halt_pc()` plus periodic VI IRQ pumping (`tick_loop_interrupts`) on active `(ctx, mem)` in `RuntimeDispatcher` (`dispatch.hpp/.cpp`) so intra-function idle/scheduler loops (`SelectThread` / `VIWaitForRetrace`) wake cleanly on VI VBlank and never hang.
+  - Added `--timeout-ms` watchdog thread and `--rvz <path>` (plus `mpt-install.json` `"source_image"` fallback) in `src/app/main.cpp`.
+- **Wii `/dev/di`, MEM1 FST, USA `setting.txt` & GX PE IRQs (`src/runtime/`, `src/gfx/gx/`)**:
+  - Wired `RvzReader` Partition 1 FST loading into MEM1 (`0x817F8320`, `23,768` bytes, `disc_off=0x5B3000`, updating `0x80000034`/`0x80003110`/`0x80000038`/`0x8000003C`) and `set_disc_backend` in `src/app/main.cpp`.
+  - Implemented `/dev/di` IPC IOCTLs (`0x12`, `0x70`, `0x71`/`0xA8`, `0x8D` returning `DI_RETURN_ERROR=2` + `0x00052100` above `0x50000`, `0xA4` returning `2` + `0x00052000`, `0xE0` sticky request error, `0x88`, `0x95`) and encrypted 256-byte USA `/title/00000001/00000002/data/setting.txt` (`0x73B5DBFAu`) in `WiiHardwareMmio`.
+  - Added `PE_TOKEN` (BP `0x47`/`0x48` -> `__OSInterrupt` `18`) & `PE_FINISH` (BP `0x45` -> `__OSInterrupt` `19`) callbacks in `GxFifoProcessor` (`gx_fifo.hpp/.cpp`) and `PE_SR` (`0xCC00100A`) W1C register handling in `WiiHardwareMmio`.
+- **Verification**:
+  - Live `fe_boot\MetroidPrimeTrilogy.exe --data C:\Projects\MPT\extracted\fe_boot --rvz "C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz" --game fe --boot-test --max-calls 500000 --timeout-ms 8000 --console` cleared Error #001 checks (`0x8D`/`0xE0`/`0xA4`), `/dev/es`, `.ctors`, `main()`, `GXInit()`, `GXWaitDrawDone()`, `/dev/fs ioctl=0x4`, and `/dev/di ioctl=0x71` (**real RVZ Partition 1 read: `DiReads=1 DiBytes=6336`**, `WgpBytes=3084`, `GxStats: CP=69 XF=48 BP=332 Draws=0 Vertices=0 XfbCopies=1 Unknown=0`, `MissingTargets=0`), entering `WPADInit()` (`/dev/usb/oh1/57e/305`) until watchdog stop at `0x804BDFE8` (`TotalCalls=452732`).
+  - Debug & Release builds clean (0 warnings, 0 errors); `DBG_EXE=False`, `REL_EXE=False`; `ctest --output-on-failure` and `mpt_tests.exe` passed `38 passed, 0 failed` (`wii_mmio_di_ioctls_and_setting_txt`, `recomp_discovers_tail_call_leaf_after_blr`, `recomp_discovers_ctor_after_mtctr_r12_bctr_and_watchdog`, `runtime_dispatcher_watchdog_pumps_vi_irq_in_spin_loop`, `gx_fifo_pe_finish_and_token_irqs`).
 
 ### Stage 3D — VI VBlank IRQ 24, `GxFifoProcessor` & Post-Retrace Boot Bring-Up
 - **Periodic VI VBlank IRQ 24 & `VI_VCOUNT` Stability (`src/runtime/`, `src/app/`)**:
@@ -123,15 +138,13 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Immediate Stage (Stage 3E — RVZ Disc/Partition `/dev/di` + `setting.txt` + `EXI` RTC Into `GXInit`)
+## 2. Next Immediate Stage (Stage 3F — `WPAD`/`PAD`, `AI`/`DSP`, & Core `GX` -> Vulkan 1.3 Frame Presentation)
 
-**Target**: Keep `rs5fe_p.dol` from falling into `OSShutdownSystem` (`0x8048D4A0`) by serving real `Metroid Prime Trilogy (USA).rvz` disc/partition/ID data on `/dev/di` and valid Wii region `setting.txt` / `EXI` RTC, then drive execution into `main()` and `GXInit` -> initial Vulkan 1.3 frame.
+**Target**: Unblock `WPADInit()` (`/dev/usb/oh1/57e/305`) so `rs5fe_p.dol` completes initialization into its active game/launcher loop, wire basic SDL3 audio (`AI`/`DSP`) + `WPAD`/`PAD` input, and render initial `GX` -> Vulkan 1.3 EFB/XFB frames in the native window to finish **Milestone 3**.
 
-1. **Stage 3E — Wire `RvzReader` + `WiiFst` Into `/dev/di` & `setting.txt` / `EXI` (`src/runtime/`, `src/app/`)**:
-   - Serve `0x12` (`DVDLowInquiry`), `0x8D`/`0x70` (`DVDLowReadDiskID` -> `R3ME01`), `0x8B` (`DVDLowOpenPartition` Partition 1 TMD/Cert/Ticket), and `0x71` (`DVDLowRead`) from `RvzReader`.
-   - Synthesize valid Wii `setting.txt` (`AREA=USA\r\nMODEL=RVL-001(USA)\r\nCODE=LU\r\n...`), recover `0x8047B3BC`, and verify `EXIGetID`/RTC replies so `OSInit` -> `DVDInit` exits into `main()`.
-2. **Stage 3F — `GxFifoProcessor` -> `mpt_vk` Initial Frame & `AI`/`WPAD` Bring-Up**:
-   - Translate `WgpBytes` (`0xCC008000` `CP`/`XF`/`BP`/primitives & `PE_COPY_EXECUTE`) into `mpt_vk` swapchain presentation alongside the F1 Visor menu.
+1. **Stage 3F — `WPAD` / `/dev/usb/oh1/57e/305` + `AI`/`DSP` + `GX` -> Vulkan 1.3 Frame (`src/runtime/`, `src/input/`, `src/gfx/`, `src/app/`)**:
+   - Unblock `WPADInit()` (`/dev/usb/oh1/57e/305` HCI / `WPAD` HLE) + SDL3 gamepad -> `WPAD`/`PAD` input bridge.
+   - Implement basic SDL3 `AI`/`DSP` audio streaming and `GX` -> Vulkan 1.3 XF/TEV/texture/XFB frame presentation.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.

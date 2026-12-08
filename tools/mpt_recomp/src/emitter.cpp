@@ -450,6 +450,9 @@ bool emit_instruction(std::ostringstream& out,
       out << "    if (disp) disp->halt_now(\"Guest infinite self-loop at 0x" << hex32_bare(addr) << "\");\n"
           << "    return;\n";
     } else if (target >= fn.entry_addr && target < fn.end_addr) {
+      if (target <= addr) {
+        out << "    if (disp && disp->poll_watchdog(" << hex32(addr) << ")) return;\n";
+      }
       out << "    goto L_" << hex32_bare(target) << ";\n";
     } else {
       call_or_dispatch(target, true);
@@ -465,6 +468,9 @@ bool emit_instruction(std::ostringstream& out,
       out << "  ";
       call_or_dispatch(target, false);
     } else if (target >= fn.entry_addr && target < fn.end_addr) {
+      if (target <= addr) {
+        out << "      if (disp && disp->poll_watchdog(" << hex32(addr) << ")) return;\n";
+      }
       out << "      goto L_" << hex32_bare(target) << ";\n";
     } else {
       out << "  ";
