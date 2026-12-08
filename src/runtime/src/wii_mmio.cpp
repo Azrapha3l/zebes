@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstring>
 
 namespace mpt::rt {
@@ -84,6 +85,7 @@ void WiiHardwareMmio::reset() {
   m_regs.clear();
   m_ios_fds.clear();
   m_nand.clear();
+  seed_nand_dirs();
   m_nand_writes = 0;
   m_next_ios_fd = 1;
   m_pending_irqs = 0;
@@ -146,9 +148,171 @@ void WiiHardwareMmio::attach(mpt::mem::GuestMemory& mem) {
   });
 }
 
+std::uint64_t WiiHardwareMmio::title_id() const {
+  std::uint32_t game = 0;
+  for (std::size_t i = 0; i < 4u && i < m_disc_header.size(); ++i) {
+    game = (game << 8) | m_disc_header[i];
+  }
+  return (std::uint64_t{0x00010000u} << 32) | game;
+}
+
+std::string WiiHardwareMmio::title_data_dir() const {
+  const std::uint64_t tid = title_id();
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "/title/%08x/%08x/data", static_cast<std::uint32_t>(tid >> 32),
+                static_cast<std::uint32_t>(tid));
+  return buf;
+}
+
+// The directories a console's NAND has before the game runs: the system areas and the installed
+// title's data directory (created by the system when the title is first launched).
+void WiiHardwareMmio::seed_nand_dirs() {
+  const std::string data = title_data_dir();
+  for (const std::string& d : {std::string("/"), std::string("/tmp"), std::string("/shared2"), std::string("/shared2/sys"),
+                              std::string("/shared2/menu"), std::string("/shared2/menu/FaceLib"), std::string("/title"),
+                              std::string("/title/00000001"), std::string("/title/00000001/00000002"),
+                              std::string("/title/00000001/00000002/data"), data.substr(0, 15), data.substr(0, 24),
+                              data}) {
+    m_nand_dirs.insert(d);
+  }
+}
+
+namespace {
+std::string nand_parent(const std::string& p) {
+  const auto slash = p.find_last_of('/');
+  return slash == 0u || slash == std::string::npos ? std::string("/") : p.substr(0, slash);
+}
+bool nand_under(const std::string& p, const std::string& dir) {
+  return p.size() > dir.size() && p.compare(0, dir.size(), dir) == 0 && (dir == "/" || p[dir.size()] == '/');
+}
+} // namespace
+
+std::int32_t WiiHardwareMmio::handle_fs_ioctlv(std::uint32_t ioctl, std::uint32_t va, std::uint32_t num_in) {
+  const std::uint32_t vec_phys = m_mem->read_u32(va + 24u);
+  const std::uint32_t num_io = m_mem->read_u32(va + 20u);
+  auto vec = [&](std::uint32_t i, std::uint32_t& len) -> std::uint32_t {
+    if (vec_phys == 0u || i >= num_in + num_io) {
+      len = 0u;
+      return 0u;
+    }
+    const std::uint32_t p = m_mem->read_u32((vec_phys | 0x80000000u) + i * 8u);
+    len = m_mem->read_u32((vec_phys | 0x80000000u) + i * 8u + 4u);
+    return p != 0u ? (p | 0x80000000u) : 0u;
+  };
+  std::uint32_t len = 0;
+  const std::uint32_t path_va = vec(0, len);
+  const std::string path = path_va != 0u ? WiiOsRuntime::read_guest_cstr(*m_mem, path_va, 64) : std::string{};
+  if (m_nand_dirs.count(path) == 0u) {
+    return -106; // FS_ENOENT
+  }
+  // Direct children (files and directories) of `path`.
+  std::vector<std::string> names;
+  std::uint64_t bytes = 0;
+  std::uint32_t inodes = 0;
+  auto visit = [&](const std::string& p, std::uint64_t size) {
+    if (!nand_under(p, path)) {
+      return;
+    }
+    ++inodes;
+    bytes += size;
+    if (nand_parent(p) == path) {
+      names.push_back(p.substr(p.find_last_of('/') + 1u));
+    }
+  };
+  for (const auto& [p, data] : m_nand) {
+    visit(p, data.size());
+  }
+  for (const auto& d : m_nand_dirs) {
+    visit(d, 0u);
+  }
+  if (ioctl == 0x4u) { // ReadDir: count only (1 in, 1 out) or names (2 in: path, max; 2 out: names, count)
+    if (num_in >= 2u) {
+      std::uint32_t max_len = 0, names_len = 0, count_len = 0;
+      const std::uint32_t max_va = vec(1, max_len);
+      const std::uint32_t names_va = vec(num_in, names_len);
+      const std::uint32_t count_va = vec(num_in + 1u, count_len);
+      const std::uint32_t max = max_va != 0u ? m_mem->read_u32(max_va) : 0u;
+      std::uint32_t n = 0, off = 0;
+      for (const auto& name : names) {
+        if (n >= max || off + name.size() + 1u > names_len) {
+          break;
+        }
+        m_mem->write_bytes(names_va + off, reinterpret_cast<const std::uint8_t*>(name.c_str()), name.size() + 1u);
+        off += static_cast<std::uint32_t>(name.size() + 1u);
+        ++n;
+      }
+      if (count_va != 0u) {
+        m_mem->write_u32(count_va, n);
+      }
+    } else {
+      std::uint32_t count_len = 0;
+      const std::uint32_t count_va = vec(num_in, count_len);
+      if (count_va != 0u) {
+        m_mem->write_u32(count_va, static_cast<std::uint32_t>(names.size()));
+      }
+    }
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS ReadDir '{}' -> {} entries", path, names.size());
+    return 0;
+  }
+  if (ioctl == 0xCu) { // GetUsage: out u32 clusters (16 KiB), u32 inodes
+    std::uint32_t l0 = 0, l1 = 0;
+    const std::uint32_t clusters_va = vec(num_in, l0);
+    const std::uint32_t inodes_va = vec(num_in + 1u, l1);
+    if (clusters_va != 0u) {
+      m_mem->write_u32(clusters_va, static_cast<std::uint32_t>((bytes + 0x3FFFu) / 0x4000u));
+    }
+    if (inodes_va != 0u) {
+      m_mem->write_u32(inodes_va, inodes);
+    }
+    return 0;
+  }
+  return 0;
+}
+
+std::int32_t WiiHardwareMmio::handle_es_ioctlv(std::uint32_t ioctl, std::uint32_t va, std::uint32_t num_in) {
+  const std::uint32_t vec_phys = m_mem->read_u32(va + 24u);
+  const std::uint32_t num_io = m_mem->read_u32(va + 20u);
+  auto vec = [&](std::uint32_t i, std::uint32_t& len) -> std::uint32_t {
+    if (vec_phys == 0u || i >= num_in + num_io) {
+      len = 0u;
+      return 0u;
+    }
+    const std::uint32_t p = m_mem->read_u32((vec_phys | 0x80000000u) + i * 8u);
+    len = m_mem->read_u32((vec_phys | 0x80000000u) + i * 8u + 4u);
+    return p != 0u ? (p | 0x80000000u) : 0u;
+  };
+  std::uint32_t len = 0;
+  if (ioctl == 0x20u) { // GetTitleID: out u64
+    const std::uint32_t out = vec(num_in, len);
+    if (out != 0u && len >= 8u) {
+      m_mem->write_u32(out, static_cast<std::uint32_t>(title_id() >> 32));
+      m_mem->write_u32(out + 4u, static_cast<std::uint32_t>(title_id()));
+    }
+    return 0;
+  }
+  if (ioctl == 0x1Du) { // GetTitleDir: in u64 title id, out char[30]
+    const std::uint32_t in = vec(0, len);
+    const std::uint32_t out = vec(num_in, len);
+    std::uint64_t tid = title_id();
+    if (in != 0u) {
+      tid = (static_cast<std::uint64_t>(m_mem->read_u32(in)) << 32) | m_mem->read_u32(in + 4u);
+    }
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "/title/%08x/%08x/data", static_cast<std::uint32_t>(tid >> 32),
+                  static_cast<std::uint32_t>(tid));
+    if (out != 0u && len >= sizeof(buf) - 2u) {
+      m_mem->write_bytes(out, reinterpret_cast<const std::uint8_t*>(buf), std::min<std::uint32_t>(len, 30u));
+    }
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ES GetTitleDir -> '{}'", buf);
+    return 0;
+  }
+  return 0; // ticket views, consumption: zero-filled outputs (no limits)
+}
+
 void WiiHardwareMmio::set_disc_backend(std::span<const std::uint8_t> disc_header,
                                        DiscReadCallback read_cb) {
   m_disc_header.assign(disc_header.begin(), disc_header.end());
+  seed_nand_dirs();
   m_disc_read_cb = std::move(read_cb);
 }
 
@@ -333,8 +497,9 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     }
     const bool is_device = path.rfind("/dev/", 0) == 0;
     const auto nand_it = is_device ? m_nand.end() : m_nand.find(path);
-    if (!is_device && nand_it == m_nand.end() && path.rfind("/tmp/", 0) == 0) {
-      // Temporary NAND files only exist once the guest creates them.
+    const bool synthesized = path == "/shared2/sys/SYSCONF" || path == "/title/00000001/00000002/data/setting.txt";
+    if (!is_device && nand_it == m_nand.end() && !synthesized) {
+      // NAND files only exist once the guest creates them (the system files above are synthesized).
       result = -106; // FS_ENOENT
       MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> FS_ENOENT (-106)", path);
       break;
@@ -576,6 +741,10 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
                       "/dev/di ioctl 0x{:X} not modelled (returns success, output untouched)", arg0);
         break;
       }
+    } else if (dev == "/dev/fs" && cmd == 7u) {
+      result = handle_fs_ioctlv(arg0, va, arg1);
+    } else if (dev == "/dev/es" && cmd == 7u) {
+      result = handle_es_ioctlv(arg0, va, arg1);
     } else if (dev == "/dev/fs" && cmd == 6u) {
       // ISFS management ioctls on the in-memory NAND.
       const std::uint32_t in_phys = arg1;
@@ -584,17 +753,55 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
         return in_va != 0u ? WiiOsRuntime::read_guest_cstr(*m_mem, in_va + off, 64) : std::string{};
       };
       result = 0;
-      if (arg0 == 0x9u) { // CreateFile: {u32 owner, u16 group, char path[64], perms...}
+      const std::uint32_t out_phys = m_mem->read_u32(va + 24u);
+      const std::uint32_t out_len = m_mem->read_u32(va + 28u);
+      const std::uint32_t out_va = out_phys != 0u ? (out_phys | 0x80000000u) : 0u;
+      if (arg0 == 0x9u || arg0 == 0x3u) { // CreateFile / CreateDir: {u32 owner, u16 group, char path[64], perms...}
         const std::string p = path_at(6u);
-        if (m_nand.count(p) != 0u) {
+        if (m_nand.count(p) != 0u || m_nand_dirs.count(p) != 0u) {
           result = -105; // FS_EEXIST
+        } else if (m_nand_dirs.count(nand_parent(p)) == 0u) {
+          result = -106; // parent directory missing
+        } else if (arg0 == 0x3u) {
+          m_nand_dirs.insert(p);
         } else {
           m_nand[p] = {};
         }
-        MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS CreateFile '{}' -> {}", p, result);
+        MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS {} '{}' -> {}", arg0 == 0x3u ? "CreateDir" : "CreateFile", p,
+                     result);
+      } else if (arg0 == 0x6u) { // GetAttr: in char path[64]; out {u32 owner, u16 group, char path[64], u8 perms[3], u8 attr}
+        const std::string p = path_at(0u);
+        if (m_nand.count(p) == 0u && m_nand_dirs.count(p) == 0u) {
+          result = -106;
+        } else if (out_va != 0u && out_len >= 0x4Au) {
+          std::vector<std::uint8_t> attr(0x4Au, 0u);
+          attr[4] = m_disc_header.size() >= 6u ? m_disc_header[4] : 0u; // group: maker code
+          attr[5] = m_disc_header.size() >= 6u ? m_disc_header[5] : 0u;
+          std::copy_n(p.begin(), std::min<std::size_t>(p.size(), 63u), attr.begin() + 6);
+          attr[0x46] = 3u; // owner: read/write
+          attr[0x47] = 3u;
+          attr[0x48] = 3u;
+          m_mem->write_bytes(out_va, attr.data(), attr.size());
+        }
+        MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS GetAttr '{}' -> {}", p, result);
+      } else if (arg0 == 0x2u) { // GetStats: out 7 u32 {block size, free, used, bad, reserved, free inodes, used inodes}
+        if (out_va != 0u && out_len >= 0x1Cu) {
+          const std::uint32_t stats[7] = {0x4000u, 0x8000u, 0x0400u, 0u, 0u, 0x4000u, 0x0100u};
+          for (std::uint32_t k = 0; k < 7u; ++k) {
+            m_mem->write_u32(out_va + k * 4u, stats[k]);
+          }
+        }
       } else if (arg0 == 0x7u) { // Delete: char path[64]
         const std::string p = path_at(0u);
-        result = m_nand.erase(p) != 0u ? 0 : -106;
+        if (m_nand.erase(p) != 0u) {
+          result = 0;
+        } else if (p != "/" && m_nand_dirs.erase(p) != 0u) {
+          std::erase_if(m_nand, [&](const auto& kv) { return nand_under(kv.first, p); });
+          std::erase_if(m_nand_dirs, [&](const std::string& d) { return nand_under(d, p); });
+          result = 0;
+        } else {
+          result = -106;
+        }
         MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS Delete '{}' -> {}", p, result);
       } else if (arg0 == 0x8u) { // Rename: char from[64], char to[64]
         const std::string from = path_at(0u);

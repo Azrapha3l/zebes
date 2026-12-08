@@ -8,9 +8,12 @@
 
 namespace mpt::gx {
 
-// CPU rasterization of a GX frame snapshot, for frame dumps and tests: vertex colors modulated by
-// the TEV stage 0 texture (when decoded; nearest sampling) with alpha blending and the PE z mode,
-// near-plane clipping, triangles/quads/strips/fans only (no further TEV stages, lines or points).
+// CPU rasterization of a GX frame snapshot, for frame dumps and tests. With captured TEV state
+// (texture decoding enabled) every TEV stage is evaluated per pixel (texture lookups with nearest
+// sampling, konst colors, swap tables, compare modes) followed by the alpha test; otherwise the
+// vertex color is modulated by the stage 0 texture. Then the PE z mode and blending. Perspective-
+// correct interpolation, near-plane clipping; triangles/quads/strips/fans only (no lines or points).
+// Lighting is not evaluated (the rasterized color is the material/vertex color).
 struct GxRasterImage {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
@@ -22,7 +25,9 @@ GxRasterImage rasterize_snapshot(const GxFrameSnapshot& snap, std::uint32_t widt
 // Rasterizes loose draw state (used for EFB -> texture copies before a frame is snapshotted).
 GxRasterImage rasterize_batches(const std::array<float, 4>& clear, const std::vector<GxVertex>& vertices,
                                 const std::vector<GxDrawBatch>& batches, const std::vector<GxTexture>& textures,
-                                std::uint32_t width, std::uint32_t height);
+                                std::uint32_t width, std::uint32_t height,
+                                const std::vector<GxTevState>* tev_states = nullptr,
+                                const std::vector<GxTexCoords>* texcoords = nullptr);
 
 // Writes a binary PPM (P6). Returns false on I/O failure.
 bool write_ppm(const std::string& path, const GxRasterImage& image);

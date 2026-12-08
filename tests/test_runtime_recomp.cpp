@@ -1,6 +1,7 @@
 #include "test_harness.hpp"
 #include "mpt/audio/audio_output.hpp"
 #include "mpt/disc/dol_image.hpp"
+#include "mpt/disc/extracted_disc.hpp"
 #include "mpt/disc/rso_image.hpp"
 #include "mpt/disc/static_module.hpp"
 #include "mpt/gx/gx_fifo.hpp"
@@ -2193,4 +2194,224 @@ MPT_TEST(gx_texture_decodes_rgb5a3_i8_and_cmpr) {
   MPT_CHECK(mpt::gx::gx_decode_texture(9u, 8u, 4u, c8.data(), tlut, 2u, 1u, rgba));
   MPT_CHECK_EQ(rgba[0], 0u);
   MPT_CHECK_EQ(rgba[1], 255u);
+}
+
+MPT_TEST(extracted_disc_maps_partition_offsets_to_files) {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / "mpt_test_extracted_disc";
+  std::error_code ec;
+  fs::remove_all(root, ec);
+  fs::create_directories(root / "sys", ec);
+  fs::create_directories(root / "files" / "dir", ec);
+  auto write = [](const fs::path& p, const std::vector<std::uint8_t>& b) {
+    std::ofstream o(p, std::ios::binary);
+    o.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+  };
+  auto be32 = [](std::vector<std::uint8_t>& b, std::size_t off, std::uint32_t v) {
+    b[off] = static_cast<std::uint8_t>(v >> 24);
+    b[off + 1] = static_cast<std::uint8_t>(v >> 16);
+    b[off + 2] = static_cast<std::uint8_t>(v >> 8);
+    b[off + 3] = static_cast<std::uint8_t>(v);
+  };
+  // boot.bin: game ID, Wii magic, DOL at 0x10000, FST at 0x20000 (offsets stored >> 2).
+  std::vector<std::uint8_t> boot(0x440, 0u);
+  std::memcpy(boot.data(), "R3ME01", 6);
+  be32(boot, 0x18, 0x5D1C9EA3u);
+  be32(boot, 0x420, 0x10000u >> 2);
+  be32(boot, 0x424, 0x20000u >> 2);
+  // FST: root dir + "dir" + "dir/a.bin" (16 bytes at 0x30000) + string table.
+  std::vector<std::uint8_t> fst(3 * 12 + 10, 0u);
+  fst[0] = 1u;
+  be32(fst, 8, 3u);       // root: entry count
+  fst[12] = 1u;           // "dir": directory, name at 0
+  be32(fst, 12 + 4, 0u);  // parent
+  be32(fst, 12 + 8, 3u);  // next index
+  be32(fst, 24, 4u);      // "a.bin": file, name at 4
+  be32(fst, 24 + 4, 0x30000u >> 2);
+  be32(fst, 24 + 8, 16u);
+  std::memcpy(&fst[36], "dir\0a.bin\0", 10);
+  be32(boot, 0x428, static_cast<std::uint32_t>(fst.size() + 3u) >> 2);
+  write(root / "sys" / "boot.bin", boot);
+  write(root / "sys" / "fst.bin", fst);
+  std::vector<std::uint8_t> file(16);
+  for (std::size_t i = 0; i < file.size(); ++i) {
+    file[i] = static_cast<std::uint8_t>(0xA0u + i);
+  }
+  write(root / "files" / "dir" / "a.bin", file);
+
+  MPT_CHECK(!mpt::disc::ExtractedDisc::is_extracted(root)); // no completion marker yet
+  std::ofstream(root / "extracted.ok") << "3 files\n";
+  MPT_CHECK(mpt::disc::ExtractedDisc::is_extracted(root));
+
+  mpt::disc::ExtractedDisc disc;
+  std::string err;
+  MPT_CHECK(disc.open(root, &err));
+  MPT_CHECK_EQ(disc.file_count(), 3u);
+  MPT_CHECK_EQ(disc.disc_header()[0], static_cast<std::uint8_t>('R'));
+  std::uint8_t buf[32];
+  // Straddles the end of a gap and the start of a.bin: gap bytes read as zero.
+  MPT_CHECK(disc.read(0x30000u - 8u, buf, 16u));
+  MPT_CHECK_EQ(buf[0], 0u);
+  MPT_CHECK_EQ(buf[8], 0xA0u);
+  MPT_CHECK_EQ(buf[15], 0xA7u);
+  MPT_CHECK(disc.read(0x18u, buf, 4u));
+  MPT_CHECK_EQ(buf[0], 0x5Du);
+  MPT_CHECK(!disc.read(0x40000u, buf, 4u)); // past the end of the partition data
+
+  MPT_CHECK(mpt::disc::extracted_file_path(root, "/../evil").empty());
+  MPT_CHECK(mpt::disc::extracted_file_path(root, "/dir/a.bin") == root / "files" / "dir" / "a.bin");
+  fs::remove_all(root, ec);
+}
+
+MPT_TEST(gx_soft_raster_evaluates_tev_stages_and_alpha_test) {
+  // Two full-screen quads: the first runs two TEV stages (PREV = K0; PREV = PREV * C0), the second
+  // would draw white but its alpha test never passes.
+  mpt::gx::GxFrameSnapshot snap{};
+  snap.width = 8u;
+  snap.height = 8u;
+  snap.clear_color = {0.0f, 0.0f, 1.0f, 1.0f};
+  const float corners[4][2] = {{-1.0f, -1.0f}, {1.0f, -1.0f}, {1.0f, 1.0f}, {-1.0f, 1.0f}};
+  for (int q = 0; q < 2; ++q) {
+    for (const auto& c : corners) {
+      mpt::gx::GxVertex v{};
+      v.pos = {c[0], c[1], 0.5f};
+      v.color = {1.0f, 1.0f, 1.0f, 1.0f};
+      snap.vertices.push_back(v);
+      snap.texcoords.push_back({});
+    }
+  }
+  std::array<float, 16> identity{};
+  identity[0] = identity[5] = identity[10] = identity[15] = 1.0f;
+  constexpr std::uint32_t kClamp = 1u << 19;
+  mpt::gx::GxTevState tev{};
+  tev.num_stages = 2u;
+  tev.color_env[0] = 14u | (15u << 4) | (15u << 8) | (15u << 12) | kClamp; // d = KONST
+  tev.alpha_env[0] = (6u << 4) | (7u << 7) | (7u << 10) | (7u << 13) | kClamp;
+  tev.color_env[1] = 15u | (2u << 4) | (0u << 8) | (15u << 12) | kClamp; // CPREV * C0
+  tev.alpha_env[1] = (0u << 4) | (7u << 7) | (7u << 10) | (7u << 13) | kClamp;
+  tev.ksel[0] = 4u | (0x0Cu << 4); // identity swap (R, G) + stage 0 konst color K0
+  tev.ksel[1] = 14u;               // identity swap (B, A)
+  tev.konst[0] = {1.0f, 0.5f, 0.0f, 1.0f};
+  tev.regs[1] = {0.5f, 1.0f, 1.0f, 1.0f};
+  tev.alpha_compare = (7u << 16) | (7u << 19); // ALWAYS && ALWAYS
+  snap.tev_states.push_back(tev);
+  mpt::gx::GxTevState reject{};
+  reject.color_env[0] = 12u | (15u << 4) | (15u << 8) | (15u << 12) | kClamp; // ONE
+  reject.ksel[0] = 4u;
+  reject.ksel[1] = 14u;
+  reject.alpha_compare = 0u; // NEVER
+  snap.tev_states.push_back(reject);
+  for (std::int32_t b = 0; b < 2; ++b) {
+    mpt::gx::GxDrawBatch batch{};
+    batch.primitive = 0x80u;
+    batch.first_vertex = static_cast<std::uint32_t>(b) * 4u;
+    batch.vertex_count = 4u;
+    batch.mvp = identity;
+    batch.tev = b;
+    snap.batches.push_back(batch);
+  }
+  const auto img = mpt::gx::rasterize_snapshot(snap);
+  const std::size_t c = (4u * 8u + 4u) * 3u;
+  MPT_CHECK_EQ(img.rgb[c + 0u], 128u);
+  MPT_CHECK_EQ(img.rgb[c + 1u], 128u);
+  MPT_CHECK_EQ(img.rgb[c + 2u], 0u);
+}
+
+MPT_TEST(wii_mmio_nand_directories_and_es_title_dir) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+  std::array<std::uint8_t, 0x20> hdr{};
+  hdr[0] = 'R'; hdr[1] = '3'; hdr[2] = 'M'; hdr[3] = 'E'; hdr[4] = '0'; hdr[5] = '1';
+  mmio.set_disc_backend(hdr, [](std::uint64_t, std::uint8_t*, std::uint32_t) { return false; });
+  MPT_CHECK(mmio.title_data_dir() == "/title/00010000/52334d45/data");
+  MPT_CHECK(mmio.nand_dir_exists("/title/00010000/52334d45/data"));
+
+  const std::uint32_t req_phys = 0x133E0000u, req_va = req_phys | 0x80000000u;
+  const std::uint32_t path_phys = 0x133E0100u, path_va = path_phys | 0x80000000u;
+  const std::uint32_t in_phys = 0x133E0200u, in_va = in_phys | 0x80000000u;
+  const std::uint32_t out_phys = 0x133E0400u, out_va = out_phys | 0x80000000u;
+  const std::uint32_t vec_phys = 0x133E0600u, vec_va = vec_phys | 0x80000000u;
+  auto submit = [&]() {
+    mem.write_u32(0xCD000000u, req_phys);
+    mem.write_u32(0xCD000004u, 0x01u);
+    return static_cast<std::int32_t>(mem.read_u32(req_va + 4u));
+  };
+  auto open = [&](const char* p) {
+    mem.write_bytes(path_va, p, std::strlen(p) + 1u);
+    mem.write_u32(req_va + 0u, 1u);
+    mem.write_u32(req_va + 12u, path_phys);
+    return submit();
+  };
+  const std::int32_t fs = open("/dev/fs");
+  const std::int32_t es = open("/dev/es");
+  MPT_CHECK(fs >= 1);
+  MPT_CHECK(es >= 1);
+  // Unknown NAND files do not exist until created.
+  MPT_CHECK_EQ(open("/shared2/menu/FaceLib/RFL_DB.dat"), -106);
+
+  // ES GetTitleDir (ioctlv 0x1D): in u64 title id, out char[30].
+  mem.write_u32(in_va + 0u, 0x00010000u);
+  mem.write_u32(in_va + 4u, 0x52334D45u);
+  mem.write_u32(vec_va + 0u, in_phys);
+  mem.write_u32(vec_va + 4u, 8u);
+  mem.write_u32(vec_va + 8u, out_phys);
+  mem.write_u32(vec_va + 12u, 30u);
+  mem.write_u32(req_va + 0u, 7u);
+  mem.write_u32(req_va + 8u, static_cast<std::uint32_t>(es));
+  mem.write_u32(req_va + 12u, 0x1Du);
+  mem.write_u32(req_va + 16u, 1u);
+  mem.write_u32(req_va + 20u, 1u);
+  mem.write_u32(req_va + 24u, vec_phys);
+  MPT_CHECK_EQ(submit(), 0);
+  char dir[30] = {};
+  for (std::uint32_t i = 0; i < 29u; ++i) {
+    dir[i] = static_cast<char>(mem.read_u8(out_va + i));
+  }
+  MPT_CHECK(std::string(dir) == "/title/00010000/52334d45/data");
+
+  auto fs_ioctl = [&](std::uint32_t op, std::uint32_t out_len) {
+    mem.write_u32(req_va + 0u, 6u);
+    mem.write_u32(req_va + 8u, static_cast<std::uint32_t>(fs));
+    mem.write_u32(req_va + 12u, op);
+    mem.write_u32(req_va + 16u, in_phys);
+    mem.write_u32(req_va + 20u, 0x4Cu);
+    mem.write_u32(req_va + 24u, out_phys);
+    mem.write_u32(req_va + 28u, out_len);
+    return submit();
+  };
+  auto set_path = [&](std::uint32_t off, const char* p) { mem.write_bytes(in_va + off, p, std::strlen(p) + 1u); };
+  // GetAttr: missing file -> ENOENT; CreateFile, then GetAttr succeeds and echoes the path.
+  set_path(0u, "/title/00010000/52334d45/data/save.bin");
+  MPT_CHECK_EQ(fs_ioctl(0x6u, 0x4Au), -106);
+  set_path(6u, "/title/00010000/52334d45/data/save.bin");
+  MPT_CHECK_EQ(fs_ioctl(0x9u, 0u), 0);
+  set_path(0u, "/title/00010000/52334d45/data/save.bin");
+  MPT_CHECK_EQ(fs_ioctl(0x6u, 0x4Au), 0);
+  MPT_CHECK_EQ(mem.read_u8(out_va + 6u), static_cast<std::uint8_t>('/'));
+  // CreateDir under a missing parent fails; under an existing one it succeeds.
+  set_path(6u, "/nope/dir");
+  MPT_CHECK_EQ(fs_ioctl(0x3u, 0u), -106);
+  set_path(6u, "/title/00010000/52334d45/data/sub");
+  MPT_CHECK_EQ(fs_ioctl(0x3u, 0u), 0);
+
+  // ReadDir count (ioctlv 0x4, 1 in / 1 out): save.bin + sub.
+  set_path(0u, "/title/00010000/52334d45/data");
+  mem.write_u32(vec_va + 0u, in_phys);
+  mem.write_u32(vec_va + 4u, 64u);
+  mem.write_u32(vec_va + 8u, out_phys);
+  mem.write_u32(vec_va + 12u, 4u);
+  mem.write_u32(req_va + 0u, 7u);
+  mem.write_u32(req_va + 8u, static_cast<std::uint32_t>(fs));
+  mem.write_u32(req_va + 12u, 0x4u);
+  mem.write_u32(req_va + 16u, 1u);
+  mem.write_u32(req_va + 20u, 1u);
+  mem.write_u32(req_va + 24u, vec_phys);
+  MPT_CHECK_EQ(submit(), 0);
+  MPT_CHECK_EQ(mem.read_u32(out_va), 2u);
+
+  // Deleting the directory removes what is under it.
+  set_path(0u, "/title/00010000/52334d45/data/sub");
+  MPT_CHECK_EQ(fs_ioctl(0x7u, 0u), 0);
+  MPT_CHECK(!mmio.nand_dir_exists("/title/00010000/52334d45/data/sub"));
 }

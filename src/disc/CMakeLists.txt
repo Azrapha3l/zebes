@@ -3,6 +3,7 @@ add_library(mpt_disc STATIC
   src/lfg.cpp
   src/rvz_reader.cpp
   src/wii_fst.cpp
+  src/extracted_disc.cpp
   src/dol_image.cpp
   src/rel_image.cpp
   src/rso_image.cpp

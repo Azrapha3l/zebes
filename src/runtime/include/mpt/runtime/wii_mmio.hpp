@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,6 +68,10 @@ public:
     const auto it = m_nand.find(path);
     return it != m_nand.end() ? &it->second : nullptr;
   }
+  bool nand_dir_exists(const std::string& path) const { return m_nand_dirs.count(path) != 0u; }
+  // Title id of the running game (0x00010000 << 32 | disc game id) and its NAND data directory.
+  std::uint64_t title_id() const;
+  std::string title_data_dir() const;
   const AxHleStats& ax_stats() const noexcept { return m_ax.stats(); }
 
   std::uint32_t read_register(std::uint32_t addr, std::uint32_t size);
@@ -84,13 +89,17 @@ private:
   void raise_dsp_mail_int(bool raise_dspint);
   void advance_cpu_fifo(std::uint32_t bytes);
   void check_cp_breakpoint();
+  std::int32_t handle_fs_ioctlv(std::uint32_t ioctl, std::uint32_t va, std::uint32_t num_in);
+  std::int32_t handle_es_ioctlv(std::uint32_t ioctl, std::uint32_t va, std::uint32_t num_in);
 
   mpt::mem::GuestMemory* m_mem = nullptr;
   std::unordered_map<std::uint32_t, std::uint32_t> m_regs;
   std::unordered_map<std::int32_t, VirtualFile> m_ios_fds;
   // In-memory NAND: files written or created by the guest during this session (path -> contents).
   std::map<std::string, std::vector<std::uint8_t>> m_nand;
+  std::set<std::string> m_nand_dirs;
   std::uint64_t m_nand_writes = 0;
+  void seed_nand_dirs();
   std::int32_t m_next_ios_fd = 1;
   std::uint32_t m_pending_irqs = 0;
   WgpWriteCallback m_wgp_cb;

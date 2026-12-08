@@ -25,6 +25,25 @@ struct GxTexture {
   std::vector<std::uint8_t> rgba;
 };
 
+// TEV (texture environment) state of a draw, captured when texture decoding is enabled.
+struct GxTevState {
+  std::uint32_t num_stages = 1;
+  std::array<std::uint32_t, 16> color_env{}; // BP 0xC0 + 2s
+  std::array<std::uint32_t, 16> alpha_env{}; // BP 0xC1 + 2s
+  std::array<std::uint32_t, 8> order{};      // BP 0x28..0x2F (two stages each)
+  std::array<std::uint32_t, 8> ksel{};       // BP 0xF6..0xFD (konst selection + swap tables)
+  std::array<std::array<float, 4>, 4> regs{};  // PREV, C0, C1, C2 (RGBA)
+  std::array<std::array<float, 4>, 4> konst{}; // K0..K3 (RGBA)
+  std::uint32_t alpha_compare = 0;            // BP 0xF3
+  std::array<std::int32_t, 8> texture{-1, -1, -1, -1, -1, -1, -1, -1}; // per texture map
+  std::array<std::uint8_t, 8> wrap_s{};
+  std::array<std::uint8_t, 8> wrap_t{};
+  bool operator==(const GxTevState&) const = default;
+};
+
+// Eight texgen outputs (s, t pairs) per vertex.
+using GxTexCoords = std::array<float, 16>;
+
 struct GxDrawBatch {
   std::uint8_t primitive = 0;
   std::uint32_t first_vertex = 0;
@@ -48,6 +67,7 @@ struct GxDrawBatch {
   std::uint8_t blend_src = 4; // GX_BL_SRCALPHA
   std::uint8_t blend_dst = 5; // GX_BL_INVSRCALPHA
   std::int32_t texture = -1;
+  std::int32_t tev = -1; // index into GxFrameSnapshot::tev_states (texture decoding only)
   std::uint8_t wrap_s = 0;
   std::uint8_t wrap_t = 0;
 };
@@ -57,6 +77,8 @@ struct GxFrameSnapshot {
   std::vector<GxVertex> vertices;
   std::vector<GxDrawBatch> batches;
   std::vector<GxTexture> textures;
+  std::vector<GxTevState> tev_states;
+  std::vector<GxTexCoords> texcoords; // parallel to `vertices` (texture decoding only)
   std::uint64_t frame_index = 0;
   // Size of the EFB rectangle copied to the XFB (BP 0x4A).
   std::uint32_t width = 640;
@@ -123,7 +145,9 @@ private:
     std::uint32_t nrm_indices = 1;          // NBT3 normals carry three indices
     std::uint32_t pos_cnt = 3, pos_type = 4, pos_frac = 0;
     std::uint32_t clr0_type = 5;
-    std::uint32_t tex0_cnt = 2, tex0_type = 4, tex0_frac = 0;
+    std::array<std::uint32_t, 8> tex_cnt{};
+    std::array<std::uint32_t, 8> tex_type{};
+    std::array<std::uint32_t, 8> tex_frac{};
   };
 
   void try_consume();
@@ -134,7 +158,9 @@ private:
   void handle_indexed_load(std::uint8_t op, std::uint16_t index, std::uint16_t addr_len);
   void call_display_list(std::uint32_t addr, std::uint32_t size, int depth);
   VtxLayout layout(std::uint8_t vat_idx) const noexcept;
-  GxVertex decode_vertex(const VtxLayout& lay, const std::uint8_t* ptr);
+  GxVertex decode_vertex(const VtxLayout& lay, const std::uint8_t* ptr, GxTexCoords* texcoords);
+  std::int32_t texmap_texture(std::uint32_t map, std::uint8_t& wrap_s, std::uint8_t& wrap_t);
+  std::int32_t capture_tev();
   bool fetch_attr(std::uint32_t array, std::uint32_t index, std::uint8_t* dst, std::uint32_t size);
   std::array<float, 16> efb_mvp() const noexcept;
   float xf_float(std::uint16_t addr) const noexcept;
@@ -157,6 +183,10 @@ private:
   MemoryReadFn m_mem_read;
   bool m_decode_textures = false;
   std::vector<GxTexture> m_pending_textures;
+  std::vector<GxTevState> m_pending_tev;
+  std::vector<GxTexCoords> m_pending_texcoords;
+  std::array<std::array<float, 4>, 4> m_tev_regs{};
+  std::array<std::array<float, 4>, 4> m_tev_konst{};
   struct TexKey {
     std::uint32_t addr, image0, tlut, tlut_gen;
   };

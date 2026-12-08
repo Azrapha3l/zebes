@@ -6,6 +6,7 @@
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/disc/dol_image.hpp"
 #include "mpt/disc/static_module.hpp"
+#include "mpt/disc/extracted_disc.hpp"
 #include "mpt/disc/rvz_reader.hpp"
 #include "mpt/gx/gx_fifo.hpp"
 #include "mpt/gx/gx_soft_raster.hpp"
@@ -37,6 +38,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <thread>
@@ -78,6 +80,8 @@ struct CliOptions {
   std::uint32_t profile_lo = 0;                                      // --profile-range lo:hi
   std::uint16_t wpad_hold = 0;                                       // --wpad-hold <hex buttons>
   bool wpad_pulse = false;                                           // --wpad-pulse <hex buttons>
+  bool wpad_ir = false;                                              // --wpad-ir <x>,<y> (pointer, [-1, 1], +y = up)
+  float wpad_ir_x = 0.0f, wpad_ir_y = 0.0f;
   std::uint32_t profile_hi = 0;
   std::filesystem::path dump_frames_dir; // --dump-frames <dir>: software-rasterized PPMs of XFB copies
   std::uint64_t dump_every = 60;         // --dump-every <n>: dump every n-th XFB copy
@@ -108,6 +112,11 @@ CliOptions parse_cli(int argc, char** argv) {
     } else if (std::strcmp(argv[i], "--wpad-pulse") == 0 && i + 1 < argc) {
       opts.wpad_hold = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 16));
       opts.wpad_pulse = true;
+    } else if (std::strcmp(argv[i], "--wpad-ir") == 0 && i + 1 < argc) {
+      char* end = nullptr;
+      opts.wpad_ir_x = std::strtof(argv[++i], &end);
+      opts.wpad_ir_y = (end && *end == ',') ? std::strtof(end + 1, nullptr) : 0.0f;
+      opts.wpad_ir = true;
     } else if (std::strcmp(argv[i], "--wpad-hold") == 0 && i + 1 < argc) {
       opts.wpad_hold = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 16));
     } else if (std::strcmp(argv[i], "--profile-range") == 0 && i + 1 < argc) {
@@ -370,44 +379,71 @@ int main(int argc, char** argv) {
 
   os_runtime.init_boot_memory(mem, "R3ME01", mem1_arena_lo);
 
+  // The disc: the game partition extracted next to the executable (`<data>/game`, written by
+  // `mpt-build files`). Reading the original image directly is only a fallback for older installs.
+  mpt::disc::ExtractedDisc extracted_disc;
   mpt::disc::RvzReader rvz;
-  const std::filesystem::path rvz_path = resolve_rvz_path(cli, data_dir);
-  if (!rvz_path.empty()) {
+  std::function<bool(std::uint64_t, std::uint8_t*, std::uint32_t)> disc_read;
+  std::vector<std::uint8_t> disc_header;
+  std::string disc_source = "none";
+  const std::filesystem::path game_root = data_dir / "game";
+  if (mpt::disc::ExtractedDisc::is_extracted(game_root)) {
+    std::string derr;
+    if (extracted_disc.open(game_root, &derr)) {
+      disc_read = [&extracted_disc](std::uint64_t offset, std::uint8_t* dst, std::uint32_t size) {
+        return extracted_disc.read(offset, dst, size);
+      };
+      const auto hdr = extracted_disc.disc_header();
+      disc_header.assign(hdr.begin(), hdr.end());
+      disc_source = "extracted";
+      MPT_LOG_INFO(mpt::diag::LogCategory::Disc, "Disc: extracted game files in '{}' ({} files)",
+                   game_root.string(), extracted_disc.file_count());
+    } else {
+      MPT_LOG_ERROR(mpt::diag::LogCategory::Disc, "Extracted disc in '{}' is unusable: {}", game_root.string(), derr);
+    }
+  }
+  if (!disc_read) {
+    const std::filesystem::path rvz_path = resolve_rvz_path(cli, data_dir);
     std::string rvz_err;
-    if (rvz.open(rvz_path, &rvz_err) && rvz.metadata().partitions.size() > 1) {
-      std::array<std::uint8_t, 0x440> boot_hdr{};
-      if (rvz.read_partition_data(1, 0, boot_hdr.data(), boot_hdr.size(), &rvz_err)) {
-        const std::uint64_t fst_offset =
-            static_cast<std::uint64_t>(mpt::mem::read_be32(boot_hdr.data() + 0x424)) << 2;
-        const std::uint32_t fst_size = mpt::mem::read_be32(boot_hdr.data() + 0x428) << 2;
-        if (fst_size >= 12u && fst_size <= 8u * 1024u * 1024u) {
-          std::vector<std::uint8_t> fst_bytes(fst_size);
-          if (rvz.read_partition_data(1, fst_offset, fst_bytes.data(), fst_bytes.size(), &rvz_err)) {
-            const std::uint32_t fst_va = (0x817FE000u - fst_size) & ~31u;
-            mem.write_bytes(fst_va, fst_bytes.data(), fst_bytes.size());
-            mem.write_u32(0x80000034u, fst_va);
-            mem.write_u32(0x80003110u, fst_va);
-            mem.write_u32(0x80000038u, fst_va);
-            mem.write_u32(0x8000003Cu, fst_size);
-            MPT_LOG_INFO(mpt::diag::LogCategory::Disc,
-                         "Loaded Wii FST from '{}' into 0x{:08X} ({} bytes, disc_off=0x{:X})",
-                         rvz_path.filename().string(), fst_va, fst_size, fst_offset);
-          } else {
-            MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
-                         "Failed reading Wii FST from '{}': {}", rvz_path.string(), rvz_err);
-          }
+    if (!rvz_path.empty() && rvz.open(rvz_path, &rvz_err) && rvz.metadata().partitions.size() > 1) {
+      disc_read = [&rvz](std::uint64_t offset, std::uint8_t* dst, std::uint32_t size) {
+        std::string err;
+        return rvz.read_partition_data(1, offset, dst, size, &err);
+      };
+      disc_header.assign(rvz.metadata().disc_header.begin(), rvz.metadata().disc_header.end());
+      disc_source = "image";
+      MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
+                   "Disc: no extracted game files in '{}'; reading '{}' directly (run `mpt-build files` to extract)",
+                   game_root.string(), rvz_path.string());
+    } else if (!rvz_path.empty()) {
+      MPT_LOG_WARN(mpt::diag::LogCategory::Disc, "Failed opening disc image '{}': {}", rvz_path.string(), rvz_err);
+    } else {
+      MPT_LOG_WARN(mpt::diag::LogCategory::Disc, "Disc: no extracted game files in '{}'", game_root.string());
+    }
+  }
+  if (disc_read) {
+    // The apploader leaves the FST at the top of MEM1 and publishes it in the boot globals.
+    std::array<std::uint8_t, 0x440> boot_hdr{};
+    if (disc_read(0, boot_hdr.data(), static_cast<std::uint32_t>(boot_hdr.size()))) {
+      const std::uint64_t fst_offset = static_cast<std::uint64_t>(mpt::mem::read_be32(boot_hdr.data() + 0x424)) << 2;
+      const std::uint32_t fst_size = mpt::mem::read_be32(boot_hdr.data() + 0x428) << 2;
+      if (fst_size >= 12u && fst_size <= 8u * 1024u * 1024u) {
+        std::vector<std::uint8_t> fst_bytes(fst_size);
+        if (disc_read(fst_offset, fst_bytes.data(), fst_size)) {
+          const std::uint32_t fst_va = (0x817FE000u - fst_size) & ~31u;
+          mem.write_bytes(fst_va, fst_bytes.data(), fst_bytes.size());
+          mem.write_u32(0x80000034u, fst_va);
+          mem.write_u32(0x80003110u, fst_va);
+          mem.write_u32(0x80000038u, fst_va);
+          mem.write_u32(0x8000003Cu, fst_size);
+          MPT_LOG_INFO(mpt::diag::LogCategory::Disc, "Loaded Wii FST into 0x{:08X} ({} bytes, disc_off=0x{:X})",
+                       fst_va, fst_size, fst_offset);
+        } else {
+          MPT_LOG_WARN(mpt::diag::LogCategory::Disc, "Failed reading the Wii FST (disc_off=0x{:X})", fst_offset);
         }
       }
-      mmio.set_disc_backend(
-          rvz.metadata().disc_header,
-          [&rvz](std::uint64_t offset, std::uint8_t* dst, std::uint32_t size) {
-            std::string err;
-            return rvz.read_partition_data(1, offset, dst, size, &err);
-          });
-    } else {
-      MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
-                   "Failed opening RVZ '{}': {}", rvz_path.string(), rvz_err);
     }
+    mmio.set_disc_backend(disc_header, disc_read);
   }
 
   mpt::app::LoadedGameModule game_mod;
@@ -445,6 +481,15 @@ int main(int argc, char** argv) {
     dispatcher.set_trace_enabled(cli.trace_calls);
     dispatcher.set_profile_range(cli.profile_lo, cli.profile_hi);
     mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold, cli.wpad_pulse);
+    if (cli.wpad_ir) {
+      mpt::rt::WpadHle pointer;
+      mpt::rt::WpadKeyboardMouse km{};
+      km.pointer_valid = true;
+      km.pointer_x = cli.wpad_ir_x;
+      km.pointer_y = cli.wpad_ir_y;
+      pointer.apply_keyboard_mouse(km);
+      mpt::rt::SdkHleManager::publish_wpad_input(pointer);
+    }
     start_guest_clock(cli.realtime);
     if (!cli.dump_frames_dir.empty() || cli.max_frames > 0u) {
       gx_fifo.set_xfb_copy_callback([&cli, &dispatcher, &dump_frame](const mpt::gx::GxFrameSnapshot& snap) {
@@ -534,6 +579,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(frames_dumped.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gstats.textures_decoded),
                 static_cast<unsigned long long>(gstats.tlut_loads));
+    std::printf("Disc: Source=%s Files=%zu\n", disc_source.c_str(), extracted_disc.file_count());
     std::printf("Nand: Files=%zu Writes=%llu\n", mmio.nand_file_count(),
                 static_cast<unsigned long long>(mmio.nand_writes()));
     std::printf("GuestThreads: Started=%llu Switches=%llu DspTasks=%llu\n",

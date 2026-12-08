@@ -2,6 +2,7 @@
 
 #include "mpt/disc/game_identifier.hpp"
 #include "mpt/disc/rvz_reader.hpp"
+#include "mpt/disc/extracted_disc.hpp"
 #include "mpt/disc/wii_fst.hpp"
 #include "mpt/platform/platform.hpp"
 
@@ -182,6 +183,12 @@ std::vector<std::string> find_cxx_driver() {
 #endif
 }
 
+// The game partition is extracted next to the game executable (`<data>/game/sys`, `<data>/game/files`);
+// the runtime reads the disc from there instead of the original image.
+std::filesystem::path disc_root(const std::filesystem::path& data_dir) {
+  return data_dir / "game";
+}
+
 std::string make_import_record(const std::filesystem::path& source_path, std::string_view target) {
   return file_stamp_string(source_path, target) + "|" + MPT_GAMELIB_ID;
 }
@@ -252,7 +259,9 @@ int cmd_check(const std::filesystem::path& data_dir,
   } else {
     const std::string recorded = read_text_file(import_txt);
     const std::string expected = make_import_record(source_path, target);
-    if (recorded == expected) {
+    if (recorded == expected && !mpt::disc::ExtractedDisc::is_extracted(disc_root(data_dir))) {
+      mpt::proto::emit_extracted("incomplete", "Game disc files not extracted yet.");
+    } else if (recorded == expected) {
       mpt::proto::emit_extracted("current", "Extracted game files match the selected source.");
     } else if (recorded.empty()) {
       mpt::proto::emit_extracted("incomplete", "Extraction metadata missing.");
@@ -293,6 +302,9 @@ int cmd_files(const std::filesystem::path& data_dir,
         up_to_date = false; // older imports did not extract the static module's `selfile.sel`
         break;
       }
+    }
+    if (!mpt::disc::ExtractedDisc::is_extracted(disc_root(data_dir))) {
+      up_to_date = false; // older imports did not extract the whole disc
     }
   }
   if (up_to_date) {
@@ -366,14 +378,33 @@ int cmd_files(const std::filesystem::path& data_dir,
     ++done_items;
   }
 
+  // The whole game partition, for the runtime's disc reads (resumes an interrupted extraction).
+  const double code_share = 0.05;
+  mpt::disc::ExtractProgress last{};
+  const bool disc_ok = mpt::disc::extract_disc_partition(
+      reader, part_idx, disc_root(data_dir),
+      [&](const mpt::disc::ExtractProgress& p) {
+        last = p;
+        const double frac = p.bytes_total != 0u ? static_cast<double>(p.bytes_done) / static_cast<double>(p.bytes_total)
+                                                : 1.0;
+        mpt::proto::emit_progress(code_share + (1.0 - code_share) * frac, "Extracting game/" + p.current);
+      },
+      &err);
+  if (!disc_ok) {
+    mpt::proto::emit_error("Disc extraction failed: " + err);
+    return 1;
+  }
+
   if (!write_text_file(import_txt, expected_record, &err)) {
     mpt::proto::emit_error("Failed to write import.txt: " + err);
     return 1;
   }
 
   mpt::proto::emit_progress(1.0, "Extraction complete");
-  mpt::proto::emit_info("Extracted " + std::to_string(targets.size()) + " DOL(s) and " +
-                        std::to_string(rsos.size()) + " RSO module(s)");
+  mpt::proto::emit_info("Extracted " + std::to_string(targets.size()) + " DOL(s), " +
+                        std::to_string(rsos.size()) + " RSO module(s) and " + std::to_string(last.files_total) +
+                        " disc files (" + std::to_string(last.bytes_total >> 20) + " MiB) into " +
+                        disc_root(data_dir).string());
   mpt::proto::emit_done();
   return 0;
 }
