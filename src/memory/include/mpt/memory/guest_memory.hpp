@@ -69,17 +69,27 @@ public:
   void write_f32(std::uint32_t addr, float value) noexcept;
   void write_f64(std::uint32_t addr, double value) noexcept;
 
+  // Diagnostic hook invoked on every unmapped (non-RAM, non-MMIO) guest access.
+  using UnmappedAccessHook = std::function<void(std::uint32_t addr, bool is_write)>;
+  void set_unmapped_access_hook(UnmappedAccessHook hook) { m_unmapped_hook = std::move(hook); }
+
   std::span<std::uint8_t> mem1() noexcept { return m_mem1; }
   std::span<std::uint8_t> mem2() noexcept { return m_mem2; }
   std::span<std::uint8_t> locked_cache() noexcept { return m_locked_cache; }
 
 private:
   const MmioHandler* find_mmio(std::uint32_t addr) const noexcept;
+  void notify_unmapped(std::uint32_t addr, bool is_write) const noexcept {
+    if (m_unmapped_hook) {
+      m_unmapped_hook(addr, is_write);
+    }
+  }
 
   std::vector<std::uint8_t> m_mem1;
   std::vector<std::uint8_t> m_mem2;
   std::vector<std::uint8_t> m_locked_cache;
   std::vector<MmioHandler> m_mmio_handlers;
+  UnmappedAccessHook m_unmapped_hook;
 };
 
 } // namespace mpt::mem

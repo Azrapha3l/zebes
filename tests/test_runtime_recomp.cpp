@@ -8,6 +8,7 @@
 #include "mpt/recomp/emitter.hpp"
 #include "mpt/recomp/ppc_decode.hpp"
 #include "mpt/runtime/dispatch.hpp"
+#include "mpt/runtime/guest_threads.hpp"
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 #include "mpt/runtime/ppc_helpers.hpp"
@@ -357,8 +358,8 @@ MPT_TEST(wii_hardware_mmio_registers_and_wgp) {
 
   mem.write_u32(0xCC005020u, 0x20u);
   MPT_CHECK_EQ(mem.read_u32(0xCC005004u), 0x8071FEEDu);
-  mem.write_u16(0xCC005000u, 0u);
-  MPT_CHECK_EQ(mem.read_u32(0xCC005004u), 0u);
+  // The 32-bit read above consumed the mail: the DSP->CPU valid bit (31) is now clear.
+  MPT_CHECK_EQ(mem.read_u32(0xCC005004u) & 0x80000000u, 0u);
 
   mem.write_u64(0xCC008000u, 0x1122334455667788ull);
   MPT_CHECK_EQ(wgp_writes.size(), 2u);
@@ -1254,4 +1255,162 @@ MPT_TEST(gx_fifo_decodes_vertices_clear_color_and_xfb_snapshot) {
   MPT_CHECK_NEAR(last_snap.vertices[0].color[0], 1.0f, 0.002f);
   MPT_CHECK_NEAR(last_snap.vertices[1].color[1], 1.0f, 0.002f);
   MPT_CHECK_NEAR(last_snap.vertices[2].color[2], 1.0f, 0.002f);
+}
+
+MPT_TEST(wii_mmio_ai_scnt_and_dsp_mailbox_task_boot) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+
+  // AI (Hollywood mirror 0xCD006C00): AI_SCNT only advances while AI_CR.PSTAT is set.
+  const std::uint32_t scnt0 = mem.read_u32(0xCD006C08u);
+  MPT_CHECK_EQ(mem.read_u32(0xCD006C08u), scnt0);
+  mem.write_u32(0xCD006C00u, 0x00000001u); // PSTAT
+  const std::uint32_t a = mem.read_u32(0xCD006C08u);
+  const std::uint32_t b = mem.read_u32(0xCC006C08u); // Flipper alias shares the register file
+  MPT_CHECK(b != a);
+  mem.write_u32(0xCD006C00u, 0x00000021u); // PSTAT | SCRESET
+  MPT_CHECK_EQ(mem.read_u32(0xCC006C00u) & 0x20u, 0u); // SCRESET self-clears
+  MPT_CHECK(mem.read_u32(0xCD006C08u) <= 1u);
+
+  // DSP: releasing HALT (DSPInit) makes the IROM post 0x8071FEED in the DSP->CPU mailbox.
+  MPT_CHECK((mem.read_u16(0xCC00500Au) & 0x0004u) != 0u);
+  mem.write_u16(0xCC00500Au, static_cast<std::uint16_t>((mem.read_u16(0xCC00500Au) & ~0x00ACu) |
+                                                        0x0100u)); // clear HALT, DSPINTMSK
+  MPT_CHECK_EQ(mem.read_u16(0xCC005004u), 0x8071u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC005006u), 0xFEEDu); // low-half read consumes the mail
+  MPT_CHECK_EQ(mem.read_u16(0xCC005004u) & 0x8000u, 0u);
+
+  // __DSP_boot_task: 0x80F3D001 followed by the init vector boots the task -> DSP_INIT + DSPINT.
+  auto send_mail = [&](std::uint32_t mail) {
+    mem.write_u16(0xCC005000u, static_cast<std::uint16_t>(mail >> 16));
+    mem.write_u16(0xCC005002u, static_cast<std::uint16_t>(mail & 0xFFFFu));
+    MPT_CHECK_EQ(mem.read_u16(0xCC005000u) & 0x8000u, 0u); // HLE DSP consumes instantly
+  };
+  send_mail(0x80F3A001u);
+  send_mail(0x00001234u);
+  MPT_CHECK_EQ(mmio.dsp_tasks_booted(), 0u);
+  send_mail(0x80F3D001u);
+  send_mail(0x00000010u);
+  MPT_CHECK_EQ(mmio.dsp_tasks_booted(), 1u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC005004u), 0xDCD1u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC005006u), 0x0000u);
+  MPT_CHECK((mem.read_u16(0xCC00500Au) & 0x0080u) != 0u); // DSPINT pending
+  mem.write_u16(0xCC00500Au, static_cast<std::uint16_t>(mem.read_u16(0xCC00500Au) | 0x0080u));
+  MPT_CHECK_EQ(mem.read_u16(0xCC00500Au) & 0x0080u, 0u); // write-1-to-clear
+}
+
+MPT_TEST(sdk_hle_wud_get_status_and_os_panic_discovery) {
+  mpt::mem::GuestMemory mem;
+  // WUDInit anchor ("BTA_Init() is started\n" xref + 2 bl) as in the BTE_Init test.
+  const char bta_str[] = "BTA_Init() is started\n";
+  mem.write_bytes(0x80007000u, bta_str, sizeof(bta_str));
+  mem.write_u32(0x80006000u, 0x4E800020u);
+  mem.write_u32(0x80006020u, 0x9421FFF0u);
+  mem.write_u32(0x80006024u, 0x3C608000u);
+  mem.write_u32(0x80006028u, 0x38637000u);
+  mem.write_u32(0x8000602Cu, 0x4BFFFFD5u);
+  mem.write_u32(0x80006030u, 0x48000031u);
+  mem.write_u32(0x80006034u, 0x38210010u);
+  mem.write_u32(0x80006038u, 0x4E800020u);
+  mem.write_u32(0x80006060u, 0x38600001u);
+  mem.write_u32(0x80006064u, 0x4E800020u);
+
+  // WUDGetStatus at 0x80006100 (OSDisableInterrupts/OSRestoreInterrupts stubs at 0x80006000).
+  const std::uint32_t wud_get_status[] = {
+      0x9421FFF0u, 0x7C0802A6u, 0x90010014u, 0x93E1000Cu, 0x4BFFFEF1u, 0x3C80805Eu,
+      0x38846A80u, 0x8BE40708u, 0x4BFFFEE1u, 0x7FE30774u, 0x83E1000Cu, 0x80010014u,
+      0x7C0803A6u, 0x38210010u, 0x4E800020u};
+  for (std::size_t i = 0; i < std::size(wud_get_status); ++i) {
+    mem.write_u32(0x80006100u + static_cast<std::uint32_t>(i) * 4u, wud_get_status[i]);
+  }
+
+  // PPCHalt at 0x80006200; OSPanic at 0x80006300 (variadic, loc-string xref, 2x OSReport, PPCHalt).
+  const std::uint32_t ppc_halt[] = {0x7C0004ACu, 0x60000000u, 0x38600000u, 0x60000000u,
+                                    0x4BFFFFF4u};
+  for (std::size_t i = 0; i < std::size(ppc_halt); ++i) {
+    mem.write_u32(0x80006200u + static_cast<std::uint32_t>(i) * 4u, ppc_halt[i]);
+  }
+  const char loc_str[] = " in \"%s\" on line %d.\n";
+  mem.write_bytes(0x80007101u, loc_str, sizeof(loc_str)); // preceded by NUL at 0x80007100
+  mem.write_u32(0x80006400u, 0x4E800020u);               // OSReport stub (blr)
+  const std::uint32_t os_panic[] = {
+      0x9421FF70u, // stwu r1,-144(r1)
+      0x7C0802A6u, // mflr r0
+      0x40860024u, // bne cr1, +0x24 (skip FPR spill)
+      0x3C608000u, // lis r3, 0x8000
+      0x38637101u, // addi r3, r3, 0x7101
+      0x480000EDu, // bl 0x80006400 (OSReport) from 0x80006314
+      0x480000E9u, // bl 0x80006400 from 0x80006318
+      0x4BFFFEE5u, // bl 0x80006200 (PPCHalt) from 0x8000631C
+      0x4E800020u};
+  for (std::size_t i = 0; i < std::size(os_panic); ++i) {
+    mem.write_u32(0x80006300u + static_cast<std::uint32_t>(i) * 4u, os_panic[i]);
+  }
+
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::WiiOsRuntime os;
+  mpt::rt::SdkHleManager sdk;
+  const auto summary = sdk.scan_and_install(mem, disp, os);
+
+  MPT_CHECK(summary.symbols.contains("WUDGetStatus"));
+  MPT_CHECK_EQ(summary.symbols.at("WUDGetStatus"), 0x80006100u);
+  mpt::rt::PpcContext ctx{};
+  MPT_CHECK(disp.call(0x80006100u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], mpt::rt::SdkHleManager::kWpadStateSetup);
+
+  MPT_CHECK(summary.symbols.contains("PPCHalt"));
+  MPT_CHECK_EQ(summary.symbols.at("PPCHalt"), 0x80006200u);
+  MPT_CHECK(summary.symbols.contains("OSPanic"));
+  MPT_CHECK_EQ(summary.symbols.at("OSPanic"), 0x80006300u);
+  MPT_CHECK_EQ(summary.symbols.at("OSReport"), 0x80006400u);
+
+  disp.reset_run_state();
+  disp.run(0x80006200u, ctx, mem); // HLE PPCHalt halts the run instead of spinning
+  MPT_CHECK(disp.is_halted());
+  MPT_CHECK(disp.halt_reason().find("PPCHalt") != std::string::npos);
+}
+
+namespace {
+std::uint32_t g_thread_test_arg = 0;
+} // namespace
+
+MPT_TEST(guest_thread_switcher_spawns_and_resumes_coroutines) {
+  mpt::mem::GuestMemory mem;
+  g_thread_test_arg = 0;
+  constexpr std::uint32_t kMainCtx = 0x80100000u;
+  constexpr std::uint32_t kThreadCtx = 0x80200000u;
+
+  // Fresh OSThread context as OSCreateThread leaves it: srr0 = entry, lr = exit, r1 = stack, r3 = arg.
+  mem.write_u32(kThreadCtx + mpt::rt::os_context::kSrr0, 0x80300000u);
+  mem.write_u32(kThreadCtx + mpt::rt::os_context::kLr, 0x80300100u);
+  mem.write_u32(kThreadCtx + mpt::rt::os_context::kGpr + 1u * 4u, 0x80280000u);
+  mem.write_u32(kThreadCtx + mpt::rt::os_context::kGpr + 3u * 4u, 42u);
+  mem.write_u32(kThreadCtx + mpt::rt::os_context::kSrr1, 0x00009032u);
+
+  mpt::rt::RuntimeDispatcher disp;
+  auto& sw = mpt::rt::GuestThreadSwitcher::instance();
+  sw.attach(disp);
+
+  // Guest thread entry: record its argument, save its own context, switch back to the main thread.
+  disp.register_function(0x80300000u, [](mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& m) {
+    g_thread_test_arg = ctx.gpr[3];
+    auto& s = mpt::rt::GuestThreadSwitcher::instance();
+    s.on_context_saved(ctx, 0x80200000u);
+    s.on_load_context(ctx, m, 0x80100000u);
+  });
+
+  mpt::rt::PpcContext main_ctx{};
+  main_ctx.gpr[31] = 0xCAFEF00Du;
+  sw.on_context_saved(main_ctx, kMainCtx);
+  sw.on_load_context(main_ctx, mem, kThreadCtx); // spawns the coroutine, parks main until resumed
+
+  MPT_CHECK_EQ(g_thread_test_arg, 42u);
+  MPT_CHECK_EQ(main_ctx.gpr[31], 0xCAFEF00Du); // main registers untouched by the other thread
+  MPT_CHECK_EQ(sw.threads_started(), 1u);
+  MPT_CHECK_EQ(sw.switches(), 2u);
+
+  // Reloading the running thread's own context is a no-op (SelectThread self-resume).
+  sw.on_load_context(main_ctx, mem, kMainCtx);
+  MPT_CHECK_EQ(sw.switches(), 2u);
 }

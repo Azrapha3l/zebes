@@ -7,6 +7,13 @@
 namespace mpt::rt {
 
 namespace {
+// Guest call stack of the guest thread running on this host thread (one per GuestThreadSwitcher
+// coroutine), used for halt / unmapped-access diagnostics.
+thread_local std::vector<std::uint32_t> t_shadow_stack;
+} // namespace
+
+
+namespace {
 constexpr std::size_t kTraceRingSize = 32;
 }
 
@@ -34,6 +41,7 @@ void RuntimeDispatcher::reset_run_state() const {
   m_missing_targets.clear();
   m_trace_ring.clear();
   m_trace_cursor = 0;
+  m_halt_stack.clear();
 }
 
 void RuntimeDispatcher::request_halt(std::string reason) const {
@@ -48,7 +56,14 @@ void RuntimeDispatcher::request_halt(std::string reason) const {
   m_stop_requested.store(true, std::memory_order_release);
 }
 
+std::vector<std::uint32_t> RuntimeDispatcher::current_call_stack() const {
+  return t_shadow_stack;
+}
+
 [[noreturn]] void RuntimeDispatcher::halt_now(std::string reason) const {
+  if (m_halt_stack.empty()) {
+    m_halt_stack = t_shadow_stack;
+  }
   request_halt(std::move(reason));
   std::string msg;
   {
@@ -59,6 +74,9 @@ void RuntimeDispatcher::request_halt(std::string reason) const {
 }
 
 [[noreturn]] void RuntimeDispatcher::halt_from_watchdog(std::uint32_t pc) const {
+  if (m_halt_stack.empty()) {
+    m_halt_stack = t_shadow_stack;
+  }
   std::string msg;
   {
     std::lock_guard<std::mutex> lock(m_stop_mutex);
@@ -232,6 +250,12 @@ bool RuntimeDispatcher::call(std::uint32_t guest_address,
   }
 
   if (GuestFn fn = resolve(guest_address)) {
+    struct ShadowFrame {
+      std::vector<std::uint32_t>& stack;
+      ~ShadowFrame() { stack.pop_back(); }
+    };
+    t_shadow_stack.push_back(guest_address);
+    const ShadowFrame frame{t_shadow_stack};
     fn(ctx, mem);
     return true;
   }

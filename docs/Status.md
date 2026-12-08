@@ -3,26 +3,51 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-08 (Stage 3F Complete — `WpadHle`, `mpt_audio` SDL3 `AI` PCM, `BTE_Init` Bypass, & `GxVulkanRenderer` Pipeline)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3F Verified; Ready for Post-`WPADGetStatus` Handoff)
+**Last Updated**: 2026-12-08 (Stage 3G Checkpoint — `WUDGetStatus` HLE, AI/DSP Mailbox Model, `OSReport`/`OSPanic` HLE, Guest `OSThread` Coroutines; Launcher Renders `Draws=219`)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3G checkpoint verified; next blocker is `.rso` module recompilation)
 
 ## 0. Claude / Developer Handoff Summary (Read First)
 
 - **Repository**: `C:\Projects\MPT\source` (clean MIT-compatible C++23 codebase; do NOT copy GPL code from `references/`, do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
 - **Toolchain & Shell**: Windows PowerShell 5.1 (never use `&&`/`||`), MSYS2 UCRT64 Clang (`C:\msys64\ucrt64\bin` MUST be prepended to `$env:Path` before running `cmake`, `ctest`, `clang++`, `mpt-build`, or `MetroidPrimeTrilogy.exe`).
 - **Build & Verify Commands**:
-  - Debug/Release unit tests (`41 passed, 0 failed`):
-    - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-debug` && `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-debug --output-on-failure`
-    - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-release` && `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-release --output-on-failure`
-  - Rebuild `fe_boot` (`C:\Projects\MPT\extracted\fe_boot\MetroidPrimeTrilogy.exe` + `mpt_fe.dll`):
+  - Debug/Release unit tests (`44 passed, 0 failed`):
+    - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-debug` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-debug --output-on-failure`
+    - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-release` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-release --output-on-failure`
+  - Rebuild `fe_boot` (`C:\Projects\MPT\extracted\fe_boot\MetroidPrimeTrilogy.exe` + `extracted\mpt_fe.dll`, ~80 s):
     - `C:\Projects\MPT\source\build\windows-ucrt64-clang-release\tools\mpt_build\mpt-build.exe code --data C:\Projects\MPT\extracted\fe_boot --target fe`
-  - Always guard `--boot-test` with `--timeout-ms 8000` AND a PowerShell `Start-Process` + `WaitForExit(20000)` + `Stop-Process -Force` wrapper so guest polling loops can never hang!
+  - Guarded boot test (now runs the full budget in < 8 s):
+    - `MetroidPrimeTrilogy.exe --data C:\Projects\MPT\extracted\fe_boot --rvz "C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz" --game fe --boot-test --max-calls 100000000 --timeout-ms 8000 --console`
+  - Always guard `--boot-test` with `--timeout-ms 8000` AND a hard process kill (PowerShell `Start-Process` + `WaitForExit(20000)` + `Stop-Process -Force`, or Git Bash `timeout -s KILL 20`). **Observed**: the PowerShell `Start-Process -RedirectStandardOutput/-RedirectStandardError` guard intermittently stalled the game inside `WriteFile` on stderr before guest boot (gdb backtrace in `log_message` -> `fprintf(stderr)`); the Git Bash `timeout -s KILL 20 ... > out 2> err < /dev/null` guard never stalled. Both produce identical reports when they complete.
+  - New boot diagnostics: `--halt-on-unmapped` (halts at the first unmapped guest access), plus report lines `FirstUnmapped:` (address, guest call stack, LR, all GPRs), `GuestCallStack:` (shadow call stack at the halt) and `GuestThreads:` (`Started`, `Switches`, `DspTasks`). Guest `OSReport` text is logged as `[OSReport] ...` and `OSPanic` as `[OSPanic] file:line: msg` (and halts).
 - **Exact Current Boot State (`rs5fe_p.dol` / `fe_boot`)**:
-  - `rs5fe_p.dol` now clears Error #001, `/dev/es`, `.ctors`, `main()`, `GXInit()`, `GXWaitDrawDone()`, `/dev/di` Partition 1 reads (`DiReads=1 DiBytes=6336`), `WUDInit` -> `BTE_Init` (`0x804BDF28` HLE-bypassed), and `WPADInit` (`0x804A5340`), reaching game code polling at `LR=0x80374D24`.
-  - **Next Immediate Blocker to Unblock**: `rs5fe_p.dol` at `LR=0x80374D24` loops calling `0x804A53C0` (`WPADGetStatus()` -> `0x804EA550` `WUDGetStatus()`), waiting for `WPADGetStatus()` to return `WPAD_STATE_SETUP` (`3`) instead of `1` because `BTE_Init` was HLE'd and the background `WUD` state machine never finished!
-  - **Recommended Next Fix**: HLE `WPADGetStatus` (`0x804A53C0` in `rs5fe_p.dol` — discover dynamically in `SdkHleManager` via `"WPADInit()\n"` / caller `0x804A5340` or scanning `WPADGetStatus` + `WUDGetStatus` `0x804EA550`) to return `WPAD_STATE_SETUP (3)`, wire `WPADRead` / `KPADRead` HLE overrides to `WpadHle`, and advance `--boot-test` past `0x80374D24` into the first real game frame (`GX` draws / `.rso` loading / Trilogy main loop).
+  - Boots through `WPADInit` (`WUDGetStatus` HLE -> `WPAD_STATE_SETUP`), `__AI_SRC_INIT` (AI sample counter), `AXInit` (DSP IROM `0x8071FEED` + `__DSP_boot_task` -> `DSP_INIT 0xDCD10000` + DSPINT), starts **2 guest threads** (`entry=0x803E005C`), loads `1,489,952` bytes over `22` disc reads (incl. `/tmp/2F3047D3.pak` NAND cache), and submits **`Draws=219 Vertices=32684 XfbCopies=113`** through `GxFifoProcessor` with `0` unknown GX opcodes and no guest panic.
+  - Report (`--max-calls 100000000`): `TotalCalls=100000001 HaltReason='Call budget reached' MissingTargets=3 MmioReads=763610 MmioWrites=566694 WgpBytes=1163399 IpcRequests=211 ViRetraces=108115 DiReads=22 DiBytes=1489952 GxStats: CP=8832 XF=6343 BP=38822 Draws=219 Vertices=32684 XfbCopies=113 Unknown=0 GuestThreads: Started=2 Switches=4 DspTasks=1`.
+  - **Next Immediate Blocker**: the launcher calls into a dynamically loaded `.rso` module in MEM2 — `Missing guest function target at 0x9016F0C4 (LR=0x8015ED5C)`, `0x9016E05C (LR=0x800A1018)`, `0x9016E064 (LR=0x800A105C)` — after which the main thread idles in `OSYieldThread` (`0x8049561C` -> `SelectThread 0x804953DC`) with both worker threads parked (`Switches=4`). `rs5fe_p` ships 5 RSOs (`RSO_ScriptGUIScreenFrontEndUI`, `RSO_ScriptWorldTeleporter`, `RSO_ScriptWorldTeleporterAttributes`, `RSO_Tweaks`, `RSO_rhbm`), already extracted by `mpt-build` to `C:\Projects\MPT\extracted\fe_boot\extracted\rso\fe\`.
+  - **Recommended Next Fix (Stage 3H)**: ahead-of-time recompile each `.rso` (`RsoImage` sections + relocation tables) into `mpt_fe.dll` as base-relative functions, and register them with `RuntimeDispatcher` (MEM2 `m_ext_table`) when the guest RSO linker (`OSLink`-style `RSOLinkList`/`RSOLocateObject`) places a module in memory (hook the link call, read the module base from the guest `RSOObjectHeader`, register `base + offset` for every emitted function). Then re-run the boot test to see the next frame-loop blocker.
 
 ## 1. Completed Work (Verified)
+
+### Stage 3G (Checkpoint) — `WUDGetStatus` HLE, AI/DSP Mailbox Model, `OSReport`/`OSPanic` HLE & Guest `OSThread` Coroutines
+- **`WPADGetStatus` unblock (`src/runtime/src/sdk_hle.cpp`)**:
+  - `WPADGetStatus` (`0x804A53C0`) is a tail call to `WUDGetStatus` (`0x804EA550`), which returns the signed status byte at `_wcb+0x708` (`0x805E7188`). Added `discover_wud_get_status`: a masked 11-instruction signature search restricted to `WUDInit ± 0x4000`, requiring exactly one match, overriding it to return `WPAD_STATE_SETUP (3)` (`SdkHleManager::kWpadStateSetup`).
+- **AI sample counter (`src/runtime/src/wii_mmio.cpp`)**:
+  - Hollywood mirrors the AI block at `0xCD006C00`; both aliases now share one register file. `AI_SCNT` advances while `AI_CR.PSTAT` is set (clears `__AI_SRC_INIT`'s spin at `0x8046B560`), `AI_CR.SCRESET` zeroes it and self-clears, `AIINT` is write-1-to-clear, and an `AI_IT` match raises `__OS_INTERRUPT_AI_AI` (8) when enabled.
+- **DSP mailbox + task boot model (`src/runtime/src/wii_mmio.cpp`)**:
+  - DSP->CPU mailbox (`0xCC005004/6`) is a queue whose valid bit is consumed by the low-half read; `DSP_CSR` resets with `HALT` set and `DSPInit` releasing `HALT` posts the IROM greeting `0x8071FEED`; CPU->DSP mails commit on the low-half write; `__DSP_boot_task`'s `0x80F3D001` + init-vector mail boots the task and replies `DSP_INIT 0xDCD10000` with `DSPINT` (IRQ 7 when `DSPINTMSK` is set); `DSPINT`/`AIDINT` are write-1-to-clear. This lets `AXInit`'s `__AXDSPInitFlag` wait (`0x8046D2A8`) complete. The old "CPU mail write clears the DSP mailbox" hack was removed.
+- **Guest `OSReport` / `OSPanic` / `PPCHalt` HLE (`src/runtime/src/sdk_hle.cpp`)**:
+  - `PPCHalt` found by its exact 5-word body (`0x80471978`) and overridden to halt the dispatcher. `OSPanic` (`0x8048EB7C`) is the variadic (`bne cr1` in the prologue) xref of `" in \"%s\" on line %d.\n"` that calls `PPCHalt`; `OSReport` (`0x8048EAF0`) is its most-called target. Both log formatted guest text; `OSPanic` halts with the message. (`__OSUnhandledException` `0x8048EF30` shares the string pool but is correctly rejected.)
+- **Guest thread switching (`src/runtime/include/mpt/runtime/guest_threads.hpp`, `src/runtime/src/guest_threads.cpp`)**:
+  - Root cause of post-AX memory corruption: the emitter treats `rfi` as a no-op, so `OSLoadContext` loaded another thread's registers into the current native call stack (observed `this = 0x8C4` in `fn_803DE898` -> unmapped reads at `0x54A50879` and writes to `0x8E4F51A8`, ending in `OSPanic dvdfs.c:829 DVDReadAsync(): specified area is out of the file`).
+  - Added `GuestThreadSwitcher`: every guest `OSThread` runs on its own host thread used as a coroutine (exactly one runs at a time, mutex + per-coroutine condition variable). `OSSaveContext` (`0x8048E524`, signature `stmw r13,0x34(r3); mfspr r0,GQR1; ...`) still runs its recompiled body and binds the context to the running coroutine; `OSLoadContext` (`0x8048E5A4`) parks the running coroutine and resumes the one bound to the target context, or starts a new coroutine from the guest `OSContext` image (`srr0` entry, `lr` = `OSExitThread`, `r1`, `r3`, FPRs/PS1, GQRs, `srr1` MSR). Self-loads are no-ops; a re-created `OSThread` (rewritten `srr0`) starts afresh. `SelectThread` (`0x804953DC`) only runs its epilogue after `OSLoadContext`, so a resumed coroutine simply returns with its own native registers.
+  - `RuntimeDispatcher` now keeps the guest shadow call stack per host thread (`thread_local`), and exposes `set_active_ctx` / `in_irq` / `set_in_irq` so IRQ delivery follows the running coroutine. Halts raised on a worker coroutine hand control back to the boot thread, which rethrows `GuestHaltException`.
+- **Diagnostics (`src/app/main.cpp`, `src/memory/`)**: `GuestMemory::set_unmapped_access_hook`, `--halt-on-unmapped`, `FirstUnmapped:` (stack + LR + GPRs), `GuestCallStack:` and `GuestThreads:` report lines.
+- **Not yet done from the Stage 3G plan**: `WPADRead` / `WPADProbe` / `WPADSetDataFormat` / `WPADSetSamplingCallback` -> `WpadHle` wiring (the boot has not reached a controller read that matters yet; the guest still sees no connected Wii Remote), AX command-list mixing (the DSP task only acknowledges boot), and presenting boot-test GX frames in a window (`--boot-test` is headless).
+- **Verification**:
+  - Added `wii_mmio_ai_scnt_and_dsp_mailbox_task_boot`, `sdk_hle_wud_get_status_and_os_panic_discovery`, and `guest_thread_switcher_spawns_and_resumes_coroutines`; updated `wii_hardware_mmio_registers_and_wgp` for consume-on-read mailbox semantics.
+  - Debug & Release builds clean (0 warnings, 0 errors); `ctest --output-on-failure` 100% on both; `mpt_tests.exe` **`44 passed, 0 failed`** on both; `MetroidPrimeTrilogy.exe` absent from both CMake build dirs (`find ... | wc -l` = `0`).
+  - `fe_boot` rebuilt (`20,514` functions, `42` chunks, `fallback_insns=14`). `--smoke-test --vk-validation --console`: `Initialized GxVulkanRenderer`, `Shutdown clean. Frames=8, VulkanValidationErrors=0`.
+  - Guarded `--boot-test --max-calls 100000000 --timeout-ms 8000` (Git Bash `timeout -s KILL 20` and PowerShell `Start-Process` guards, identical output): see the report in section 0.
 
 ### Stage 3F — `WpadHle`, `mpt_audio` SDL3 `AI` PCM, `BTE_Init` Bypass & `GxVulkanRenderer` Pipeline
 - **Controller -> Wii `WPAD` Bridge (`src/runtime/include/mpt/runtime/wpad_hle.hpp`, `src/runtime/src/wpad_hle.cpp`)**:
@@ -173,16 +198,18 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Immediate Stage (Stage 3G — Complete `WPADGetStatus` / `WPADRead` HLE, First Active GX Draw Loop & RSO Boot)
+## 2. Next Immediate Stage (Stage 3H — `.rso` Module Recompilation, WPAD Read Path & Launcher Frame Loop)
 
-**Target**: Unblock the post-`WPADInit` polling loop at `LR=0x80374D24` (`0x804A53C0` `WPADGetStatus` / `0x804EA550` `WUDGetStatus`), wire `WPADRead` / `KPADRead` HLE to `WpadHle`, add `OSThread` / `.rso` dynamic loading support if hit next, and render live `rs5fe_p.dol` `GX` draws through `GxVulkanRenderer` to finish **Milestone 3**.
+**Target**: Execute `rs5fe_p`'s dynamically linked `.rso` modules natively, keep the launcher's frame loop running past the MEM2 calls, and finish **Milestone 3** with presented `GX` frames, `WpadHle` input and AX audio.
 
-1. **`WPADGetStatus` + `WPADRead` / `KPADRead` HLE (`src/runtime/src/sdk_hle.cpp`)**:
-   - Discover and override `WPADGetStatus` (and `WUDGetStatus` if polled directly) to return `WPAD_STATE_SETUP (3)` once `WPADInit`/`BTE_Init` completes.
-   - Discover `WPADRead` / `WPADProbe` / `WPADSetSamplingCallback` / `WPADSetDataFormat` and route controller state reads from `mpt::input::InputManager` via `WpadHle::write_wpad_status`.
-2. **Thread/Scheduler, `GX` Draw Progression & Live Frame Loop (`src/runtime/`, `src/gfx/`, `src/app/`)**:
-   - Re-run guarded `fe_boot --boot-test` past `LR=0x80374D24` to inspect live `Draws > 0` / `Vertices > 0` / audio DMA / `.rso` requests and resolve any `OSThread` or dynamic `.rso` module loading (`RsoImage` -> `mpt_recomp`/JIT-free dispatch) needed for the Trilogy launcher loop.
+1. **`.rso` ahead-of-time recompilation (`tools/mpt_recomp/`, `tools/mpt_build/`, `src/runtime/`)**:
+   - Emit each extracted RSO (`extracted\rso\fe\*.rso`) as base-relative functions in `mpt_fe.dll` (applying the module's internal relocations symbolically), and register `base + offset` for each in `RuntimeDispatcher` when the guest links the module (hook the SDK RSO link routine / read the module base from the guest RSO header).
+   - Verify the three missing MEM2 targets (`0x9016F0C4`, `0x9016E05C`, `0x9016E064`) resolve and `MissingTargets=0` again.
+2. **WPAD read path (`src/runtime/src/sdk_hle.cpp`, `wpad_hle.hpp`)**: discover `WPADProbe` / `WPADRead` / `WPADSetDataFormat` / `WPADSetSamplingCallback` (or `KPADRead`) and route `WpadHle::write_wpad_status`, reporting channel 0 as connected.
+3. **Frame loop & presentation**: run the launcher with the windowed runtime (not `--boot-test`) so `GxVulkanRenderer` presents the `XfbCopies`, then address AX command-list mixing for audio.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.
 - **MSVC & Linux CI**: Presets `windows-msvc-*` and `linux-clang-*` are defined in `CMakePresets.json` but untested locally (`cl.exe` and Linux host are not present on this build machine).
+- **Guest threads on host threads**: `GuestThreadSwitcher` parks worker coroutines on detached host threads; parked threads stay blocked until process exit (by design, single-run boot/test process). Spawned coroutines use the EXE's default stack reserve, same as the main thread.
+- **DSP/AX**: the DSP model only boots tasks (`DSP_INIT`); AX command lists are not mixed yet, so audio output is silent.

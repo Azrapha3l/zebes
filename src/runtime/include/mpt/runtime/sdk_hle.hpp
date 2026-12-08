@@ -35,7 +35,12 @@ public:
                                          std::uint32_t fmt_addr,
                                          std::uint32_t first_arg_gpr = 4u);
 
+  static constexpr std::uint32_t kWpadStateSetup = 3u;
+
 private:
+  void discover_wud_get_status(const std::uint8_t* mem1, RuntimeDispatcher& disp);
+  void discover_os_report_panic(const std::uint8_t* mem1, RuntimeDispatcher& disp);
+
   SdkDiscoverySummary m_summary;
   std::unordered_map<std::int32_t, std::string> m_ios_fds;
   std::int32_t m_next_fd = 1;

@@ -13,6 +13,7 @@
 #include "mpt/memory/endian.hpp"
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/platform/platform.hpp"
+#include "mpt/runtime/guest_threads.hpp"
 #include "mpt/runtime/dispatch.hpp"
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
@@ -56,6 +57,7 @@ struct CliOptions {
   bool smoke_test = false;
   bool boot_test = false;
   bool trace_calls = false;
+  bool halt_on_unmapped = false;
   bool version = false;
   int smoke_frames = 8;
   std::uint64_t max_calls = 50000;
@@ -80,6 +82,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.boot_test = true;
     } else if (std::strcmp(argv[i], "--trace-calls") == 0) {
       opts.trace_calls = true;
+    } else if (std::strcmp(argv[i], "--halt-on-unmapped") == 0) {
+      opts.halt_on_unmapped = true;
     } else if (std::strcmp(argv[i], "--version") == 0) {
       opts.version = true;
     } else if (std::strcmp(argv[i], "--max-calls") == 0 && i + 1 < argc) {
@@ -310,6 +314,26 @@ int main(int argc, char** argv) {
     dispatcher.set_call_budget(cli.max_calls);
     dispatcher.set_trace_enabled(cli.trace_calls);
 
+    // Records the guest call stack at the first unmapped access (and optionally halts there).
+    std::uint32_t first_unmapped_addr = 0;
+    bool first_unmapped_write = false;
+    std::vector<std::uint32_t> first_unmapped_stack;
+    std::array<std::uint32_t, 32> first_unmapped_gprs{};
+    std::uint32_t first_unmapped_lr = 0;
+    mem.set_unmapped_access_hook([&](std::uint32_t addr, bool is_write) {
+      if (!first_unmapped_stack.empty() || first_unmapped_addr != 0u) {
+        return;
+      }
+      first_unmapped_addr = addr;
+      first_unmapped_write = is_write;
+      first_unmapped_stack = dispatcher.current_call_stack();
+      std::copy(std::begin(ppc_ctx.gpr), std::end(ppc_ctx.gpr), first_unmapped_gprs.begin());
+      first_unmapped_lr = ppc_ctx.lr;
+      if (cli.halt_on_unmapped) {
+        dispatcher.request_halt("Unmapped guest access");
+      }
+    });
+
     MPT_LOG_INFO(mpt::diag::LogCategory::OS,
                  "Starting guest boot bring-up at 0x{:08X} (max_calls={}, timeout_ms={})...",
                  loaded_dol_entry, cli.max_calls, cli.timeout_ms);
@@ -361,6 +385,11 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(gstats.vertices_submitted),
                 static_cast<unsigned long long>(gstats.xfb_copies),
                 static_cast<unsigned long long>(gstats.unknown_opcodes));
+    std::printf("GuestThreads: Started=%llu Switches=%llu DspTasks=%llu\n",
+                static_cast<unsigned long long>(
+                    mpt::rt::GuestThreadSwitcher::instance().threads_started()),
+                static_cast<unsigned long long>(mpt::rt::GuestThreadSwitcher::instance().switches()),
+                static_cast<unsigned long long>(mmio.dsp_tasks_booted()));
     std::printf("FinalRegs: PC=0x%08X LR=0x%08X R1=0x%08X R2=0x%08X R13=0x%08X\n",
                 ppc_ctx.pc, ppc_ctx.lr, ppc_ctx.gpr[1], ppc_ctx.gpr[2], ppc_ctx.gpr[13]);
     std::printf("LastCalls (%zu):", trace.size());
@@ -368,6 +397,24 @@ int main(int argc, char** argv) {
       std::printf(" 0x%08X", addr);
     }
     std::printf("\n");
+    if (first_unmapped_addr != 0u) {
+      std::printf("FirstUnmapped: %s 0x%08X Stack:", first_unmapped_write ? "write" : "read",
+                  first_unmapped_addr);
+      for (std::uint32_t addr : first_unmapped_stack) {
+        std::printf(" 0x%08X", addr);
+      }
+      std::printf(" LR=0x%08X GPRs:", first_unmapped_lr);
+      for (std::size_t r = 0; r < first_unmapped_gprs.size(); ++r) {
+        std::printf(" r%zu=%08X", r, first_unmapped_gprs[r]);
+      }
+      std::printf("\n");
+    }
+    std::printf("GuestCallStack:");
+    for (std::uint32_t addr : dispatcher.halt_call_stack()) {
+      std::printf(" 0x%08X", addr);
+    }
+    std::printf("\n");
+    mem.set_unmapped_access_hook({});
     game_mod.unload();
     mpt::diag::shutdown_logging();
     return 0;

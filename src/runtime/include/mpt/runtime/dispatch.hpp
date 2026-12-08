@@ -76,6 +76,16 @@ public:
   std::uint64_t total_calls() const noexcept { return m_total_calls; }
   std::size_t missing_target_count() const noexcept { return m_missing_targets.size(); }
   std::vector<std::uint32_t> recent_trace() const;
+  // Guest call stack (outermost first) captured at the moment the run halted.
+  const std::vector<std::uint32_t>& halt_call_stack() const noexcept { return m_halt_stack; }
+  // Live guest call stack (outermost first) for diagnostics.
+  std::vector<std::uint32_t> current_call_stack() const;
+
+  // Guest thread switching (GuestThreadSwitcher): the running coroutine's register file and
+  // interrupt-handler nesting state.
+  void set_active_ctx(PpcContext* ctx) const noexcept { m_active_ctx = ctx; }
+  bool in_irq() const noexcept { return m_in_irq; }
+  void set_in_irq(bool v) const noexcept { m_in_irq = v; }
   std::size_t registered_count() const noexcept { return m_count; }
 
 private:
@@ -103,6 +113,7 @@ private:
   mutable std::unordered_set<std::uint32_t> m_missing_targets;
   mutable std::vector<std::uint32_t> m_trace_ring;
   mutable std::size_t m_trace_cursor = 0;
+  mutable std::vector<std::uint32_t> m_halt_stack;
 };
 
 } // namespace mpt::rt

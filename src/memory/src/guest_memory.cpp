@@ -115,6 +115,7 @@ std::uint8_t GuestMemory::read_u8(std::uint32_t addr) const noexcept {
       return static_cast<std::uint8_t>(h->read_fn(addr, 1));
     }
   }
+  notify_unmapped(addr, false);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "read_u8_unmapped", addr, "Unmapped read_u8 at 0x{:08X}", addr);
   return 0;
@@ -129,6 +130,7 @@ std::uint16_t GuestMemory::read_u16(std::uint32_t addr) const noexcept {
       return static_cast<std::uint16_t>(h->read_fn(addr, 2));
     }
   }
+  notify_unmapped(addr, false);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "read_u16_unmapped", addr, "Unmapped read_u16 at 0x{:08X}", addr);
   return 0;
@@ -143,6 +145,7 @@ std::uint32_t GuestMemory::read_u32(std::uint32_t addr) const noexcept {
       return h->read_fn(addr, 4);
     }
   }
+  notify_unmapped(addr, false);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "read_u32_unmapped", addr, "Unmapped read_u32 at 0x{:08X}", addr);
   return 0;
@@ -152,6 +155,7 @@ std::uint64_t GuestMemory::read_u64(std::uint32_t addr) const noexcept {
   if (const auto* p = translate_ram(addr, 8)) {
     return read_be64(p);
   }
+  notify_unmapped(addr, false);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "read_u64_unmapped", addr, "Unmapped read_u64 at 0x{:08X}", addr);
   return 0;
@@ -176,6 +180,7 @@ void GuestMemory::write_u8(std::uint32_t addr, std::uint8_t value) noexcept {
       return;
     }
   }
+  notify_unmapped(addr, true);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "write_u8_unmapped", addr, "Unmapped write_u8 at 0x{:08X} = 0x{:02X}", addr, value);
 }
@@ -191,6 +196,7 @@ void GuestMemory::write_u16(std::uint32_t addr, std::uint16_t value) noexcept {
       return;
     }
   }
+  notify_unmapped(addr, true);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "write_u16_unmapped", addr, "Unmapped write_u16 at 0x{:08X} = 0x{:04X}", addr, value);
 }
@@ -206,6 +212,7 @@ void GuestMemory::write_u32(std::uint32_t addr, std::uint32_t value) noexcept {
       return;
     }
   }
+  notify_unmapped(addr, true);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "write_u32_unmapped", addr, "Unmapped write_u32 at 0x{:08X} = 0x{:08X}", addr, value);
 }
@@ -222,6 +229,7 @@ void GuestMemory::write_u64(std::uint32_t addr, std::uint64_t value) noexcept {
       return;
     }
   }
+  notify_unmapped(addr, true);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "write_u64_unmapped", addr, "Unmapped write_u64 at 0x{:08X}", addr);
 }

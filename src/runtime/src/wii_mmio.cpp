@@ -40,6 +40,28 @@ std::uint32_t insert_be_lane(std::uint32_t old_word,
   return (old_word & ~mask) | ((value & 0xFFu) << shift);
 }
 
+// Hollywood mirrors the legacy Flipper AI block (0xCC006C00) at 0xCD006C00; keep one register file.
+constexpr std::uint32_t canonical_ai_addr(std::uint32_t aligned) noexcept {
+  return (aligned & 0xFFFFFFF0u) == 0xCD006C00u ? (0xCC006C00u | (aligned & 0xFu)) : aligned;
+}
+
+constexpr std::uint32_t kAiCr = 0xCC006C00u;
+constexpr std::uint32_t kAiScnt = 0xCC006C08u;
+constexpr std::uint32_t kAiIt = 0xCC006C0Cu;
+
+constexpr std::uint32_t kDspMailToDsp = 0xCC005000u;   // CPU->DSP mailbox (hi @5000, lo @5002)
+constexpr std::uint32_t kDspMailFromDsp = 0xCC005004u; // DSP->CPU mailbox (hi @5004, lo @5006)
+constexpr std::uint32_t kDspCsr = 0xCC005008u;         // DSP_CSR lives in the low half (@500A)
+constexpr std::uint32_t kDspCsrDspInt = 0x0080u;
+constexpr std::uint32_t kDspCsrDspIntMask = 0x0100u;
+constexpr std::uint32_t kDspCsrAidInt = 0x0008u;
+constexpr std::uint32_t kDspCsrHalt = 0x0004u;
+constexpr std::uint32_t kDspMailRomReady = 0x8071FEEDu;
+constexpr std::uint32_t kDspBootInitVectorCmd = 0x80F3D001u; // __DSP_boot_task: next mail = init vector
+constexpr std::uint32_t kDspMailTaskInit = 0xDCD10000u;      // DSP_INIT reply from a booted task
+constexpr std::uint32_t kIrqDspDsp = 7u;                     // __OS_INTERRUPT_DSP_DSP
+constexpr std::uint32_t kIrqAiAi = 8u;                       // __OS_INTERRUPT_AI_AI
+
 } // namespace
 
 void WiiHardwareMmio::reset() {
@@ -58,10 +80,13 @@ void WiiHardwareMmio::reset() {
   m_vi_hcount = 0;
   m_vi_read_div = 0;
   m_di_last_error = 0;
+  m_dsp_out_mail.clear();
+  m_dsp_last_cpu_mail = 0;
+  m_dsp_tasks_booted = 0;
 
   // Retail Wii Hollywood revision & defaults
   m_regs[0xCC00302Cu] = 0x246500B1u; // PI_CHIPID (RVL)
-  m_regs[0xCC005008u] = 0x00000800u; // DSP_CSR (idle, bit 11 reset complete / ready)
+  m_regs[0xCC005008u] = 0x00000804u; // DSP_CSR (bit 11 boot-from-ROM, bit 2 HALT until DSPInit)
   m_regs[0xCC006C00u] = 0x00000000u; // AI_CR
   m_regs[0xCD000004u] = 0x00000000u; // IPC_PPCCTRL
   m_regs[0xCD800064u] = 0x00000021u; // HW_VERSION
@@ -126,6 +151,22 @@ void WiiHardwareMmio::trigger_vi_retrace_irq() {
   if (fired) {
     ++m_vi_retraces;
     m_pending_irqs |= (1u << 24);
+  }
+}
+
+void WiiHardwareMmio::push_dsp_mail(std::uint32_t mail, bool raise_dspint) {
+  mail |= 0x80000000u;
+  if ((m_regs[kDspMailFromDsp] & 0x80000000u) == 0u) {
+    m_regs[kDspMailFromDsp] = mail;
+  } else {
+    m_dsp_out_mail.push_back(mail);
+  }
+  if (raise_dspint) {
+    std::uint32_t& csr = m_regs[kDspCsr];
+    csr |= kDspCsrDspInt;
+    if ((csr & kDspCsrDspIntMask) != 0u) {
+      m_pending_irqs |= (1u << kIrqDspDsp);
+    }
   }
 }
 
@@ -470,6 +511,22 @@ std::uint32_t WiiHardwareMmio::compute_word_read(std::uint32_t aligned_addr) {
   case 0xCD006834u:
     // EXI channel CR (Flipper 0xCC0068xx or Wii Hollywood 0xCD0068xx): TSTART (bit 0) always complete
     return m_regs[aligned_addr] & ~1u;
+  case kAiScnt: {
+    // AI_SCNT advances while AI_CR.PSTAT (bit 0) is playing, so __AI_SRC_INIT calibration
+    // loops observe a moving sample counter. Raise AIINT when it crosses AI_IT if enabled.
+    std::uint32_t& scnt = m_regs[kAiScnt];
+    if ((m_regs[kAiCr] & 0x1u) != 0u) {
+      scnt = (scnt + 1u) & 0x7FFFFFFFu;
+      std::uint32_t& cr = m_regs[kAiCr];
+      if (scnt == (m_regs[kAiIt] & 0x7FFFFFFFu) && (cr & 0x10u) != 0u) {
+        cr |= 0x08u; // AIINT
+        if ((cr & 0x04u) != 0u) {
+          m_pending_irqs |= (1u << kIrqAiAi);
+        }
+      }
+    }
+    return scnt;
+  }
   case 0xCD000004u:
     return m_regs[aligned_addr];
   case 0xCD800064u:
@@ -481,11 +538,21 @@ std::uint32_t WiiHardwareMmio::compute_word_read(std::uint32_t aligned_addr) {
 
 std::uint32_t WiiHardwareMmio::read_register(std::uint32_t addr, std::uint32_t size) {
   ++m_reads;
-  const std::uint32_t aligned = addr & ~3u;
+  const std::uint32_t aligned = canonical_ai_addr(addr & ~3u);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Debug,
                 "mmio_read", aligned,
                 "First MMIO read at 0x{:08X} (size={})", addr, size);
   const std::uint32_t word = compute_word_read(aligned);
+  if (aligned == kDspMailFromDsp && (size == 4u || (addr & 2u) != 0u) &&
+      (word & 0x80000000u) != 0u) {
+    // Reading the low half of the DSP->CPU mailbox consumes the mail; refill from the queue.
+    if (!m_dsp_out_mail.empty()) {
+      m_regs[kDspMailFromDsp] = m_dsp_out_mail.front();
+      m_dsp_out_mail.pop_front();
+    } else {
+      m_regs[kDspMailFromDsp] &= 0x7FFFFFFFu;
+    }
+  }
   return extract_be_lane(word, addr, size);
 }
 
@@ -501,7 +568,7 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
     return;
   }
 
-  const std::uint32_t aligned = addr & ~3u;
+  const std::uint32_t aligned = canonical_ai_addr(addr & ~3u);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Debug,
                 "mmio_write", aligned,
                 "First MMIO write at 0x{:08X} = 0x{:X} (size={})", addr, value, size);
@@ -510,9 +577,30 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
   if (aligned == 0xCC005020u) {
     // Writing ARDMA length starts DSP boot microcode -> DSP replies in DSP->CPU mailbox (0xCC005004).
     m_regs[0xCC005004u] = 0x8071FEEDu;
-  } else if (aligned == 0xCC005000u && size == 2 && (addr & 2u) == 0u) {
-    // Clearing CPU->DSP mailbox resets pending DSP->CPU handshake before next init pass.
-    m_regs[0xCC005004u] = 0x00000000u;
+  } else if (aligned == kDspMailToDsp && (size == 4u || (addr & 2u) != 0u)) {
+    // Low-half write commits a CPU->DSP mail. Model the DSP ROM task loader: after the
+    // 0x80F3D001 "start at init vector" command and its vector word, the booted task replies
+    // DSP_INIT (0xDCD10000) with DSPINT so __DSPHandler runs the task's init callback.
+    const std::uint32_t mail = updated;
+    if (m_dsp_last_cpu_mail == kDspBootInitVectorCmd) {
+      ++m_dsp_tasks_booted;
+      MPT_LOG_INFO(mpt::diag::LogCategory::Audio,
+                   "DSP task boot (init vector 0x{:04X}) -> DSP_INIT mail 0x{:08X}",
+                   mail & 0xFFFFu, kDspMailTaskInit);
+      push_dsp_mail(kDspMailTaskInit, true);
+    }
+    m_dsp_last_cpu_mail = mail;
+    updated &= 0x7FFFFFFFu; // the HLE DSP consumes mail instantly (never busy)
+  } else if (aligned == kDspCsr && (size == 4u || (addr & 2u) != 0u)) {
+    // DSP_CSR interrupt status bits (AIDINT, DSPINT) are write-1-to-clear.
+    constexpr std::uint32_t kW1c = kDspCsrAidInt | kDspCsrDspInt;
+    const std::uint32_t prev = m_regs[kDspCsr];
+    updated = (updated & ~kW1c) | (prev & kW1c & ~(updated & kW1c));
+    if ((prev & kDspCsrHalt) != 0u && (updated & kDspCsrHalt) == 0u) {
+      // Releasing HALT starts the DSP IROM, which greets the CPU with 0x8071FEED.
+      m_dsp_out_mail.clear();
+      m_regs[kDspMailFromDsp] = kDspMailRomReady;
+    }
   } else if (aligned == 0xCC005034u && (size == 4u || (addr & 3u) == 2u)) {
     // AI_DMA_CONTROL_LEN (0xCC005036): bit 15 = start/enable, lower 15 bits = 32B block count.
     const std::uint16_t v16 = static_cast<std::uint16_t>(updated & 0xFFFFu);
@@ -533,6 +621,15 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
     const std::uint16_t new_sr =
         static_cast<std::uint16_t>((old_sr & ~(v16 & 0x000Cu) & 0x000Cu) | (v16 & 0x0003u));
     updated = (updated & 0xFFFF0000u) | new_sr;
+  } else if (aligned == kAiCr) {
+    // AI_CR: AIINT (bit 3) is write-1-to-clear; SCRESET (bit 5) zeroes AI_SCNT and self-clears.
+    const std::uint32_t prev = m_regs[kAiCr];
+    std::uint32_t next = updated & ~0x28u;
+    next |= prev & 0x08u & ~(updated & 0x08u);
+    if ((updated & 0x20u) != 0u) {
+      m_regs[kAiScnt] = 0u;
+    }
+    updated = next;
   } else if (aligned == 0xCC00680Cu || aligned == 0xCC006820u || aligned == 0xCC006834u ||
       aligned == 0xCD00680Cu || aligned == 0xCD006820u || aligned == 0xCD006834u) {
     updated &= ~1u; // EXI TSTART auto-completes immediately

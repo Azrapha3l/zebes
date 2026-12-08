@@ -1,10 +1,12 @@
 #include "mpt/runtime/sdk_hle.hpp"
+#include "mpt/runtime/guest_threads.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/memory/endian.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 namespace mpt::rt {
 namespace {
@@ -24,6 +26,58 @@ std::uint32_t find_function_start_backwards(const std::uint8_t* mem1,
     if (off < 4u) break;
   }
   return 0;
+}
+
+// Locates a NUL-terminated string in MEM1 (searching from the start of .data onwards).
+std::uint32_t find_cstring(const std::uint8_t* mem1, std::string_view needle) noexcept {
+  const std::size_t mem1_sz = mpt::mem::GuestMemory::kMem1Size;
+  for (std::size_t off = 0x4000u; off + needle.size() + 1u <= mem1_sz; ++off) {
+    if (std::memcmp(mem1 + off, needle.data(), needle.size()) == 0 &&
+        mem1[off + needle.size()] == 0u && (off == 0u || mem1[off - 1u] == 0u)) {
+      return static_cast<std::uint32_t>(0x80000000u + off);
+    }
+  }
+  return 0;
+}
+
+// Returns MEM1 offsets of `addi/ori rX, rY, lo` instructions completing a `lis rY, hi` that
+// materialises `target_va` (per-function register tracking reset at each blr).
+std::vector<std::uint32_t> find_address_xrefs(const std::uint8_t* mem1, std::uint32_t target_va) {
+  std::vector<std::uint32_t> hits;
+  std::uint32_t hi_vals[32]{};
+  bool hi_valid[32]{};
+  for (std::uint32_t off = 0x6000u; off + 4u <= 0x00600000u; off += 4u) {
+    const std::uint32_t w = mpt::mem::read_be32(mem1 + off);
+    const std::uint32_t op = w >> 26;
+    const std::uint32_t rd = (w >> 21) & 31u;
+    const std::uint32_t ra = (w >> 16) & 31u;
+    if (op == 15u && ra == 0u) {
+      hi_vals[rd] = static_cast<std::uint32_t>(static_cast<std::int16_t>(w & 0xFFFFu)) << 16;
+      hi_valid[rd] = true;
+    } else if ((op == 14u || op == 24u) && hi_valid[ra]) {
+      const std::uint32_t ea =
+          (op == 14u) ? (hi_vals[ra] + static_cast<std::uint32_t>(static_cast<std::int16_t>(w & 0xFFFFu)))
+                      : (hi_vals[ra] | (w & 0xFFFFu));
+      if (ea == target_va) {
+        hits.push_back(off);
+      }
+    }
+    if (w == 0x4E800020u) {
+      std::memset(hi_valid, 0, sizeof(hi_valid));
+    }
+  }
+  return hits;
+}
+
+RuntimeDispatcher* g_panic_dispatcher = nullptr;
+
+void log_guest_text(std::string_view prefix, std::string text) {
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+    text.pop_back();
+  }
+  if (!text.empty()) {
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "{}{}", prefix, text);
+  }
 }
 
 } // namespace
@@ -184,7 +238,166 @@ SdkDiscoverySummary SdkHleManager::scan_and_install(const mpt::mem::GuestMemory&
       }
     }
   }
+  discover_wud_get_status(mem1, disp);
+  discover_os_report_panic(mem1, disp);
+  if (GuestThreadSwitcher::instance().install(mem1, disp)) {
+    m_summary.symbols["OSSaveContext"] = GuestThreadSwitcher::instance().save_context_addr();
+    m_summary.symbols["OSLoadContext"] = GuestThreadSwitcher::instance().load_context_addr();
+  }
   return m_summary;
+}
+
+void SdkHleManager::discover_os_report_panic(const std::uint8_t* mem1, RuntimeDispatcher& disp) {
+  g_panic_dispatcher = &disp;
+
+  // PPCHalt: sync; nop; li r3,0; nop; b -12 (spins forever). Halt the dispatcher instead.
+  static constexpr std::uint32_t kPpcHalt[] = {0x7C0004ACu, 0x60000000u, 0x38600000u, 0x60000000u,
+                                               0x4BFFFFF4u};
+  std::uint32_t ppc_halt = 0;
+  for (std::uint32_t off = 0x6000u; off + sizeof(kPpcHalt) <= 0x00600000u; off += 4u) {
+    bool ok = true;
+    for (std::size_t k = 0; k < std::size(kPpcHalt) && ok; ++k) {
+      ok = mpt::mem::read_be32(mem1 + off + k * 4u) == kPpcHalt[k];
+    }
+    if (ok) {
+      ppc_halt = 0x80000000u + off;
+      break;
+    }
+  }
+  if (ppc_halt == 0u) {
+    return;
+  }
+  m_summary.symbols["PPCHalt"] = ppc_halt;
+  disp.register_hle_override(ppc_halt, [](PpcContext&, mpt::mem::GuestMemory&) {
+    g_panic_dispatcher->halt_now("Guest PPCHalt");
+  });
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK override: PPCHalt @ 0x{:08X}", ppc_halt);
+
+  // OSPanic(file, line, fmt, ...) is variadic (its prologue tests CR bit 6 before spilling FPR
+  // args), references " in \"%s\" on line %d.\n" and ends in PPCHalt. OSReport is the target it
+  // calls most often (location line, back-chain header and one line per frame).
+  const std::uint32_t loc_str = find_cstring(mem1, " in \"%s\" on line %d.\n");
+  if (loc_str == 0u) {
+    return;
+  }
+  for (const std::uint32_t xref : find_address_xrefs(mem1, loc_str)) {
+    const std::uint32_t fn = find_function_start_backwards(mem1, xref);
+    if (fn == 0u) {
+      continue;
+    }
+    const std::uint32_t fn_off = fn - 0x80000000u;
+    bool variadic = false;
+    bool calls_halt = false;
+    std::unordered_map<std::uint32_t, int> bl_counts;
+    for (std::uint32_t off = fn_off; off + 4u <= 0x00600000u && off < fn_off + 0x400u; off += 4u) {
+      const std::uint32_t w = mpt::mem::read_be32(mem1 + off);
+      if (w == 0x4E800020u) {
+        break;
+      }
+      if (off < fn_off + 48u && (w & 0xFFFF0000u) == 0x40860000u) {
+        variadic = true; // bne cr1, skip_fpr_spill
+      }
+      if ((w & 0xFC000003u) == 0x48000001u) {
+        std::int32_t li = static_cast<std::int32_t>(w & 0x03FFFFFCu);
+        if (li & 0x02000000) {
+          li |= static_cast<std::int32_t>(0xFC000000u);
+        }
+        const std::uint32_t target = (0x80000000u + off) + static_cast<std::uint32_t>(li);
+        calls_halt = calls_halt || target == ppc_halt;
+        ++bl_counts[target];
+      }
+    }
+    if (!variadic || !calls_halt) {
+      continue;
+    }
+    std::uint32_t report_fn = 0;
+    int best = 1;
+    for (const auto& [target, count] : bl_counts) {
+      if (count > best) {
+        best = count;
+        report_fn = target;
+      }
+    }
+    if (report_fn == 0u) {
+      continue;
+    }
+    m_summary.symbols["OSPanic"] = fn;
+    m_summary.symbols["OSReport"] = report_fn;
+    disp.register_hle_override(report_fn, [](PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+      log_guest_text("[OSReport] ", format_guest_printf(ctx, mem, ctx.gpr[3], 4u));
+    });
+    disp.register_hle_override(fn, [](PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+      const std::string file = WiiOsRuntime::read_guest_cstr(mem, ctx.gpr[3], 256);
+      const std::uint32_t line = ctx.gpr[4];
+      const std::string msg = format_guest_printf(ctx, mem, ctx.gpr[5], 6u);
+      log_guest_text("[OSPanic] ", file + ":" + std::to_string(line) + ": " + msg);
+      g_panic_dispatcher->halt_now("Guest OSPanic at " + file + ":" + std::to_string(line) +
+                                   ": " + msg);
+    });
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+                 "  SDK override: OSPanic @ 0x{:08X}, OSReport @ 0x{:08X}", fn, report_fn);
+    break;
+  }
+}
+
+void SdkHleManager::discover_wud_get_status(const std::uint8_t* mem1, RuntimeDispatcher& disp) {
+  // WUDGetStatus (wud.a) shape, returning the signed status byte of the WUD control block:
+  //   stwu r1,-16(r1); mflr r0; stw r0,20(r1); stw r31,12(r1); bl OSDisableInterrupts;
+  //   lis r4,hi; addi r4,r4,lo; lbz r31,off(r4); bl OSRestoreInterrupts; extsb r3,r31; lwz r31,12(r1)
+  // WPADGetStatus is a tail call (`b WUDGetStatus`). With BTE_Init bypassed the WUD state machine
+  // never reaches its "setup" state, so we report WPAD_STATE_SETUP (3) once WUDInit has run.
+  struct Masked {
+    std::uint32_t mask;
+    std::uint32_t value;
+  };
+  static constexpr Masked kPattern[] = {
+      {0xFFFFFFFFu, 0x9421FFF0u}, {0xFFFFFFFFu, 0x7C0802A6u}, {0xFFFFFFFFu, 0x90010014u},
+      {0xFFFFFFFFu, 0x93E1000Cu}, {0xFC000003u, 0x48000001u}, {0xFFFF0000u, 0x3C800000u},
+      {0xFFFF0000u, 0x38840000u}, {0xFFFF0000u, 0x8BE40000u}, {0xFC000003u, 0x48000001u},
+      {0xFFFFFFFFu, 0x7FE30774u}, {0xFFFFFFFFu, 0x83E1000Cu},
+  };
+  constexpr std::uint32_t kPatternLen = static_cast<std::uint32_t>(std::size(kPattern));
+
+  std::uint32_t lo_bound = 0x6000u;
+  std::uint32_t hi_bound = 0x00600000u;
+  if (auto it = m_summary.symbols.find("WUDInit"); it != m_summary.symbols.end()) {
+    // Restrict the search to the wud.a module neighbourhood around WUDInit.
+    const std::uint32_t center = it->second - 0x80000000u;
+    lo_bound = center > 0x4000u ? center - 0x4000u : 0x6000u;
+    hi_bound = std::min<std::uint32_t>(center + 0x4000u, 0x00600000u);
+  } else {
+    return;
+  }
+
+  std::uint32_t found = 0;
+  int matches = 0;
+  for (std::uint32_t off = lo_bound; off + kPatternLen * 4u <= hi_bound; off += 4u) {
+    bool ok = true;
+    for (std::uint32_t k = 0; k < kPatternLen; ++k) {
+      if ((mpt::mem::read_be32(mem1 + off + k * 4u) & kPattern[k].mask) != kPattern[k].value) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      ++matches;
+      if (found == 0u) found = 0x80000000u + off;
+    }
+  }
+  if (matches != 1) {
+    MPT_LOG_WARN(mpt::diag::LogCategory::Input,
+                 "WUDGetStatus signature matched {} candidate(s) near WUDInit; not overriding.",
+                 matches);
+    return;
+  }
+
+  m_summary.symbols["WUDGetStatus"] = found;
+  disp.register_hle_override(found, [](PpcContext& ctx, mpt::mem::GuestMemory&) {
+    ctx.gpr[3] = kWpadStateSetup;
+  });
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+               "  SDK override: WUDGetStatus @ 0x{:08X} -> WPAD_STATE_SETUP ({})", found,
+               kWpadStateSetup);
 }
 
 std::int32_t SdkHleManager::ios_open(std::string_view path) {

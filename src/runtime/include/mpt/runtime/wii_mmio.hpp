@@ -4,6 +4,7 @@
 #include "mpt/runtime/ppc_context.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <span>
 #include <string>
@@ -46,6 +47,10 @@ public:
   void trigger_pe_finish_irq();
   void trigger_pe_token_irq(std::uint16_t token, bool raise_irq);
 
+  // DSP mailbox model: queue a DSP->CPU mail (bit 31 = valid) and optionally raise DSPINT.
+  void push_dsp_mail(std::uint32_t mail, bool raise_dspint);
+  std::uint64_t dsp_tasks_booted() const noexcept { return m_dsp_tasks_booted; }
+
   std::uint32_t read_register(std::uint32_t addr, std::uint32_t size);
   void write_register(std::uint32_t addr, std::uint32_t size, std::uint32_t value);
 
@@ -79,6 +84,9 @@ private:
   std::uint32_t m_vi_hcount = 0;
   std::uint32_t m_vi_read_div = 0;
   std::uint32_t m_di_last_error = 0;
+  std::deque<std::uint32_t> m_dsp_out_mail;
+  std::uint32_t m_dsp_last_cpu_mail = 0;
+  std::uint64_t m_dsp_tasks_booted = 0;
 };
 
 } // namespace mpt::rt
