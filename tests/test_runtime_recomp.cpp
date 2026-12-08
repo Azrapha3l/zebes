@@ -4,6 +4,8 @@
 #include "mpt/disc/rso_image.hpp"
 #include "mpt/disc/static_module.hpp"
 #include "mpt/gx/gx_fifo.hpp"
+#include "mpt/gx/gx_soft_raster.hpp"
+#include "mpt/gx/gx_texture.hpp"
 #include "mpt/memory/endian.hpp"
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/recomp/analyzer.hpp"
@@ -23,6 +25,7 @@
 
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -862,9 +865,15 @@ MPT_TEST(wii_mmio_di_ioctls_and_setting_txt) {
   MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0x52334D45u);
   MPT_CHECK_EQ(mem.read_u32(out_va + 0x18u), 0x5D1C9EA3u);
 
-  // 4) DVDLowGetCoverStatus (0x95) -> 2 (closed with disc)
-  MPT_CHECK_EQ(submit_di_ioctl(0x95u, 4u), 1);
+  // 4) DVDLowGetCoverStatus (0x88) -> 2 (closed with disc); DVDLowGetStatusRegister (0x95) and
+  //    DVDLowGetCoverRegister (0x7A) report no pending status / cover closed.
+  MPT_CHECK_EQ(submit_di_ioctl(0x88u, 4u), 1);
   MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 2u);
+  MPT_CHECK_EQ(submit_di_ioctl(0x95u, 4u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0u);
+  mem.write_u32(out_va + 0u, 0xFFFFFFFFu);
+  MPT_CHECK_EQ(submit_di_ioctl(0x7Au, 4u), 1);
+  MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0u);
 
   // 5) DVDLowRead (0x71) from word offset (0x100 >> 2)
   mem.write_u32(in_va + 4u, 0x40u);
@@ -1243,7 +1252,7 @@ MPT_TEST(gx_fifo_decodes_vertices_clear_color_and_xfb_snapshot) {
 
   // BP 0x52 PE_COPY_EXECUTE triggers XfbCopyCallback snapshot
   fifo.push_write(1u, 0x61u);
-  fifo.push_write(4u, 0x52000001u);
+  fifo.push_write(4u, 0x52004001u); // copy to XFB (bit 14)
 
   MPT_CHECK_EQ(callbacks, 1);
   MPT_CHECK_EQ(fifo.stats().draw_calls, 1u);
@@ -2003,4 +2012,185 @@ MPT_TEST(sdk_hle_wpad_pulsed_forced_buttons) {
   MPT_CHECK_EQ(pressed, 20);
   mpt::rt::SdkHleManager::set_wpad_forced_buttons(0u);
   mpt::rt::SdkHleManager::reset_wpad_emulation();
+}
+
+MPT_TEST(gx_fifo_display_list_indexed_transform_and_raster) {
+  mpt::mem::GuestMemory mem;
+  mpt::gx::GxFifoProcessor fifo;
+  fifo.set_memory_reader([&mem](std::uint32_t addr, std::uint8_t* dst, std::uint32_t size) {
+    const std::uint8_t* p = mem.translate_ram(addr, size);
+    if (p == nullptr) {
+      return false;
+    }
+    std::memcpy(dst, p, size);
+    return true;
+  });
+  mpt::gx::GxFrameSnapshot snap{};
+  int frames = 0;
+  fifo.set_xfb_copy_callback([&](const mpt::gx::GxFrameSnapshot& s) {
+    snap = s;
+    ++frames;
+  });
+  auto f32 = [](float f) { return std::bit_cast<std::uint32_t>(f); };
+  auto cp = [&](std::uint8_t reg, std::uint32_t v) {
+    fifo.push_write(1u, 0x08u);
+    fifo.push_write(1u, reg);
+    fifo.push_write(4u, v);
+  };
+  auto xf = [&](std::uint16_t addr, std::initializer_list<std::uint32_t> words) {
+    fifo.push_write(1u, 0x10u);
+    fifo.push_write(2u, static_cast<std::uint32_t>(words.size() - 1u));
+    fifo.push_write(2u, addr);
+    for (std::uint32_t w : words) {
+      fifo.push_write(4u, w);
+    }
+  };
+  auto bp = [&](std::uint32_t v) {
+    fifo.push_write(1u, 0x61u);
+    fifo.push_write(4u, v);
+  };
+
+  // Position matrix array (CP array 12): x += 0.25.
+  const float mtx[12] = {1, 0, 0, 0.25f, 0, 1, 0, 0, 0, 0, 1, 0};
+  for (std::uint32_t i = 0; i < 12u; ++i) {
+    mem.write_u32(0x80100000u + i * 4u, f32(mtx[i]));
+  }
+  // Position array (CP array 0): three XYZ F32 positions.
+  const float pos[9] = {-0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f, 0.5f, 0.0f};
+  for (std::uint32_t i = 0; i < 9u; ++i) {
+    mem.write_u32(0x80100100u + i * 4u, f32(pos[i]));
+  }
+  // Display list: indexed triangle 0,1,2 padded with NOPs to 32 bytes.
+  const std::uint8_t dl[6] = {0x90u, 0x00u, 0x03u, 0x00u, 0x01u, 0x02u};
+  for (std::uint32_t i = 0; i < 32u; ++i) {
+    mem.write_u8(0x80100200u + i, i < 6u ? dl[i] : 0u);
+  }
+
+  cp(0xACu, 0x00100000u); // matrix array base (physical)
+  cp(0xBCu, 48u);
+  cp(0xA0u, 0x00100100u); // position array base
+  cp(0xB0u, 12u);
+  cp(0x50u, 2u << 9);      // position: 8-bit index
+  cp(0x70u, 1u | (4u << 1)); // XYZ, F32
+  cp(0x30u, 0u);           // position matrix 0
+  // LOAD_INDX_A: matrix array index 0 -> XF 0x000, 12 words.
+  fifo.push_write(1u, 0x20u);
+  fifo.push_write(2u, 0u);
+  fifo.push_write(2u, (11u << 12) | 0u);
+  // Material color red from the register.
+  xf(0x100Cu, {0xFF0000FFu});
+  xf(0x100Eu, {0u});
+  xf(0x1010u, {0u});
+  // Viewport covering the 640x528 EFB (GX y up), orthographic projection with z -> -0.5.
+  xf(0x101Au, {f32(320.0f), f32(-264.0f), f32(16777215.0f), f32(342.0f + 320.0f), f32(342.0f + 264.0f),
+               f32(16777215.0f)});
+  xf(0x1020u, {f32(1.0f), 0u, f32(1.0f), 0u, f32(-1.0f), f32(-0.5f), 1u});
+  bp(0x49000000u);                      // copy source top-left 0,0
+  bp(0x4A000000u | 639u | (527u << 10)); // 640x528
+  // CALL_DL
+  fifo.push_write(1u, 0x40u);
+  fifo.push_write(4u, 0x00100200u);
+  fifo.push_write(4u, 32u);
+  bp(0x52004800u); // copy to XFB + clear
+
+  MPT_CHECK_EQ(frames, 1);
+  MPT_CHECK_EQ(fifo.stats().display_lists, 1u);
+  MPT_CHECK_EQ(fifo.stats().indexed_loads, 1u);
+  MPT_CHECK_EQ(fifo.stats().array_read_failures, 0u);
+  MPT_CHECK_EQ(fifo.stats().draw_calls, 1u);
+  MPT_CHECK_EQ(snap.width, 640u);
+  MPT_CHECK_EQ(snap.height, 528u);
+  MPT_CHECK_EQ(snap.vertices.size(), 3u);
+  MPT_CHECK_NEAR(snap.vertices[0].pos[0], -0.25f, 0.0001f);
+  MPT_CHECK_NEAR(snap.vertices[1].pos[0], 0.75f, 0.0001f);
+  MPT_CHECK_NEAR(snap.vertices[2].pos[1], 0.5f, 0.0001f);
+  MPT_CHECK_NEAR(snap.vertices[0].color[0], 1.0f, 0.002f);
+  MPT_CHECK_NEAR(snap.vertices[0].color[1], 0.0f, 0.002f);
+
+  // An EFB->texture copy neither presents nor counts as an XFB copy.
+  bp(0x52000800u);
+  MPT_CHECK_EQ(frames, 1);
+  MPT_CHECK_EQ(fifo.stats().efb_texture_copies, 1u);
+
+  // Centroid (NDC 0.25, -1/6 with GX y up) lands at pixel (400, 308); corners keep the clear color.
+  const auto img = mpt::gx::rasterize_snapshot(snap);
+  MPT_CHECK_EQ(img.width, 640u);
+  MPT_CHECK_EQ(img.height, 528u);
+  const std::size_t c = (308u * 640u + 400u) * 3u;
+  MPT_CHECK_EQ(img.rgb[c + 0u], 255u);
+  MPT_CHECK_EQ(img.rgb[c + 1u], 0u);
+  MPT_CHECK_EQ(img.rgb[c + 2u], 0u);
+  const std::size_t corner = (5u * 640u + 5u) * 3u;
+  MPT_CHECK(img.rgb[corner] != 255u);
+}
+
+MPT_TEST(wpad_hle_keyboard_mouse_fallback) {
+  mpt::rt::WpadHle wpad;
+  wpad.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, mpt::rt::pad_mask::kB, true);
+  mpt::rt::WpadKeyboardMouse km{};
+  km.a = true;
+  km.home = true;
+  km.up = true;
+  km.stick_x = -1.0f;
+  km.pointer_valid = true;
+  km.pointer_x = 0.5f;
+  km.pointer_y = -0.25f;
+  wpad.apply_keyboard_mouse(km);
+  const auto& st = wpad.state();
+  // Keyboard buttons are ORed with the gamepad's.
+  MPT_CHECK_EQ(st.buttons, static_cast<std::uint16_t>(mpt::rt::wpad_btn::kA | mpt::rt::wpad_btn::kB |
+                                                      mpt::rt::wpad_btn::kHome | mpt::rt::wpad_btn::kUp));
+  MPT_CHECK_EQ(st.stick_x, -127);
+  MPT_CHECK_NEAR(st.ir_x, 0.5f, 0.0001f);
+  MPT_CHECK_NEAR(st.ir_y, -0.25f, 0.0001f);
+
+  // Without a pointer the IR cursor keeps its position; a disconnected remote ignores keys.
+  wpad.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, 0u, true);
+  wpad.apply_keyboard_mouse(mpt::rt::WpadKeyboardMouse{});
+  MPT_CHECK_EQ(wpad.state().buttons, 0u);
+  MPT_CHECK_NEAR(wpad.state().ir_x, 0.5f, 0.0001f);
+  wpad.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, 0u, false);
+  wpad.apply_keyboard_mouse(km);
+  MPT_CHECK_EQ(wpad.state().buttons, 0u);
+}
+
+MPT_TEST(gx_texture_decodes_rgb5a3_i8_and_cmpr) {
+  // RGB5A3 4x4 block: opaque red (0xFC00) at (0,0), 3-bit alpha 0x7 + white 0x0FFF at (1,0).
+  std::vector<std::uint8_t> blk(32, 0u);
+  blk[0] = 0xFCu;
+  blk[1] = 0x00u;
+  blk[2] = 0x7Fu;
+  blk[3] = 0xFFu;
+  std::vector<std::uint8_t> rgba;
+  MPT_CHECK(mpt::gx::gx_decode_texture(5u, 4u, 4u, blk.data(), nullptr, 0u, 0u, rgba));
+  MPT_CHECK_EQ(rgba[0], 255u);
+  MPT_CHECK_EQ(rgba[1], 0u);
+  MPT_CHECK_EQ(rgba[3], 255u);
+  MPT_CHECK_EQ(rgba[4], 255u);
+  MPT_CHECK_EQ(rgba[7], 255u); // alpha 7 -> 255
+
+  // I8 8x4 tiles: a 16x4 texture is two tiles side by side.
+  std::vector<std::uint8_t> i8(64, 0u);
+  i8[32] = 0x80u; // first texel of the second tile = (8, 0)
+  MPT_CHECK_EQ(mpt::gx::gx_texture_size(1u, 16u, 4u), 64u);
+  MPT_CHECK(mpt::gx::gx_decode_texture(1u, 16u, 4u, i8.data(), nullptr, 0u, 0u, rgba));
+  MPT_CHECK_EQ(rgba[8u * 4u], 0x80u);
+  MPT_CHECK_EQ(rgba[0], 0u);
+
+  // CMPR: one 8x8 block of four sub-blocks; sub-block 0 uses color0 (white) everywhere.
+  std::vector<std::uint8_t> cmpr(32, 0u);
+  cmpr[0] = 0xFFu;
+  cmpr[1] = 0xFFu; // c0 = white, c1 = black, indices 0
+  MPT_CHECK_EQ(mpt::gx::gx_texture_size(14u, 8u, 8u), 32u);
+  MPT_CHECK(mpt::gx::gx_decode_texture(14u, 8u, 8u, cmpr.data(), nullptr, 0u, 0u, rgba));
+  MPT_CHECK_EQ(rgba[0], 255u);
+  MPT_CHECK_EQ(rgba[(0u * 8u + 4u) * 4u], 0u); // sub-block 1 (black, c0 == c1 -> index 0 = black)
+
+  // C8 with an RGB565 palette.
+  std::vector<std::uint8_t> c8(32, 0u);
+  c8[0] = 1u;
+  const std::uint8_t tlut[4] = {0x00u, 0x00u, 0x07u, 0xE0u}; // entry 1 = pure green
+  MPT_CHECK(mpt::gx::gx_decode_texture(9u, 8u, 4u, c8.data(), tlut, 2u, 1u, rgba));
+  MPT_CHECK_EQ(rgba[0], 0u);
+  MPT_CHECK_EQ(rgba[1], 255u);
 }

@@ -3,33 +3,64 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <vector>
 
 namespace mpt::gx {
 
+// Vertex as handed to the host renderers: `pos` is in GX view space (after the position matrix),
+// the batch's `mvp` maps it to clip space.
 struct GxVertex {
   std::array<float, 3> pos{};
   std::array<float, 4> color{1.0f, 1.0f, 1.0f, 1.0f};
   std::array<float, 2> uv{};
 };
 
+// Texture decoded to RGBA8 for a frame snapshot (only when texture decoding is enabled).
+struct GxTexture {
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t format = 0;
+  std::uint32_t address = 0; // physical
+  std::vector<std::uint8_t> rgba;
+};
+
 struct GxDrawBatch {
   std::uint8_t primitive = 0;
   std::uint32_t first_vertex = 0;
   std::uint32_t vertex_count = 0;
+  // Column-major (GLSL) view-space -> clip-space matrix: GX projection, then the GX viewport mapped
+  // onto the presented XFB copy rectangle. Clip z follows Vulkan (0 = near, w = far).
   std::array<float, 16> mvp{
       1.0f, 0.0f, 0.0f, 0.0f,
       0.0f, 1.0f, 0.0f, 0.0f,
       0.0f, 0.0f, 1.0f, 0.0f,
       0.0f, 0.0f, 0.0f, 1.0f,
   };
+  // PE z mode (BP 0x40) at draw time.
+  bool z_enable = false;
+  std::uint8_t z_func = 7; // GX_ALWAYS
+  bool z_update = false;
+  // TEV stage 0 texture (index into GxFrameSnapshot::textures, -1 = none) and its wrap modes
+  // (0 clamp, 1 repeat, 2 mirror).
+  // PE blend mode (BP 0x41): blending enabled, source/destination factors (GX_BL_*).
+  bool blend = false;
+  std::uint8_t blend_src = 4; // GX_BL_SRCALPHA
+  std::uint8_t blend_dst = 5; // GX_BL_INVSRCALPHA
+  std::int32_t texture = -1;
+  std::uint8_t wrap_s = 0;
+  std::uint8_t wrap_t = 0;
 };
 
 struct GxFrameSnapshot {
   std::array<float, 4> clear_color{0.025f, 0.045f, 0.065f, 1.0f};
   std::vector<GxVertex> vertices;
   std::vector<GxDrawBatch> batches;
+  std::vector<GxTexture> textures;
   std::uint64_t frame_index = 0;
+  // Size of the EFB rectangle copied to the XFB (BP 0x4A).
+  std::uint32_t width = 640;
+  std::uint32_t height = 480;
 };
 
 struct GxFifoStats {
@@ -41,6 +72,13 @@ struct GxFifoStats {
   std::uint64_t draw_calls = 0;
   std::uint64_t vertices_submitted = 0;
   std::uint64_t xfb_copies = 0;
+  std::uint64_t efb_texture_copies = 0;
+  std::uint64_t display_lists = 0;
+  std::uint64_t indexed_loads = 0;
+  std::uint64_t array_read_failures = 0;
+  std::uint64_t textures_decoded = 0;
+  std::uint64_t tlut_loads = 0;
+  std::uint64_t efb_copies_rendered = 0;
   std::uint64_t pe_finishes = 0;
   std::uint64_t pe_tokens = 0;
   std::uint64_t unknown_opcodes = 0;
@@ -49,15 +87,25 @@ struct GxFifoStats {
 using PeFinishCallback = std::function<void()>;
 using PeTokenCallback = std::function<void(std::uint16_t token, bool raise_irq)>;
 using XfbCopyCallback = std::function<void(const GxFrameSnapshot& frame)>;
+// Copies `size` bytes of guest memory at physical/effective `addr` into `dst`; false if unmapped.
+using MemoryReadFn = std::function<bool(std::uint32_t addr, std::uint8_t* dst, std::uint32_t size)>;
 
 class GxFifoProcessor {
 public:
+  static constexpr float kEfbWidth = 640.0f;
+  static constexpr float kEfbHeight = 528.0f;
+  static constexpr float kViewportOffset = 342.0f; // XF viewport origin bias
+
   GxFifoProcessor();
 
   void reset();
   void set_pe_finish_callback(PeFinishCallback cb) { m_pe_finish_cb = std::move(cb); }
   void set_pe_token_callback(PeTokenCallback cb) { m_pe_token_cb = std::move(cb); }
   void set_xfb_copy_callback(XfbCopyCallback cb) { m_xfb_copy_cb = std::move(cb); }
+  // Needed for display lists (CALL_DL), indexed XF loads and indexed vertex attributes.
+  void set_memory_reader(MemoryReadFn fn) { m_mem_read = std::move(fn); }
+  // Decode the TEV stage 0 texture of every draw into the frame snapshot (costly; for frame dumps).
+  void set_decode_textures(bool on) { m_decode_textures = on; }
   void push_write(std::uint32_t size, std::uint32_t value);
 
   const GxFifoStats& stats() const noexcept { return m_stats; }
@@ -66,9 +114,33 @@ public:
   std::uint32_t xf_reg(std::uint16_t addr) const noexcept;
 
 private:
+  struct VtxLayout {
+    std::uint32_t size = 0;
+    bool has_pnmtx = false;
+    std::uint32_t texmtx_count = 0;
+    std::array<std::uint32_t, 12> mode{};   // 0 pos, 1 nrm, 2 clr0, 3 clr1, 4..11 tex0..7
+    std::array<std::uint32_t, 12> direct{}; // bytes of the attribute when sent directly
+    std::uint32_t nrm_indices = 1;          // NBT3 normals carry three indices
+    std::uint32_t pos_cnt = 3, pos_type = 4, pos_frac = 0;
+    std::uint32_t clr0_type = 5;
+    std::uint32_t tex0_cnt = 2, tex0_type = 4, tex0_frac = 0;
+  };
+
   void try_consume();
-  std::uint32_t compute_vertex_size(std::uint8_t vat_idx) const noexcept;
-  GxVertex decode_vertex(std::uint8_t vat_idx, const std::uint8_t* ptr) const noexcept;
+  // Executes complete commands from `data`; returns the bytes consumed. `depth` > 0 inside a
+  // display list (nested CALL_DL is ignored, as on hardware).
+  std::size_t process(const std::uint8_t* data, std::size_t size, int depth);
+  void handle_bp(std::uint32_t data);
+  void handle_indexed_load(std::uint8_t op, std::uint16_t index, std::uint16_t addr_len);
+  void call_display_list(std::uint32_t addr, std::uint32_t size, int depth);
+  VtxLayout layout(std::uint8_t vat_idx) const noexcept;
+  GxVertex decode_vertex(const VtxLayout& lay, const std::uint8_t* ptr);
+  bool fetch_attr(std::uint32_t array, std::uint32_t index, std::uint8_t* dst, std::uint32_t size);
+  std::array<float, 16> efb_mvp() const noexcept;
+  float xf_float(std::uint16_t addr) const noexcept;
+  std::int32_t stage0_texture(std::uint8_t& wrap_s, std::uint8_t& wrap_t);
+  void capture_efb_copy(std::uint32_t copy_cmd);
+  void load_tlut(std::uint32_t value);
 
   std::vector<std::uint8_t> m_buffer;
   std::array<std::uint32_t, 256> m_cp_regs{};
@@ -82,6 +154,18 @@ private:
   PeFinishCallback m_pe_finish_cb;
   PeTokenCallback m_pe_token_cb;
   XfbCopyCallback m_xfb_copy_cb;
+  MemoryReadFn m_mem_read;
+  bool m_decode_textures = false;
+  std::vector<GxTexture> m_pending_textures;
+  struct TexKey {
+    std::uint32_t addr, image0, tlut, tlut_gen;
+  };
+  std::vector<TexKey> m_tex_keys;
+  std::vector<std::uint8_t> m_tmem; // texture memory (TLUTs only), allocated on first TLUT load
+  std::uint32_t m_tlut_gen = 0;
+  // EFB -> texture copies rasterized on the host (texture decoding only), by destination address.
+  // Guest memory is not written: lookups of these addresses use the host image instead.
+  std::map<std::uint32_t, GxTexture> m_efb_copies;
 };
 
 } // namespace mpt::gx

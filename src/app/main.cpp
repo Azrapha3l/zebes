@@ -8,6 +8,7 @@
 #include "mpt/disc/static_module.hpp"
 #include "mpt/disc/rvz_reader.hpp"
 #include "mpt/gx/gx_fifo.hpp"
+#include "mpt/gx/gx_soft_raster.hpp"
 #include "mpt/gfx/vulkan/gx_vk_renderer.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/input/input_manager.hpp"
@@ -78,6 +79,9 @@ struct CliOptions {
   std::uint16_t wpad_hold = 0;                                       // --wpad-hold <hex buttons>
   bool wpad_pulse = false;                                           // --wpad-pulse <hex buttons>
   std::uint32_t profile_hi = 0;
+  std::filesystem::path dump_frames_dir; // --dump-frames <dir>: software-rasterized PPMs of XFB copies
+  std::uint64_t dump_every = 60;         // --dump-every <n>: dump every n-th XFB copy
+  std::uint64_t max_frames = 0;          // --max-frames <n>: end --boot-test after n XFB copies
 };
 
 CliOptions parse_cli(int argc, char** argv) {
@@ -110,6 +114,12 @@ CliOptions parse_cli(int argc, char** argv) {
       char* end = nullptr;
       opts.profile_lo = static_cast<std::uint32_t>(std::strtoul(argv[++i], &end, 16));
       opts.profile_hi = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0u;
+    } else if (std::strcmp(argv[i], "--dump-frames") == 0 && i + 1 < argc) {
+      opts.dump_frames_dir = argv[++i];
+    } else if (std::strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
+      opts.max_frames = std::strtoull(argv[++i], nullptr, 10);
+    } else if (std::strcmp(argv[i], "--dump-every") == 0 && i + 1 < argc) {
+      opts.dump_every = std::max<std::uint64_t>(1u, std::strtoull(argv[++i], nullptr, 10));
     } else if (std::strcmp(argv[i], "--dump-ram") == 0 && i + 1 < argc) {
       opts.dump_ram_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--halt-on-unmapped") == 0) {
@@ -242,6 +252,54 @@ int main(int argc, char** argv) {
       audio.push_pcm_be16(ptr, bytes);
     }
   });
+  gx_fifo.set_memory_reader([&mem](std::uint32_t addr, std::uint8_t* dst, std::uint32_t size) {
+    const std::uint8_t* ptr = mem.translate_ram(addr, size);
+    if (ptr == nullptr) {
+      return false;
+    }
+    std::memcpy(dst, ptr, size);
+    return true;
+  });
+  // --dump-frames: rasterize every n-th presented frame on the CPU and write it as a PPM.
+  std::atomic<std::uint64_t> frames_dumped{0};
+  if (!cli.dump_frames_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(cli.dump_frames_dir, ec);
+    gx_fifo.set_decode_textures(true);
+  }
+  auto dump_frame = [&cli, &frames_dumped](const mpt::gx::GxFrameSnapshot& snap) {
+    if (cli.dump_frames_dir.empty() || snap.frame_index % cli.dump_every != 0u) {
+      return;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "frame_%06llu.ppm", static_cast<unsigned long long>(snap.frame_index));
+    const auto img = mpt::gx::rasterize_snapshot(snap);
+    if (mpt::gx::write_ppm((cli.dump_frames_dir / name).string(), img)) {
+      frames_dumped.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Batch summary next to the image: primitive, vertex count, texture, z mode, first vertex.
+    std::snprintf(name, sizeof(name), "frame_%06llu.txt", static_cast<unsigned long long>(snap.frame_index));
+    if (std::FILE* f = std::fopen((cli.dump_frames_dir / name).string().c_str(), "w")) {
+      std::fprintf(f, "frame %llu %ux%u batches=%zu vertices=%zu textures=%zu clear=%.3f,%.3f,%.3f\n",
+                   static_cast<unsigned long long>(snap.frame_index), snap.width, snap.height,
+                   snap.batches.size(), snap.vertices.size(), snap.textures.size(), snap.clear_color[0],
+                   snap.clear_color[1], snap.clear_color[2]);
+      for (const auto& t : snap.textures) {
+        std::fprintf(f, "tex addr=%08X fmt=%u %ux%u\n", t.address, t.format, t.width, t.height);
+      }
+      for (const auto& b : snap.batches) {
+        std::fprintf(f, "prim=%02X n=%u tex=%d wrap=%u/%u z=%d/%u/%d", b.primitive, b.vertex_count, b.texture,
+                     b.wrap_s, b.wrap_t, b.z_enable ? 1 : 0, b.z_func, b.z_update ? 1 : 0);
+        if (b.vertex_count != 0u && b.first_vertex < snap.vertices.size()) {
+          const auto& v = snap.vertices[b.first_vertex];
+          std::fprintf(f, " v0=(%.2f,%.2f,%.2f) rgba=(%.2f,%.2f,%.2f,%.2f) uv=(%.3f,%.3f)", v.pos[0], v.pos[1],
+                       v.pos[2], v.color[0], v.color[1], v.color[2], v.color[3], v.uv[0], v.uv[1]);
+        }
+        std::fprintf(f, "\n");
+      }
+      std::fclose(f);
+    }
+  };
   gx_fifo.set_pe_finish_callback([&mmio]() { mmio.trigger_pe_finish_irq(); });
   gx_fifo.set_pe_token_callback([&mmio](std::uint16_t tok, bool irq) {
     mmio.trigger_pe_token_irq(tok, irq);
@@ -388,6 +446,14 @@ int main(int argc, char** argv) {
     dispatcher.set_profile_range(cli.profile_lo, cli.profile_hi);
     mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold, cli.wpad_pulse);
     start_guest_clock(cli.realtime);
+    if (!cli.dump_frames_dir.empty() || cli.max_frames > 0u) {
+      gx_fifo.set_xfb_copy_callback([&cli, &dispatcher, &dump_frame](const mpt::gx::GxFrameSnapshot& snap) {
+        dump_frame(snap);
+        if (cli.max_frames > 0u && snap.frame_index == cli.max_frames) {
+          dispatcher.request_halt("Frame budget (" + std::to_string(cli.max_frames) + " XFB copies)");
+        }
+      });
+    }
 
     // Records the guest call stack at the first unmapped access (and optionally halts there).
     std::uint32_t first_unmapped_addr = 0;
@@ -460,6 +526,16 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(gstats.vertices_submitted),
                 static_cast<unsigned long long>(gstats.xfb_copies),
                 static_cast<unsigned long long>(gstats.unknown_opcodes));
+    std::printf("GxDetail: EfbTexCopies=%llu DisplayLists=%llu IndexedLoads=%llu ArrayReadFailures=%llu FramesDumped=%llu TexturesDecoded=%llu TlutLoads=%llu\n",
+                static_cast<unsigned long long>(gstats.efb_texture_copies),
+                static_cast<unsigned long long>(gstats.display_lists),
+                static_cast<unsigned long long>(gstats.indexed_loads),
+                static_cast<unsigned long long>(gstats.array_read_failures),
+                static_cast<unsigned long long>(frames_dumped.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(gstats.textures_decoded),
+                static_cast<unsigned long long>(gstats.tlut_loads));
+    std::printf("Nand: Files=%zu Writes=%llu\n", mmio.nand_file_count(),
+                static_cast<unsigned long long>(mmio.nand_writes()));
     std::printf("GuestThreads: Started=%llu Switches=%llu DspTasks=%llu\n",
                 static_cast<unsigned long long>(
                     mpt::rt::GuestThreadSwitcher::instance().threads_started()),
@@ -616,7 +692,8 @@ int main(int argc, char** argv) {
   // Guest XFB copies arrive on the guest thread; the renderer copies them under its own lock and
   // the main thread presents the latest one each host frame.
   std::atomic<std::uint64_t> guest_xfb_copies{0};
-  gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies](const mpt::gx::GxFrameSnapshot& snap) {
+  gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame](const mpt::gx::GxFrameSnapshot& snap) {
+    dump_frame(snap);
     gx_renderer.submit_frame(snap);
     guest_xfb_copies.fetch_add(1, std::memory_order_relaxed);
   });
@@ -725,6 +802,48 @@ int main(int argc, char** argv) {
       // SDL stick Y grows downward; WpadHle expects positive = up.
       wpad_input.update_from_gamepad(pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x,
                                      -pad.right_stick.y, menu.is_open() ? 0u : pad_buttons, true);
+      // Keyboard/mouse fallback: Enter/Space/left click = A, Backspace/right click = B,
+      // arrows = D-pad, Esc/H = HOME, 1/2, =/- = Plus/Minus, WASD = Nunchuk stick,
+      // Shift = C, Ctrl = Z, mouse = IR pointer.
+      if (!menu.is_open()) {
+        mpt::rt::WpadKeyboardMouse km{};
+        if (SDL_GetKeyboardFocus() == window) {
+          const bool* keys = SDL_GetKeyboardState(nullptr);
+          const bool alt = (SDL_GetModState() & SDL_KMOD_ALT) != 0;
+          km.a = (keys[SDL_SCANCODE_RETURN] && !alt) || keys[SDL_SCANCODE_SPACE];
+          km.b = keys[SDL_SCANCODE_BACKSPACE];
+          km.one = keys[SDL_SCANCODE_1];
+          km.two = keys[SDL_SCANCODE_2];
+          km.plus = keys[SDL_SCANCODE_EQUALS] || keys[SDL_SCANCODE_KP_PLUS];
+          km.minus = keys[SDL_SCANCODE_MINUS] || keys[SDL_SCANCODE_KP_MINUS];
+          km.home = keys[SDL_SCANCODE_ESCAPE] || keys[SDL_SCANCODE_H];
+          km.up = keys[SDL_SCANCODE_UP];
+          km.down = keys[SDL_SCANCODE_DOWN];
+          km.left = keys[SDL_SCANCODE_LEFT];
+          km.right = keys[SDL_SCANCODE_RIGHT];
+          km.c = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+          km.z = keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
+          km.stick_x = (keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
+          km.stick_y = (keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
+        }
+        if (SDL_GetMouseFocus() == window) {
+          float mx = 0.0f;
+          float my = 0.0f;
+          const SDL_MouseButtonFlags mb = SDL_GetMouseState(&mx, &my);
+          int ww = 0;
+          int wh = 0;
+          SDL_GetWindowSize(window, &ww, &wh);
+          if (ww > 0 && wh > 0 && mx >= 0.0f && my >= 0.0f && mx < static_cast<float>(ww) &&
+              my < static_cast<float>(wh)) {
+            km.pointer_valid = true;
+            km.pointer_x = mx / static_cast<float>(ww) * 2.0f - 1.0f;
+            km.pointer_y = 1.0f - my / static_cast<float>(wh) * 2.0f;
+            km.a = km.a || (mb & SDL_BUTTON_LMASK) != 0u;
+            km.b = km.b || (mb & SDL_BUTTON_RMASK) != 0u;
+          }
+        }
+        wpad_input.apply_keyboard_mouse(km);
+      }
       mpt::rt::SdkHleManager::publish_wpad_input(wpad_input);
       if (!guest_end_logged && guest_finished.load(std::memory_order_acquire)) {
         guest_end_logged = true;

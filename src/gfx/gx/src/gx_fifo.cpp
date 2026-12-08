@@ -1,7 +1,15 @@
 #include "mpt/gx/gx_fifo.hpp"
+#include "mpt/gx/gx_soft_raster.hpp"
+#include "mpt/gx/gx_texture.hpp"
 #include "mpt/diagnostics/log.hpp"
 
+#include <algorithm>
+#include <bit>
 #include <cstring>
+
+// GX command-processor stream decoder. Register/command layouts follow the documented GX hardware
+// interface (CP/XF/BP register maps, LOAD_INDX and CALL_DL formats, XF projection/viewport blocks);
+// see docs/ThirdParty.md for the references consulted.
 
 namespace mpt::gx {
 namespace {
@@ -15,38 +23,109 @@ std::uint32_t read_be32_buf(const std::uint8_t* p) noexcept {
          (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
 }
 
-// GX VAT component count + format byte size helper for vertex descriptor stride calculation.
-std::uint32_t direct_attr_bytes(std::uint32_t fmt, std::uint32_t cnt_is_multi, std::uint32_t comps_multi) noexcept {
-  const std::uint32_t comps = cnt_is_multi ? comps_multi : 1u;
-  switch (fmt) {
-  case 0: // U8
-  case 1: // S8
-    return comps * 1u;
-  case 2: // U16
-  case 3: // S16
-    return comps * 2u;
-  case 4: // F32
-    return comps * 4u;
+// Bytes per component of a GX vertex component type (U8, S8, U16, S16, F32).
+std::uint32_t comp_bytes(std::uint32_t type) noexcept {
+  switch (type) {
+  case 0:
+  case 1:
+    return 1u;
+  case 2:
+  case 3:
+    return 2u;
   default:
-    return comps * 4u;
+    return 4u;
   }
 }
 
+// Bytes of a GX color attribute: RGB565, RGB8, RGBX8, RGBA4, RGBA6, RGBA8.
 std::uint32_t color_bytes(std::uint32_t fmt) noexcept {
   switch (fmt) {
-  case 0: // RGB565
-  case 1: // RGB8 -> 24-bit? wait: GX 0=RGB565(2B), 1=RGB8(3B), 2=RGBX8(4B), 3=RGBA4(2B), 4=RGBA6(3B), 5=RGBA8(4B)
-    return fmt == 0 ? 2u : 3u;
-  case 2:
-    return 4u;
+  case 0:
   case 3:
     return 2u;
+  case 1:
   case 4:
     return 3u;
-  case 5:
-    return 4u;
   default:
     return 4u;
+  }
+}
+
+float read_comp(const std::uint8_t*& p, std::uint32_t type, float scale) noexcept {
+  switch (type) {
+  case 0: {
+    const float r = static_cast<float>(*p) * scale;
+    ++p;
+    return r;
+  }
+  case 1: {
+    const float r = static_cast<float>(static_cast<std::int8_t>(*p)) * scale;
+    ++p;
+    return r;
+  }
+  case 2: {
+    const float r = static_cast<float>(read_be16_buf(p)) * scale;
+    p += 2;
+    return r;
+  }
+  case 3: {
+    const float r = static_cast<float>(static_cast<std::int16_t>(read_be16_buf(p))) * scale;
+    p += 2;
+    return r;
+  }
+  case 4: {
+    const float r = std::bit_cast<float>(read_be32_buf(p));
+    p += 4;
+    return r;
+  }
+  default:
+    p += 4;
+    return 0.0f;
+  }
+}
+
+std::array<float, 4> decode_color(const std::uint8_t* p, std::uint32_t fmt) noexcept {
+  switch (fmt) {
+  case 0: { // RGB565
+    const std::uint16_t raw = read_be16_buf(p);
+    return {static_cast<float>((raw >> 11) & 0x1Fu) / 31.0f, static_cast<float>((raw >> 5) & 0x3Fu) / 63.0f,
+            static_cast<float>(raw & 0x1Fu) / 31.0f, 1.0f};
+  }
+  case 1: // RGB8
+  case 2: // RGBX8
+    return {static_cast<float>(p[0]) / 255.0f, static_cast<float>(p[1]) / 255.0f,
+            static_cast<float>(p[2]) / 255.0f, 1.0f};
+  case 3: { // RGBA4
+    const std::uint16_t raw = read_be16_buf(p);
+    return {static_cast<float>((raw >> 12) & 0xFu) / 15.0f, static_cast<float>((raw >> 8) & 0xFu) / 15.0f,
+            static_cast<float>((raw >> 4) & 0xFu) / 15.0f, static_cast<float>(raw & 0xFu) / 15.0f};
+  }
+  case 4: { // RGBA6
+    const std::uint32_t raw =
+        (static_cast<std::uint32_t>(p[0]) << 16) | (static_cast<std::uint32_t>(p[1]) << 8) | p[2];
+    return {static_cast<float>((raw >> 18) & 0x3Fu) / 63.0f, static_cast<float>((raw >> 12) & 0x3Fu) / 63.0f,
+            static_cast<float>((raw >> 6) & 0x3Fu) / 63.0f, static_cast<float>(raw & 0x3Fu) / 63.0f};
+  }
+  default: // RGBA8
+    return {static_cast<float>(p[0]) / 255.0f, static_cast<float>(p[1]) / 255.0f,
+            static_cast<float>(p[2]) / 255.0f, static_cast<float>(p[3]) / 255.0f};
+  }
+}
+
+constexpr std::uint32_t kOne = 0x3F800000u; // 1.0f
+
+// Maps batches whose mvp covers the whole 640x528 EFB onto the EFB rectangle (left, top, w, h).
+void remap_to_rect(std::vector<GxDrawBatch>& batches, float left, float top, float width, float height) {
+  const float ax = GxFifoProcessor::kEfbWidth / width;
+  const float bx = (GxFifoProcessor::kEfbWidth - 2.0f * left) / width - 1.0f;
+  const float ay = GxFifoProcessor::kEfbHeight / height;
+  const float by = (GxFifoProcessor::kEfbHeight - 2.0f * top) / height - 1.0f;
+  for (auto& b : batches) {
+    for (int c = 0; c < 4; ++c) {
+      float* col = &b.mvp[static_cast<std::size_t>(c * 4)];
+      col[0] = ax * col[0] + bx * col[3];
+      col[1] = ay * col[1] + by * col[3];
+    }
   }
 }
 
@@ -61,15 +140,33 @@ void GxFifoProcessor::reset() {
   m_cp_regs.fill(0u);
   m_bp_regs.fill(0u);
   m_xf_regs.fill(0u);
+  // Benign defaults until the game loads its own state: position matrix 0 = identity, both color
+  // channels take the material color from the vertex (GXInit's default).
+  m_xf_regs[0] = kOne;
+  m_xf_regs[5] = kOne;
+  m_xf_regs[10] = kOne;
+  m_xf_regs[0x100E] = 1u;
+  m_xf_regs[0x100F] = 1u;
+  m_xf_regs[0x1010] = 1u;
+  m_xf_regs[0x1011] = 1u;
   m_clear_color = {0.025f, 0.045f, 0.065f, 1.0f};
   m_pending_vertices.clear();
   m_pending_batches.clear();
+  m_pending_textures.clear();
+  m_tex_keys.clear();
+  m_tmem.clear();
+  m_tlut_gen = 0;
+  m_efb_copies.clear();
   m_frame_counter = 0;
   m_stats = GxFifoStats{};
 }
 
 std::uint32_t GxFifoProcessor::xf_reg(std::uint16_t addr) const noexcept {
   return (addr < m_xf_regs.size()) ? m_xf_regs[addr] : 0u;
+}
+
+float GxFifoProcessor::xf_float(std::uint16_t addr) const noexcept {
+  return std::bit_cast<float>(xf_reg(addr));
 }
 
 void GxFifoProcessor::push_write(std::uint32_t size, std::uint32_t value) {
@@ -90,303 +187,564 @@ void GxFifoProcessor::push_write(std::uint32_t size, std::uint32_t value) {
   try_consume();
 }
 
-std::uint32_t GxFifoProcessor::compute_vertex_size(std::uint8_t vat_idx) const noexcept {
+GxFifoProcessor::VtxLayout GxFifoProcessor::layout(std::uint8_t vat_idx) const noexcept {
   const std::uint8_t vat = vat_idx & 7u;
-  const std::uint32_t vcd_lo = m_cp_regs[0x50u + vat];
-  const std::uint32_t vcd_hi = m_cp_regs[0x60u + vat];
+  // VCD_LO/HI are single registers shared by all eight vertex formats.
+  const std::uint32_t vcd_lo = m_cp_regs[0x50u];
+  const std::uint32_t vcd_hi = m_cp_regs[0x60u];
   const std::uint32_t vat_a = m_cp_regs[0x70u + vat];
   const std::uint32_t vat_b = m_cp_regs[0x80u + vat];
   const std::uint32_t vat_c = m_cp_regs[0x90u + vat];
 
-  auto mode_bytes = [&](std::uint32_t mode, std::uint32_t direct_bytes) -> std::uint32_t {
-    if (mode == 0u) return 0u;
-    if (mode == 1u) return direct_bytes;
-    if (mode == 2u) return 1u;
-    return 2u;
-  };
-
-  std::uint32_t total = 0;
-  // Matrix indices (1 byte each if enabled)
-  if (vcd_lo & (1u << 0)) ++total; // PMTXIDX
+  VtxLayout lay{};
+  lay.has_pnmtx = (vcd_lo & 1u) != 0u;
   for (std::uint32_t b = 1u; b <= 8u; ++b) {
-    if (vcd_lo & (1u << b)) ++total; // T0MTXIDX..T7MTXIDX
+    lay.texmtx_count += (vcd_lo >> b) & 1u;
+  }
+  lay.mode[0] = (vcd_lo >> 9) & 3u;
+  lay.mode[1] = (vcd_lo >> 11) & 3u;
+  lay.mode[2] = (vcd_lo >> 13) & 3u;
+  lay.mode[3] = (vcd_lo >> 15) & 3u;
+  for (std::uint32_t t = 0; t < 8u; ++t) {
+    lay.mode[4u + t] = (vcd_hi >> (t * 2u)) & 3u;
   }
 
-  // Position (bits 9..10)
-  total += mode_bytes((vcd_lo >> 9) & 3u,
-                      direct_attr_bytes((vat_a >> 1) & 7u, vat_a & 1u ? 1u : 0u, 3u) +
-                          ((vat_a & 1u) ? 0u : direct_attr_bytes((vat_a >> 1) & 7u, 0u, 2u)));
-  // Normal (bits 11..12)
-  {
-    const std::uint32_t nrm_mode = (vcd_lo >> 11) & 3u;
-    if (nrm_mode != 0u) {
-      const bool nbt = (vat_a & (1u << 9)) != 0u;
-      const std::uint32_t nrm_cnt = ((vat_a >> 31) != 0u && nbt) ? 9u : (nbt ? 9u : 3u);
-      total += mode_bytes(nrm_mode, direct_attr_bytes((vat_a >> 10) & 7u, 1u, nrm_cnt));
-    }
-  }
-  // Color 0 (bits 13..14) & Color 1 (bits 15..16)
-  total += mode_bytes((vcd_lo >> 13) & 3u, color_bytes((vat_a >> 14) & 7u));
-  total += mode_bytes((vcd_lo >> 15) & 3u, color_bytes((vat_a >> 18) & 7u));
+  lay.pos_cnt = (vat_a & 1u) ? 3u : 2u;
+  lay.pos_type = (vat_a >> 1) & 7u;
+  lay.pos_frac = (vat_a >> 4) & 31u;
+  lay.direct[0] = lay.pos_cnt * comp_bytes(lay.pos_type);
 
-  // TexCoord 0..7 in vcd_hi bits (0..1, 2..3, ..., 14..15)
-  const std::uint32_t tex_modes[8] = {
-      (vcd_hi >> 0) & 3u, (vcd_hi >> 2) & 3u, (vcd_hi >> 4) & 3u, (vcd_hi >> 6) & 3u,
-      (vcd_hi >> 8) & 3u, (vcd_hi >> 10) & 3u, (vcd_hi >> 12) & 3u, (vcd_hi >> 14) & 3u,
-  };
+  const bool nbt = (vat_a & (1u << 9)) != 0u;
+  const bool nbt3 = nbt && (vat_a >> 31) != 0u;
+  lay.direct[1] = (nbt ? 9u : 3u) * comp_bytes((vat_a >> 10) & 7u);
+  lay.nrm_indices = nbt3 ? 3u : 1u;
+
+  lay.clr0_type = (vat_a >> 14) & 7u;
+  lay.direct[2] = color_bytes(lay.clr0_type);
+  lay.direct[3] = color_bytes((vat_a >> 18) & 7u);
+
   const std::uint32_t tex_cnt[8] = {
       (vat_a >> 21) & 1u, (vat_b >> 0) & 1u, (vat_b >> 9) & 1u, (vat_b >> 18) & 1u,
       (vat_b >> 27) & 1u, (vat_c >> 5) & 1u, (vat_c >> 14) & 1u, (vat_c >> 23) & 1u,
   };
-  const std::uint32_t tex_fmt[8] = {
+  const std::uint32_t tex_type[8] = {
       (vat_a >> 22) & 7u, (vat_b >> 1) & 7u, (vat_b >> 10) & 7u, (vat_b >> 19) & 7u,
       (vat_b >> 28) & 7u, (vat_c >> 6) & 7u, (vat_c >> 15) & 7u, (vat_c >> 24) & 7u,
   };
-  for (int t = 0; t < 8; ++t) {
-    total += mode_bytes(tex_modes[t], direct_attr_bytes(tex_fmt[t], tex_cnt[t], 2u));
+  for (std::uint32_t t = 0; t < 8u; ++t) {
+    lay.direct[4u + t] = (tex_cnt[t] ? 2u : 1u) * comp_bytes(tex_type[t]);
   }
-  return total;
+  lay.tex0_cnt = tex_cnt[0] ? 2u : 1u;
+  lay.tex0_type = tex_type[0];
+  lay.tex0_frac = (vat_a >> 25) & 31u;
+
+  lay.size = (lay.has_pnmtx ? 1u : 0u) + lay.texmtx_count;
+  for (std::uint32_t a = 0; a < 12u; ++a) {
+    const std::uint32_t m = lay.mode[a];
+    if (m == 1u) {
+      lay.size += lay.direct[a];
+    } else if (m >= 2u) {
+      lay.size += (m == 2u ? 1u : 2u) * (a == 1u ? lay.nrm_indices : 1u);
+    }
+  }
+  return lay;
 }
 
-GxVertex GxFifoProcessor::decode_vertex(std::uint8_t vat_idx, const std::uint8_t* ptr) const noexcept {
+bool GxFifoProcessor::fetch_attr(std::uint32_t array, std::uint32_t index, std::uint8_t* dst,
+                                 std::uint32_t size) {
+  const std::uint32_t base = m_cp_regs[0xA0u + array];
+  const std::uint32_t stride = m_cp_regs[0xB0u + array] & 0xFFu;
+  if (m_mem_read && m_mem_read(base + index * stride, dst, size)) {
+    return true;
+  }
+  ++m_stats.array_read_failures;
+  std::memset(dst, 0, size);
+  return false;
+}
+
+GxVertex GxFifoProcessor::decode_vertex(const VtxLayout& lay, const std::uint8_t* ptr) {
   GxVertex v{};
-  const std::uint8_t vat = vat_idx & 7u;
-  const std::uint32_t vcd_lo = m_cp_regs[0x50u + vat];
-  const std::uint32_t vcd_hi = m_cp_regs[0x60u + vat];
-  const std::uint32_t vat_a = m_cp_regs[0x70u + vat];
-
-  auto read_f32_be = [](const std::uint8_t* p) noexcept {
-    const std::uint32_t bits = read_be32_buf(p);
-    float f = 0.0f;
-    std::memcpy(&f, &bits, sizeof(f));
-    return f;
-  };
-  auto read_comp = [&](const std::uint8_t*& p, std::uint32_t fmt, float scale) noexcept -> float {
-    switch (fmt) {
-    case 0: { // U8
-      const float r = static_cast<float>(*p) * scale;
-      ++p;
-      return r;
-    }
-    case 1: { // S8
-      const float r = static_cast<float>(static_cast<std::int8_t>(*p)) * scale;
-      ++p;
-      return r;
-    }
-    case 2: { // U16
-      const float r = static_cast<float>(read_be16_buf(p)) * scale;
-      p += 2;
-      return r;
-    }
-    case 3: { // S16
-      const float r = static_cast<float>(static_cast<std::int16_t>(read_be16_buf(p))) * scale;
-      p += 2;
-      return r;
-    }
-    case 4: { // F32
-      const float r = read_f32_be(p);
-      p += 4;
-      return r;
-    }
-    default:
-      p += 4;
-      return 0.0f;
-    }
-  };
-  auto skip_mode = [](const std::uint8_t*& p, std::uint32_t mode) noexcept {
-    if (mode == 2u) ++p;
-    else if (mode == 3u) p += 2;
-  };
-
   const std::uint8_t* p = ptr;
-  for (std::uint32_t b = 0u; b <= 8u; ++b) {
-    if (vcd_lo & (1u << b)) ++p;
+  std::uint32_t mtx = m_cp_regs[0x30u] & 0x3Fu;
+  std::uint32_t tex_mtx = (m_cp_regs[0x30u] >> 6) & 0x3Fu;
+  if (lay.has_pnmtx) {
+    mtx = *p++ & 0x3Fu;
   }
+  if ((m_cp_regs[0x50u] & 2u) != 0u) {
+    tex_mtx = *p & 0x3Fu; // TEX0MTXIDX is the first texture matrix index byte
+  }
+  p += lay.texmtx_count;
 
-  // Position
-  const std::uint32_t pos_mode = (vcd_lo >> 9) & 3u;
-  if (pos_mode == 1u) {
-    const std::uint32_t pos_cnt = (vat_a & 1u) ? 3u : 2u;
-    const std::uint32_t pos_fmt = (vat_a >> 1) & 7u;
-    const std::uint32_t pos_shft = (vat_a >> 4) & 31u;
-    const float scale = (pos_fmt == 4u) ? 1.0f : (1.0f / static_cast<float>(1ULL << pos_shft));
-    for (std::uint32_t c = 0; c < pos_cnt; ++c) {
-      v.pos[c] = read_comp(p, pos_fmt, scale);
+  std::array<float, 3> pos{};
+  for (std::uint32_t a = 0; a < 12u; ++a) {
+    const std::uint32_t mode = lay.mode[a];
+    if (mode == 0u) {
+      continue;
     }
-  } else {
-    skip_mode(p, pos_mode);
-  }
-
-  // Normal
-  const std::uint32_t nrm_mode = (vcd_lo >> 11) & 3u;
-  if (nrm_mode == 1u) {
-    const bool nbt = (vat_a & (1u << 9)) != 0u;
-    const std::uint32_t nrm_cnt = nbt ? 9u : 3u;
-    p += direct_attr_bytes((vat_a >> 10) & 7u, 1u, nrm_cnt);
-  } else {
-    skip_mode(p, nrm_mode);
-  }
-
-  // Color 0
-  const std::uint32_t col0_mode = (vcd_lo >> 13) & 3u;
-  if (col0_mode == 1u) {
-    const std::uint32_t cfmt = (vat_a >> 14) & 7u;
-    if (cfmt == 0u) { // RGB565
-      const std::uint16_t raw = read_be16_buf(p);
-      p += 2;
-      v.color[0] = static_cast<float>((raw >> 11) & 0x1Fu) / 31.0f;
-      v.color[1] = static_cast<float>((raw >> 5) & 0x3Fu) / 63.0f;
-      v.color[2] = static_cast<float>(raw & 0x1Fu) / 31.0f;
-      v.color[3] = 1.0f;
-    } else if (cfmt == 1u || cfmt == 2u) { // RGB8 / RGBX8
-      v.color[0] = static_cast<float>(p[0]) / 255.0f;
-      v.color[1] = static_cast<float>(p[1]) / 255.0f;
-      v.color[2] = static_cast<float>(p[2]) / 255.0f;
-      v.color[3] = 1.0f;
-      p += (cfmt == 1u) ? 3u : 4u;
-    } else if (cfmt == 3u) { // RGBA4
-      const std::uint16_t raw = read_be16_buf(p);
-      p += 2;
-      v.color[0] = static_cast<float>((raw >> 12) & 0xFu) / 15.0f;
-      v.color[1] = static_cast<float>((raw >> 8) & 0xFu) / 15.0f;
-      v.color[2] = static_cast<float>((raw >> 4) & 0xFu) / 15.0f;
-      v.color[3] = static_cast<float>(raw & 0xFu) / 15.0f;
-    } else if (cfmt == 4u) { // RGBA6
-      const std::uint32_t raw =
-          (static_cast<std::uint32_t>(p[0]) << 16) |
-          (static_cast<std::uint32_t>(p[1]) << 8) | p[2];
-      p += 3;
-      v.color[0] = static_cast<float>((raw >> 18) & 0x3Fu) / 63.0f;
-      v.color[1] = static_cast<float>((raw >> 12) & 0x3Fu) / 63.0f;
-      v.color[2] = static_cast<float>((raw >> 6) & 0x3Fu) / 63.0f;
-      v.color[3] = static_cast<float>(raw & 0x3Fu) / 63.0f;
-    } else { // RGBA8
-      v.color[0] = static_cast<float>(p[0]) / 255.0f;
-      v.color[1] = static_cast<float>(p[1]) / 255.0f;
-      v.color[2] = static_cast<float>(p[2]) / 255.0f;
-      v.color[3] = static_cast<float>(p[3]) / 255.0f;
-      p += 4;
+    std::uint8_t tmp[40];
+    const std::uint8_t* src = p;
+    const bool wanted = a == 0u || a == 2u || a == 4u;
+    if (mode == 1u) {
+      p += lay.direct[a];
+    } else {
+      const std::uint32_t index = mode == 2u ? *p : read_be16_buf(p);
+      p += (mode == 2u ? 1u : 2u) * (a == 1u ? lay.nrm_indices : 1u);
+      if (!wanted) {
+        continue;
+      }
+      fetch_attr(a, index, tmp, lay.direct[a]);
+      src = tmp;
     }
-  } else {
-    skip_mode(p, col0_mode);
-  }
-
-  // Color 1
-  const std::uint32_t col1_mode = (vcd_lo >> 15) & 3u;
-  if (col1_mode == 1u) {
-    p += color_bytes((vat_a >> 18) & 7u);
-  } else {
-    skip_mode(p, col1_mode);
-  }
-
-  // TexCoord 0
-  const std::uint32_t tex0_mode = vcd_hi & 3u;
-  if (tex0_mode == 1u) {
-    const std::uint32_t t0_cnt = ((vat_a >> 21) & 1u) ? 2u : 1u;
-    const std::uint32_t t0_fmt = (vat_a >> 22) & 7u;
-    const std::uint32_t t0_shft = (vat_a >> 25) & 31u;
-    const float scale = (t0_fmt == 4u) ? 1.0f : (1.0f / static_cast<float>(1ULL << t0_shft));
-    for (std::uint32_t c = 0; c < t0_cnt; ++c) {
-      v.uv[c] = read_comp(p, t0_fmt, scale);
+    if (a == 0u) {
+      const float scale = lay.pos_type == 4u ? 1.0f : 1.0f / static_cast<float>(1u << lay.pos_frac);
+      for (std::uint32_t c = 0; c < lay.pos_cnt; ++c) {
+        pos[c] = read_comp(src, lay.pos_type, scale);
+      }
+    } else if (a == 2u) {
+      v.color = decode_color(src, lay.clr0_type);
+    } else if (a == 4u) {
+      const float scale = lay.tex0_type == 4u ? 1.0f : 1.0f / static_cast<float>(1u << lay.tex0_frac);
+      for (std::uint32_t c = 0; c < lay.tex0_cnt; ++c) {
+        v.uv[c] = read_comp(src, lay.tex0_type, scale);
+      }
     }
+  }
+
+  // Texgen 0: a regular texgen from TEX0 multiplies (s, t, 1, 1) by its texture matrix (rows of
+  // four words at XF address id*4). An all-zero matrix is treated as identity.
+  const std::uint32_t texgen = m_xf_regs[0x1040u];
+  if (((texgen >> 4) & 7u) == 0u && ((texgen >> 7) & 0x1Fu) == 5u) {
+    const bool proj = (texgen & 2u) != 0u;
+    const std::uint32_t tbase = tex_mtx * 4u;
+    if (tbase + (proj ? 11u : 7u) < 0x100u) {
+      float m[3][4] = {};
+      bool any = false;
+      for (std::uint32_t r = 0; r < (proj ? 3u : 2u); ++r) {
+        for (std::uint32_t c = 0; c < 4u; ++c) {
+          m[r][c] = xf_float(static_cast<std::uint16_t>(tbase + r * 4u + c));
+          any = any || m[r][c] != 0.0f;
+        }
+      }
+      if (any) {
+        const float in[4] = {v.uv[0], v.uv[1], 1.0f, 1.0f};
+        float out[3] = {0.0f, 0.0f, 1.0f};
+        for (std::uint32_t r = 0; r < (proj ? 3u : 2u); ++r) {
+          out[r] = m[r][0] * in[0] + m[r][1] * in[1] + m[r][2] * in[2] + m[r][3] * in[3];
+        }
+        if (proj && out[2] != 0.0f) {
+          out[0] /= out[2];
+          out[1] /= out[2];
+        }
+        v.uv = {out[0], out[1]};
+      }
+    }
+  }
+
+  // Position matrix: rows of four words at XF address id*4.
+  std::uint32_t base = mtx * 4u;
+  if (base + 11u >= 0x100u) {
+    base = 0u;
+  }
+  for (std::uint32_t r = 0; r < 3u; ++r) {
+    const std::uint16_t row = static_cast<std::uint16_t>(base + r * 4u);
+    v.pos[r] = xf_float(row) * pos[0] + xf_float(static_cast<std::uint16_t>(row + 1u)) * pos[1] +
+               xf_float(static_cast<std::uint16_t>(row + 2u)) * pos[2] +
+               xf_float(static_cast<std::uint16_t>(row + 3u));
+  }
+
+  // Color channel 0: material from the register (XF 0x100C) unless the channel takes it from the
+  // vertex. Lighting is not evaluated (the material color is used as-is).
+  const std::uint32_t mat = m_xf_regs[0x100Cu];
+  if ((m_xf_regs[0x100Eu] & 1u) == 0u) {
+    v.color[0] = static_cast<float>((mat >> 24) & 0xFFu) / 255.0f;
+    v.color[1] = static_cast<float>((mat >> 16) & 0xFFu) / 255.0f;
+    v.color[2] = static_cast<float>((mat >> 8) & 0xFFu) / 255.0f;
+  }
+  if ((m_xf_regs[0x1010u] & 1u) == 0u) {
+    v.color[3] = static_cast<float>(mat & 0xFFu) / 255.0f;
   }
   return v;
 }
 
-void GxFifoProcessor::try_consume() {
-  std::size_t off = 0;
-  const std::size_t avail = m_buffer.size();
+std::array<float, 16> GxFifoProcessor::efb_mvp() const noexcept {
+  // Row-major working matrices.
+  float proj[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+  const float p0 = xf_float(0x1020), p1 = xf_float(0x1021), p2 = xf_float(0x1022);
+  const float p3 = xf_float(0x1023), p4 = xf_float(0x1024), p5 = xf_float(0x1025);
+  const bool proj_set = p0 != 0.0f || p1 != 0.0f || p2 != 0.0f || p3 != 0.0f || p4 != 0.0f || p5 != 0.0f;
+  if (proj_set) {
+    const bool ortho = m_xf_regs[0x1026u] != 0u;
+    float m[4][4] = {};
+    m[0][0] = p0;
+    m[1][1] = p2;
+    m[2][2] = p4;
+    m[2][3] = p5;
+    if (ortho) {
+      m[0][3] = p1;
+      m[1][3] = p3;
+      m[3][3] = 1.0f;
+    } else {
+      m[0][2] = p1;
+      m[1][2] = p3;
+      m[3][2] = -1.0f;
+    }
+    std::memcpy(proj, m, sizeof(m));
+  }
 
+  // GX clip z runs from -w (near) to 0 (far); Vulkan expects 0..w, so z' = z + w.
+  float vp[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+  const float sx = xf_float(0x101A), sy = xf_float(0x101B);
+  const float ox = xf_float(0x101D), oy = xf_float(0x101E);
+  if (sx != 0.0f || sy != 0.0f) {
+    vp[0][0] = 2.0f * sx / kEfbWidth;
+    vp[0][3] = 2.0f * (ox - kViewportOffset) / kEfbWidth - 1.0f;
+    vp[1][1] = 2.0f * sy / kEfbHeight;
+    vp[1][3] = 2.0f * (oy - kViewportOffset) / kEfbHeight - 1.0f;
+    vp[2][3] = 1.0f;
+  }
+
+  std::array<float, 16> out{};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      float s = 0.0f;
+      for (int k = 0; k < 4; ++k) {
+        s += vp[r][k] * proj[k][c];
+      }
+      out[static_cast<std::size_t>(c * 4 + r)] = s; // column-major
+    }
+  }
+  return out;
+}
+
+void GxFifoProcessor::handle_indexed_load(std::uint8_t op, std::uint16_t index, std::uint16_t addr_len) {
+  ++m_stats.indexed_loads;
+  const std::uint32_t array = 12u + static_cast<std::uint32_t>(op - 0x20u) / 8u;
+  const std::uint32_t len = (static_cast<std::uint32_t>(addr_len) >> 12) + 1u;
+  const std::uint32_t dst = addr_len & 0x0FFFu;
+  std::uint8_t buf[16 * 4];
+  if (!fetch_attr(array, index, buf, len * 4u)) {
+    return;
+  }
+  for (std::uint32_t i = 0; i < len; ++i) {
+    if (dst + i < m_xf_regs.size()) {
+      m_xf_regs[dst + i] = read_be32_buf(&buf[i * 4u]);
+    }
+  }
+}
+
+void GxFifoProcessor::load_tlut(std::uint32_t value) {
+  // BP 0x64 holds the source address (>> 5); BP 0x65 the TMEM address (in 512-byte units) and
+  // the count of 16-entry (32-byte) lines.
+  ++m_stats.tlut_loads;
+  ++m_tlut_gen;
+  const std::uint32_t src = (m_bp_regs[0x64u] & 0x00FFFFFFu) << 5;
+  const std::uint32_t dst = (value & 0x3FFu) << 9;
+  const std::uint32_t bytes = ((value >> 10) & 0x7FFu) << 5;
+  if (m_tmem.empty()) {
+    m_tmem.assign(1u << 20, 0u);
+  }
+  if (bytes == 0u || dst + bytes > m_tmem.size() || !m_mem_read || !m_mem_read(src, &m_tmem[dst], bytes)) {
+    if (bytes != 0u) {
+      ++m_stats.array_read_failures;
+    }
+  }
+}
+
+std::int32_t GxFifoProcessor::stage0_texture(std::uint8_t& wrap_s, std::uint8_t& wrap_t) {
+  const std::uint32_t order = m_bp_regs[0x28u];
+  if ((order & 0x40u) == 0u) {
+    return -1;
+  }
+  const std::uint32_t n = order & 7u;
+  const std::uint32_t image0 = m_bp_regs[n < 4u ? 0x88u + n : 0xA8u + n - 4u];
+  const std::uint32_t image3 = m_bp_regs[n < 4u ? 0x94u + n : 0xB4u + n - 4u];
+  const std::uint32_t mode0 = m_bp_regs[n < 4u ? 0x80u + n : 0xA0u + n - 4u];
+  const std::uint32_t tlut = m_bp_regs[n < 4u ? 0x98u + n : 0xB8u + n - 4u];
+  wrap_s = static_cast<std::uint8_t>(mode0 & 3u);
+  wrap_t = static_cast<std::uint8_t>((mode0 >> 2) & 3u);
+  const std::uint32_t addr = (image3 & 0x00FFFFFFu) << 5;
+  if (addr == 0u) {
+    return -1;
+  }
+  const std::uint32_t format = (image0 >> 20) & 0xFu;
+  if (const auto copy = m_efb_copies.find(addr); copy != m_efb_copies.end()) {
+    for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
+      if (m_tex_keys[i].addr == addr && m_tex_keys[i].tlut_gen == 0xFFFFFFFFu) {
+        return static_cast<std::int32_t>(i);
+      }
+    }
+    m_pending_textures.push_back(copy->second);
+    m_tex_keys.push_back({addr, image0, 0u, 0xFFFFFFFFu});
+    return static_cast<std::int32_t>(m_pending_textures.size() - 1u);
+  }
+  const bool paletted = format == 8u || format == 9u || format == 10u;
+  const std::uint32_t gen = paletted ? m_tlut_gen : 0u;
+  for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
+    const TexKey& k = m_tex_keys[i];
+    if (k.addr == addr && k.image0 == image0 && k.tlut == (paletted ? tlut : 0u) && k.tlut_gen == gen) {
+      return static_cast<std::int32_t>(i);
+    }
+  }
+  const std::uint32_t width = (image0 & 0x3FFu) + 1u;
+  const std::uint32_t height = ((image0 >> 10) & 0x3FFu) + 1u;
+  const std::uint32_t size = gx_texture_size(format, width, height);
+  GxTexture tex{};
+  tex.width = width;
+  tex.height = height;
+  tex.format = format;
+  tex.address = addr;
+  std::vector<std::uint8_t> raw(size);
+  const bool have = size != 0u && m_mem_read && m_mem_read(addr, raw.data(), size);
+  if (!have) {
+    ++m_stats.array_read_failures;
+  }
+  const std::uint8_t* pal = nullptr;
+  std::uint32_t entries = 0;
+  if (paletted && !m_tmem.empty()) {
+    const std::uint32_t off = (tlut & 0x3FFu) << 9;
+    if (off < m_tmem.size()) {
+      pal = &m_tmem[off];
+      entries = static_cast<std::uint32_t>((m_tmem.size() - off) / 2u);
+    }
+  }
+  gx_decode_texture(format, width, height, have ? raw.data() : nullptr, pal, entries, (tlut >> 10) & 3u, tex.rgba);
+  ++m_stats.textures_decoded;
+  m_pending_textures.push_back(std::move(tex));
+  m_tex_keys.push_back({addr, image0, paletted ? tlut : 0u, gen});
+  return static_cast<std::int32_t>(m_pending_textures.size() - 1u);
+}
+
+void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
+  const std::uint32_t tl = m_bp_regs[0x49u];
+  const std::uint32_t wh = m_bp_regs[0x4Au];
+  const std::uint32_t dest = (m_bp_regs[0x4Bu] & 0x00FFFFFFu) << 5;
+  if (wh == 0u || dest == 0u) {
+    return;
+  }
+  const float left = static_cast<float>(tl & 0x3FFu);
+  const float top = static_cast<float>((tl >> 10) & 0x3FFu);
+  const std::uint32_t width = (wh & 0x3FFu) + 1u;
+  const std::uint32_t height = ((wh >> 10) & 0x3FFu) + 1u;
+  std::vector<GxDrawBatch> batches = m_pending_batches;
+  remap_to_rect(batches, left, top, static_cast<float>(width), static_cast<float>(height));
+  const GxRasterImage img =
+      rasterize_batches(m_clear_color, m_pending_vertices, batches, m_pending_textures, width, height);
+  // Bit 9 halves the copy with a box filter; bit 15 selects intensity (luma) formats.
+  const bool half = (copy_cmd & (1u << 9)) != 0u;
+  const bool intensity = (copy_cmd & (1u << 15)) != 0u;
+  GxTexture tex{};
+  tex.width = half ? std::max<std::uint32_t>(width / 2u, 1u) : width;
+  tex.height = half ? std::max<std::uint32_t>(height / 2u, 1u) : height;
+  tex.format = 0xFFu; // host-rendered EFB copy
+  tex.address = dest;
+  tex.rgba.resize(static_cast<std::size_t>(tex.width) * tex.height * 4u);
+  for (std::uint32_t y = 0; y < tex.height; ++y) {
+    for (std::uint32_t x = 0; x < tex.width; ++x) {
+      float rgb[3] = {0.0f, 0.0f, 0.0f};
+      const std::uint32_t n = half ? 2u : 1u;
+      for (std::uint32_t sy = 0; sy < n; ++sy) {
+        for (std::uint32_t sx = 0; sx < n; ++sx) {
+          const std::uint32_t px = std::min(x * n + sx, width - 1u);
+          const std::uint32_t py = std::min(y * n + sy, height - 1u);
+          const std::uint8_t* s = &img.rgb[(static_cast<std::size_t>(py) * width + px) * 3u];
+          rgb[0] += s[0];
+          rgb[1] += s[1];
+          rgb[2] += s[2];
+        }
+      }
+      const float inv = 1.0f / static_cast<float>(n * n);
+      std::uint8_t* d = &tex.rgba[(static_cast<std::size_t>(y) * tex.width + x) * 4u];
+      if (intensity) {
+        const auto lum = static_cast<std::uint8_t>(
+            std::min(255.0f, (0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2]) * inv + 0.5f));
+        d[0] = d[1] = d[2] = d[3] = lum;
+      } else {
+        d[0] = static_cast<std::uint8_t>(rgb[0] * inv + 0.5f);
+        d[1] = static_cast<std::uint8_t>(rgb[1] * inv + 0.5f);
+        d[2] = static_cast<std::uint8_t>(rgb[2] * inv + 0.5f);
+        d[3] = 255u;
+      }
+    }
+  }
+  m_efb_copies[dest] = std::move(tex);
+  ++m_stats.efb_copies_rendered;
+}
+
+void GxFifoProcessor::call_display_list(std::uint32_t addr, std::uint32_t size, int depth) {
+  if (depth > 0) {
+    return; // nested display lists are ignored by the command processor
+  }
+  ++m_stats.display_lists;
+  if (size == 0u || size > (16u << 20) || !m_mem_read) {
+    return;
+  }
+  std::vector<std::uint8_t> dl(size);
+  if (!m_mem_read(addr, dl.data(), size)) {
+    ++m_stats.array_read_failures;
+    return;
+  }
+  process(dl.data(), dl.size(), depth + 1);
+}
+
+void GxFifoProcessor::handle_bp(std::uint32_t data) {
+  const std::uint8_t reg = static_cast<std::uint8_t>((data >> 24) & 0xFFu);
+  const std::uint32_t val = data & 0x00FFFFFFu;
+  m_bp_regs[reg] = val;
+  ++m_stats.bp_writes;
+  if (reg == 0x45u) { // PE_DONE (draw done / finish)
+    ++m_stats.pe_finishes;
+    if (m_pe_finish_cb) {
+      m_pe_finish_cb();
+    }
+  } else if (reg == 0x47u || reg == 0x48u) { // PE_TOKEN / PE_TOKEN_INT
+    ++m_stats.pe_tokens;
+    if (m_pe_token_cb) {
+      m_pe_token_cb(static_cast<std::uint16_t>(val & 0xFFFFu), reg == 0x48u);
+    }
+  } else if (reg == 0x65u) { // LOADTLUT1: copy a palette into TMEM
+    load_tlut(val);
+  } else if (reg == 0x4Fu) { // PE_COPY_CLEAR_AR
+    m_clear_color[0] = static_cast<float>(val & 0xFFu) / 255.0f;
+    m_clear_color[3] = static_cast<float>((val >> 8) & 0xFFu) / 255.0f;
+  } else if (reg == 0x50u) { // PE_COPY_CLEAR_GB
+    m_clear_color[2] = static_cast<float>(val & 0xFFu) / 255.0f;
+    m_clear_color[1] = static_cast<float>((val >> 8) & 0xFFu) / 255.0f;
+  } else if (reg == 0x52u) { // PE_COPY_EXECUTE
+    const bool to_xfb = (val & (1u << 14)) != 0u;
+    const bool clear = (val & (1u << 11)) != 0u;
+    if (!to_xfb) {
+      // EFB -> texture copy: what was drawn so far became a texture; it only stays in the EFB
+      // (and so in the presented frame) when the copy does not clear.
+      ++m_stats.efb_texture_copies;
+      if (m_decode_textures) {
+        capture_efb_copy(val);
+      }
+      if (clear) {
+        m_pending_vertices.clear();
+        m_pending_batches.clear();
+        m_pending_textures.clear();
+        m_tex_keys.clear();
+      }
+      return;
+    }
+    ++m_stats.xfb_copies;
+    const std::uint32_t tl = m_bp_regs[0x49u];
+    const std::uint32_t wh = m_bp_regs[0x4Au];
+    float left = static_cast<float>(tl & 0x3FFu);
+    float top = static_cast<float>((tl >> 10) & 0x3FFu);
+    std::uint32_t width = (wh & 0x3FFu) + 1u;
+    std::uint32_t height = ((wh >> 10) & 0x3FFu) + 1u;
+    if (wh == 0u) {
+      left = 0.0f;
+      top = 0.0f;
+      width = 640u;
+      height = 480u;
+    }
+    if (m_xfb_copy_cb) {
+      // Map the EFB-wide NDC of each batch onto the copied rectangle.
+      remap_to_rect(m_pending_batches, left, top, static_cast<float>(width), static_cast<float>(height));
+      GxFrameSnapshot snap{};
+      snap.clear_color = m_clear_color;
+      snap.vertices = std::move(m_pending_vertices);
+      snap.batches = std::move(m_pending_batches);
+      snap.textures = std::move(m_pending_textures);
+      snap.frame_index = ++m_frame_counter;
+      snap.width = width;
+      snap.height = height;
+      m_pending_vertices.clear();
+      m_pending_batches.clear();
+      m_pending_textures.clear();
+      m_tex_keys.clear();
+      m_xfb_copy_cb(snap);
+    } else {
+      m_pending_vertices.clear();
+      m_pending_batches.clear();
+      m_pending_textures.clear();
+      m_tex_keys.clear();
+      ++m_frame_counter;
+    }
+  }
+}
+
+void GxFifoProcessor::try_consume() {
+  const std::size_t off = process(m_buffer.data(), m_buffer.size(), 0);
+  if (off > 0u) {
+    m_buffer.erase(m_buffer.begin(), m_buffer.begin() + static_cast<std::ptrdiff_t>(off));
+  }
+}
+
+std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail, int depth) {
+  std::size_t off = 0;
   while (off < avail) {
-    const std::uint8_t op = m_buffer[off];
+    const std::uint8_t op = data[off];
     if (op == 0x00u) { // NOP
       ++m_stats.nop_cmds;
       ++off;
     } else if (op == 0x08u) { // LOAD_CP_REG: [op][reg][u32 val]
       if (avail - off < 6u) break;
-      const std::uint8_t reg = m_buffer[off + 1u];
-      const std::uint32_t val = read_be32_buf(&m_buffer[off + 2u]);
-      m_cp_regs[reg] = val;
+      const std::uint8_t reg = data[off + 1u];
+      m_cp_regs[reg] = read_be32_buf(&data[off + 2u]);
       ++m_stats.cp_writes;
       off += 6u;
     } else if (op == 0x10u) { // LOAD_XF_REG: [op][u16 cnt_m1][u16 addr][(cnt_m1+1)*4 bytes]
       if (avail - off < 5u) break;
-      const std::uint32_t cnt = static_cast<std::uint32_t>(read_be16_buf(&m_buffer[off + 1u])) + 1u;
-      const std::uint16_t addr = read_be16_buf(&m_buffer[off + 3u]);
+      const std::uint32_t cnt = static_cast<std::uint32_t>(read_be16_buf(&data[off + 1u])) + 1u;
+      const std::uint16_t addr = read_be16_buf(&data[off + 3u]);
       const std::size_t need = 5u + static_cast<std::size_t>(cnt) * 4u;
       if (avail - off < need) break;
       for (std::uint32_t i = 0; i < cnt; ++i) {
         const std::uint32_t dst = static_cast<std::uint32_t>(addr) + i;
         if (dst < m_xf_regs.size()) {
-          m_xf_regs[dst] = read_be32_buf(&m_buffer[off + 5u + i * 4u]);
+          m_xf_regs[dst] = read_be32_buf(&data[off + 5u + i * 4u]);
         }
       }
       ++m_stats.xf_writes;
       off += need;
-    } else if (op == 0x20u || op == 0x28u || op == 0x30u || op == 0x38u) { // LOAD_INDX_A/B/C/D
+    } else if (op == 0x20u || op == 0x28u || op == 0x30u || op == 0x38u) {
+      // LOAD_INDX_A..D: [op][u16 array index][u16 (len-1)<<12 | xf addr]
       if (avail - off < 5u) break;
+      handle_indexed_load(op, read_be16_buf(&data[off + 1u]), read_be16_buf(&data[off + 3u]));
       off += 5u;
-    } else if (op == 0x40u) { // CALL_DL
+    } else if (op == 0x40u) { // CALL_DL: [op][u32 addr][u32 size]
       if (avail - off < 9u) break;
+      const std::uint32_t addr = read_be32_buf(&data[off + 1u]);
+      const std::uint32_t size = read_be32_buf(&data[off + 5u]);
       off += 9u;
+      call_display_list(addr, size, depth);
     } else if (op == 0x48u) { // INVAL_VTX_CACHE
       ++off;
     } else if (op == 0x61u) { // LOAD_BP_REG: [op][u32 data]
       if (avail - off < 5u) break;
-      const std::uint32_t data = read_be32_buf(&m_buffer[off + 1u]);
-      const std::uint8_t reg = static_cast<std::uint8_t>((data >> 24) & 0xFFu);
-      const std::uint32_t val = data & 0x00FFFFFFu;
-      m_bp_regs[reg] = val;
-      ++m_stats.bp_writes;
-      if (reg == 0x45u) { // PE_DONE_INT (PE_FINISH)
-        ++m_stats.pe_finishes;
-        if (m_pe_finish_cb) {
-          m_pe_finish_cb();
-        }
-      } else if (reg == 0x47u || reg == 0x48u) { // PE_TOKEN / PE_TOKEN_INT
-        ++m_stats.pe_tokens;
-        if (m_pe_token_cb) {
-          m_pe_token_cb(static_cast<std::uint16_t>(val & 0xFFFFu), reg == 0x48u);
-        }
-      } else if (reg == 0x4Fu) { // PE_COPY_CLEAR_AR
-        m_clear_color[0] = static_cast<float>(val & 0xFFu) / 255.0f;
-        m_clear_color[3] = static_cast<float>((val >> 8) & 0xFFu) / 255.0f;
-      } else if (reg == 0x50u) { // PE_COPY_CLEAR_GB
-        m_clear_color[2] = static_cast<float>(val & 0xFFu) / 255.0f;
-        m_clear_color[1] = static_cast<float>((val >> 8) & 0xFFu) / 255.0f;
-      } else if (reg == 0x52u) { // PE_COPY_EXECUTE
-        ++m_stats.xfb_copies;
-        if (m_xfb_copy_cb) {
-          GxFrameSnapshot snap{};
-          snap.clear_color = m_clear_color;
-          snap.vertices = std::move(m_pending_vertices);
-          snap.batches = std::move(m_pending_batches);
-          snap.frame_index = ++m_frame_counter;
-          m_pending_vertices.clear();
-          m_pending_batches.clear();
-          m_xfb_copy_cb(snap);
-        } else {
-          m_pending_vertices.clear();
-          m_pending_batches.clear();
-          ++m_frame_counter;
-        }
-      }
+      const std::uint32_t bp = read_be32_buf(&data[off + 1u]);
       off += 5u;
-    } else if (op >= 0x80u && (op & 0xC0u) == 0x80u) { // Primitives (0x80..0xBF)
+      handle_bp(bp);
+    } else if ((op & 0xC0u) == 0x80u) { // Primitives (0x80..0xBF)
       if (avail - off < 3u) break;
       const std::uint8_t vat = op & 7u;
-      const std::uint16_t vtx_cnt = read_be16_buf(&m_buffer[off + 1u]);
-      const std::uint32_t stride = compute_vertex_size(vat);
-      const std::size_t need = 3u + static_cast<std::size_t>(vtx_cnt) * stride;
+      const std::uint16_t vtx_cnt = read_be16_buf(&data[off + 1u]);
+      const VtxLayout lay = layout(vat);
+      const std::size_t need = 3u + static_cast<std::size_t>(vtx_cnt) * lay.size;
       if (avail - off < need) break;
       GxDrawBatch batch{};
       batch.primitive = op & 0xF8u;
       batch.first_vertex = static_cast<std::uint32_t>(m_pending_vertices.size());
       batch.vertex_count = vtx_cnt;
-      if (stride > 0u) {
+      batch.mvp = efb_mvp();
+      const std::uint32_t zmode = m_bp_regs[0x40u];
+      batch.z_enable = (zmode & 1u) != 0u;
+      batch.z_func = static_cast<std::uint8_t>((zmode >> 1) & 7u);
+      batch.z_update = (zmode & 0x10u) != 0u;
+      const std::uint32_t cmode0 = m_bp_regs[0x41u];
+      batch.blend = (cmode0 & 1u) != 0u;
+      batch.blend_dst = static_cast<std::uint8_t>((cmode0 >> 5) & 7u);
+      batch.blend_src = static_cast<std::uint8_t>((cmode0 >> 8) & 7u);
+      if (m_decode_textures) {
+        batch.texture = stage0_texture(batch.wrap_s, batch.wrap_t);
+      }
+      if (lay.size > 0u) {
         for (std::uint16_t i = 0; i < vtx_cnt; ++i) {
-          const std::size_t v_off = off + 3u + static_cast<std::size_t>(i) * stride;
-          m_pending_vertices.push_back(decode_vertex(vat, &m_buffer[v_off]));
+          const std::size_t v_off = off + 3u + static_cast<std::size_t>(i) * lay.size;
+          m_pending_vertices.push_back(decode_vertex(lay, &data[v_off]));
         }
       }
       m_pending_batches.push_back(batch);
@@ -400,10 +758,7 @@ void GxFifoProcessor::try_consume() {
       ++off;
     }
   }
-
-  if (off > 0u) {
-    m_buffer.erase(m_buffer.begin(), m_buffer.begin() + static_cast<std::ptrdiff_t>(off));
-  }
+  return depth > 0 ? avail : off;
 }
 
 } // namespace mpt::gx

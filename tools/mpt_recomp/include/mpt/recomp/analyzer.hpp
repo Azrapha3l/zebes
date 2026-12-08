@@ -34,6 +34,7 @@ struct CensusReport {
   std::uint64_t paired_single_insns = 0;
   std::uint64_t psq_insns = 0;
   std::uint64_t branch_insns = 0;
+  std::uint64_t switch_table_entries = 0; // jump-table entries kept internal to their function
   std::vector<UnknownInsnSample> unknown_samples;
 };
 

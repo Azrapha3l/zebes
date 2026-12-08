@@ -83,6 +83,8 @@ constexpr std::uint32_t kFifoAddrMask = 0x03FFFFE0u;
 void WiiHardwareMmio::reset() {
   m_regs.clear();
   m_ios_fds.clear();
+  m_nand.clear();
+  m_nand_writes = 0;
   m_next_ios_fd = 1;
   m_pending_irqs = 0;
   m_reads = 0;
@@ -329,10 +331,20 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
       MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> IPC_ENOENT (-6)", path);
       break;
     }
+    const bool is_device = path.rfind("/dev/", 0) == 0;
+    const auto nand_it = is_device ? m_nand.end() : m_nand.find(path);
+    if (!is_device && nand_it == m_nand.end() && path.rfind("/tmp/", 0) == 0) {
+      // Temporary NAND files only exist once the guest creates them.
+      result = -106; // FS_ENOENT
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> FS_ENOENT (-106)", path);
+      break;
+    }
     const std::int32_t new_fd = m_next_ios_fd++;
     VirtualFile vf{};
     vf.path = path;
-    if (path == "/shared2/sys/SYSCONF") {
+    if (nand_it != m_nand.end()) {
+      vf.data = nand_it->second;
+    } else if (path == "/shared2/sys/SYSCONF") {
       vf.data.assign(0x4000u, 0u);
       vf.data[0] = 'S'; vf.data[1] = 'C'; vf.data[2] = 'v'; vf.data[3] = '0';
       vf.data[0x3FFCu] = 'S'; vf.data[0x3FFDu] = 'C'; vf.data[0x3FFEu] = 'v'; vf.data[0x3FFFu] = '0';
@@ -383,9 +395,25 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     result = static_cast<std::int32_t>(n);
     break;
   }
-  case 4u: // IOS_WRITE
+  case 4u: { // IOS_WRITE: arg0=buf_phys, arg1=len
+    auto it = m_ios_fds.find(fd);
+    if (it == m_ios_fds.end()) {
+      result = -4;
+      break;
+    }
+    auto& vf = it->second;
+    if (arg0 != 0u && arg1 != 0u && vf.path.rfind("/dev/", 0) != 0) {
+      if (vf.data.size() < static_cast<std::size_t>(vf.pos) + arg1) {
+        vf.data.resize(static_cast<std::size_t>(vf.pos) + arg1, 0u);
+      }
+      m_mem->read_bytes(arg0 | 0x80000000u, vf.data.data() + vf.pos, arg1);
+      vf.pos += arg1;
+      m_nand[vf.path] = vf.data;
+      ++m_nand_writes;
+    }
     result = static_cast<std::int32_t>(arg1);
     break;
+  }
   case 5u: { // IOS_SEEK: arg0=offset, arg1=origin
     auto it = m_ios_fds.find(fd);
     if (it == m_ios_fds.end()) {
@@ -520,9 +548,14 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
         m_di_last_error = 0x00052000u; // INVALID_COMMAND
         result = 2;                    // DI_RETURN_ERROR
         break;
-      case 0x88u: // DVDLowGetCoverRegister
+      case 0x7Au: // DVDLowGetCoverRegister (DICVR): bit 0 = cover open, bit 2 = cover IRQ
         if (out_va != 0u && out_len >= 4u) {
-          m_mem->write_u32(out_va, 0u);
+          m_mem->write_u32(out_va, 0u); // closed, no pending cover interrupt
+        }
+        break;
+      case 0x88u: // DVDLowGetCoverStatus: 1 = no disc, 2 = disc inserted
+        if (out_va != 0u && out_len >= 4u) {
+          m_mem->write_u32(out_va, 2u);
         }
         break;
       case 0xE0u: // DVDLowRequestError
@@ -531,13 +564,50 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
         }
         m_di_last_error = 0u;
         break;
-      case 0x95u: // DVDLowGetCoverStatus
+      case 0x95u: // DVDLowGetStatusRegister (DISR): no error / transfer interrupts pending
         if (out_va != 0u && out_len >= 4u) {
-          m_mem->write_u32(out_va, 2u); // Disc inserted & closed
+          m_mem->write_u32(out_va, 0u);
         }
         break;
-      default:
+      case 0x86u: // DVDLowClearCoverInterrupt
         break;
+      default:
+        MPT_LOG_FIRST(mpt::diag::LogCategory::Disc, mpt::diag::LogLevel::Warn, "di_unknown_ioctl", arg0,
+                      "/dev/di ioctl 0x{:X} not modelled (returns success, output untouched)", arg0);
+        break;
+      }
+    } else if (dev == "/dev/fs" && cmd == 6u) {
+      // ISFS management ioctls on the in-memory NAND.
+      const std::uint32_t in_phys = arg1;
+      const std::uint32_t in_va = in_phys != 0u ? (in_phys | 0x80000000u) : 0u;
+      auto path_at = [&](std::uint32_t off) {
+        return in_va != 0u ? WiiOsRuntime::read_guest_cstr(*m_mem, in_va + off, 64) : std::string{};
+      };
+      result = 0;
+      if (arg0 == 0x9u) { // CreateFile: {u32 owner, u16 group, char path[64], perms...}
+        const std::string p = path_at(6u);
+        if (m_nand.count(p) != 0u) {
+          result = -105; // FS_EEXIST
+        } else {
+          m_nand[p] = {};
+        }
+        MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS CreateFile '{}' -> {}", p, result);
+      } else if (arg0 == 0x7u) { // Delete: char path[64]
+        const std::string p = path_at(0u);
+        result = m_nand.erase(p) != 0u ? 0 : -106;
+        MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS Delete '{}' -> {}", p, result);
+      } else if (arg0 == 0x8u) { // Rename: char from[64], char to[64]
+        const std::string from = path_at(0u);
+        const std::string to = path_at(64u);
+        const auto src = m_nand.find(from);
+        if (src == m_nand.end()) {
+          result = -106;
+        } else {
+          std::vector<std::uint8_t> data = std::move(src->second);
+          m_nand.erase(src);
+          m_nand[to] = std::move(data);
+        }
+        MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS Rename '{}' -> '{}' -> {}", from, to, result);
       }
     } else if (cmd == 6u && arg0 == 11u && it != m_ios_fds.end()) {
       // ISFS_IOCTL_GETFILESTATS: out_buf @ arg3 (min 8 bytes): {u32 size, u32 pos}

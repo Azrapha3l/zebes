@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <functional>
+#include <optional>
 #include <queue>
 #include <set>
 #include <unordered_set>
@@ -132,11 +134,81 @@ const FunctionInfo* AnalysisResult::find_function(std::uint32_t addr) const noex
 
 namespace {
 
+using DataReader = std::function<std::optional<std::uint32_t>(std::uint32_t)>;
+
+// Finds the entries of compiler switch jump tables:
+//   cmplwi rC, N ; bgt default ; lis rA, hi ; ... addi rA, rA, lo ; lwzx rT, rA, rI ; mtctr rT ; bctr
+// The table holds N + 1 text addresses inside the switching function; they must not be taken for
+// function starts (an entry right after a tail-call `b` otherwise looks like one).
+std::set<std::uint32_t> find_switch_table_entries(const AnalysisResult& res, const DataReader& read_data) {
+  std::set<std::uint32_t> entries;
+  if (!read_data) {
+    return entries;
+  }
+  constexpr int kWindow = 16;
+  for (const auto& sec : res.text_sections) {
+    for (std::size_t i = 2; i < sec.words.size(); ++i) {
+      if (sec.words[i] != 0x4E800420u) { // bctr
+        continue;
+      }
+      const std::uint32_t mtctr = sec.words[i - 1];
+      if ((mtctr & 0xFC1FFFFFu) != 0x7C0903A6u) {
+        continue;
+      }
+      const std::uint32_t rt = (mtctr >> 21) & 31u;
+      int lwzx_at = -1;
+      std::uint32_t ra = 0;
+      for (int k = static_cast<int>(i) - 2; k >= 0 && k >= static_cast<int>(i) - kWindow; --k) {
+        const PpcInsn insn = decode_ppc(sec.words[static_cast<std::size_t>(k)]);
+        if (insn.op == PpcOp::Lwzx && insn.rd == rt) {
+          lwzx_at = k;
+          ra = insn.ra;
+          break;
+        }
+      }
+      if (lwzx_at < 0) {
+        continue;
+      }
+      std::optional<std::uint32_t> lo;
+      std::optional<std::uint32_t> hi;
+      std::optional<std::uint32_t> bound;
+      for (int k = lwzx_at - 1; k >= 0 && k >= lwzx_at - kWindow; --k) {
+        const PpcInsn insn = decode_ppc(sec.words[static_cast<std::size_t>(k)]);
+        if (!lo && insn.op == PpcOp::Addi && insn.rd == ra && insn.ra == ra) {
+          lo = static_cast<std::uint32_t>(insn.simm);
+        } else if (!hi && insn.op == PpcOp::Addis && insn.rd == ra && insn.ra == 0) {
+          hi = static_cast<std::uint32_t>(insn.simm) << 16;
+        } else if (!bound && insn.op == PpcOp::Cmpli) {
+          bound = insn.uimm;
+        } else if (is_unconditional_terminator(insn)) {
+          break;
+        }
+      }
+      if (!hi) {
+        continue;
+      }
+      const std::uint32_t table = *hi + lo.value_or(0u);
+      const std::uint32_t count = bound ? std::min<std::uint32_t>(*bound + 1u, 1024u) : 256u;
+      const std::uint32_t bctr_addr = sec.base_addr + static_cast<std::uint32_t>(i * 4u);
+      for (std::uint32_t e = 0; e < count; ++e) {
+        const auto w = read_data(table + e * 4u);
+        // Entries point into the switching function, close to the dispatch.
+        if (!w || !res.is_in_text(*w) || *w + 0x10000u < bctr_addr || *w > bctr_addr + 0x10000u) {
+          break;
+        }
+        entries.insert(*w);
+      }
+    }
+  }
+  return entries;
+}
+
 // Shared function discovery over `res.text_sections`. `raw_data_words` are candidate pointers
 // (data-section words or relocation targets); only those landing on decodable text are used.
 void analyze_core(AnalysisResult& res,
                   std::set<std::uint32_t> func_starts,
-                  const std::vector<std::uint32_t>& raw_data_words) {
+                  const std::vector<std::uint32_t>& raw_data_words,
+                  const DataReader& read_data = {}) {
   std::sort(res.text_sections.begin(), res.text_sections.end(),
             [](const TextSectionData& a, const TextSectionData& b) {
               return a.base_addr < b.base_addr;
@@ -195,6 +267,9 @@ void analyze_core(AnalysisResult& res,
       }
     }
   }
+
+  const std::set<std::uint32_t> switch_entries = find_switch_table_entries(res, read_data);
+  res.census.switch_table_entries = switch_entries.size();
 
   // Pass 2: Collect all .data pointers into .text and iteratively discover function starts
   // (including .ctors/vtable thunks preceded by terminator/zero padding or tail-call `b` to known functions).
@@ -260,7 +335,7 @@ void analyze_core(AnalysisResult& res,
   while (any_added) {
     any_added = false;
     for (std::uint32_t ptr : candidate_entry_ptrs) {
-      if (func_starts.contains(ptr)) {
+      if (func_starts.contains(ptr) || switch_entries.contains(ptr)) {
         continue;
       }
       const auto prev_w = res.read_word(ptr - 4u);
@@ -340,7 +415,7 @@ void analyze_core(AnalysisResult& res,
               insn.aa ? static_cast<std::uint32_t>(insn.li)
                       : (addr + static_cast<std::uint32_t>(insn.li));
           if (!res.is_in_text(target) || (target >= start && target < next_start) ||
-              func_starts.contains(target)) {
+              func_starts.contains(target) || switch_entries.contains(target)) {
             continue;
           }
           const auto prev_w = res.read_word(target - 4u);
@@ -497,7 +572,16 @@ AnalysisResult analyze_dol(const mpt::disc::DolImage& dol,
       seeds.insert(a);
     }
   }
-  analyze_core(res, std::move(seeds), raw_words);
+  const DataReader read_data = [&dol, dol_bytes](std::uint32_t addr) -> std::optional<std::uint32_t> {
+    for (const auto& sec : dol.sections()) {
+      if (!sec.is_text && addr >= sec.load_address && addr + 4u <= sec.load_address + sec.size &&
+          sec.file_offset + (addr - sec.load_address) + 4u <= dol_bytes.size()) {
+        return mpt::mem::read_be32(dol_bytes.data() + sec.file_offset + (addr - sec.load_address));
+      }
+    }
+    return std::nullopt;
+  };
+  analyze_core(res, std::move(seeds), raw_words, read_data);
   return res;
 }
 

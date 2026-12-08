@@ -53,6 +53,44 @@ void WpadHle::update_from_gamepad(float lx,
   m_state.buttons = btn;
 }
 
+void WpadHle::apply_keyboard_mouse(const WpadKeyboardMouse& km) {
+  if (!m_state.connected) {
+    return;
+  }
+  std::uint16_t btn = 0;
+  if (km.a) btn |= wpad_btn::kA;
+  if (km.b) btn |= wpad_btn::kB;
+  if (km.one) btn |= wpad_btn::kOne;
+  if (km.two) btn |= wpad_btn::kTwo;
+  if (km.plus) btn |= wpad_btn::kPlus;
+  if (km.minus) btn |= wpad_btn::kMinus;
+  if (km.home) btn |= wpad_btn::kHome;
+  if (km.up) btn |= wpad_btn::kUp;
+  if (km.down) btn |= wpad_btn::kDown;
+  if (km.left) btn |= wpad_btn::kLeft;
+  if (km.right) btn |= wpad_btn::kRight;
+  if (km.c) {
+    btn |= wpad_btn::kC;
+    m_state.c_held = true;
+  }
+  if (km.z) {
+    btn |= wpad_btn::kZ;
+    m_state.z_held = true;
+  }
+  m_state.buttons = static_cast<std::uint16_t>(m_state.buttons | btn);
+
+  if (km.stick_x != 0.0f || km.stick_y != 0.0f) {
+    const float sx = std::clamp(km.stick_x, -1.0f, 1.0f);
+    const float sy = std::clamp(km.stick_y, -1.0f, 1.0f);
+    m_state.stick_x = static_cast<std::int8_t>(std::clamp(std::lround(sx * 127.0f), -128L, 127L));
+    m_state.stick_y = static_cast<std::int8_t>(std::clamp(std::lround(sy * 127.0f), -128L, 127L));
+  }
+  if (km.pointer_valid) {
+    m_state.ir_x = std::clamp(km.pointer_x, -1.0f, 1.0f);
+    m_state.ir_y = std::clamp(km.pointer_y, -1.0f, 1.0f);
+  }
+}
+
 void WpadHle::write_wpad_status(mpt::mem::GuestMemory& mem,
                                 std::uint32_t dst_va,
                                 int chan,

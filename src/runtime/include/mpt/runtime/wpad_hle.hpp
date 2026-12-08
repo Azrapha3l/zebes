@@ -51,6 +51,17 @@ struct WpadVirtualState {
   bool z_held = false;
 };
 
+// Keyboard/mouse fallback for players without a gamepad (windowed runtime).
+struct WpadKeyboardMouse {
+  bool a = false, b = false, one = false, two = false;
+  bool plus = false, minus = false, home = false;
+  bool up = false, down = false, left = false, right = false;
+  bool c = false, z = false;
+  float stick_x = 0.0f, stick_y = 0.0f; // Nunchuk stick [-1, 1], positive = up
+  bool pointer_valid = false;           // mouse inside the window
+  float pointer_x = 0.0f, pointer_y = 0.0f; // normalized [-1, 1], positive = right / up
+};
+
 class WpadHle {
 public:
   // Maps modern dual-stick gamepad input to virtual Wii Remote + Nunchuk state.
@@ -61,6 +72,10 @@ public:
                            float ry,
                            std::uint32_t pad_buttons,
                            bool connected);
+
+  // ORs keyboard buttons into the state set by update_from_gamepad(), adds the keyboard stick and
+  // points the IR cursor at the mouse while it is inside the window.
+  void apply_keyboard_mouse(const WpadKeyboardMouse& km);
 
   void recenter_ir() noexcept {
     m_state.ir_x = 0.0f;

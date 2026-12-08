@@ -15,7 +15,7 @@
 
 | Repository | Commit SHA | License | Usage Policy |
 |---|---|---|---|
-| `encounter/aurora` | `f77492f` | MIT | GX/TEV/XF/WPAD reference & permissive design inspiration |
+| `encounter/aurora` | `f77492f` | MIT | GX/TEV/XF/WPAD reference & permissive design inspiration (Stage 3K: CP/XF register, `LOAD_INDX` and projection/viewport layouts checked against it; no code copied) |
 | `hedge-dev/XenonRecomp` | `ddd128b` | MIT | Static PPC recompiler design reference |
 | `N64Recomp/N64Recomp` | `598ce20` | MIT | Static recompiler pipeline & TOML patching reference |
 | `encounter/nod` | `ebd80ca` | MIT / Apache-2.0 | RVZ/WIA/Wii disc specification reference |

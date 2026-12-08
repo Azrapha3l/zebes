@@ -9,6 +9,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -59,6 +60,13 @@ public:
   std::uint64_t ai_dma_blocks() const noexcept { return m_ai_dma_blocks; }
   // GX command-processor FIFO breakpoints reached (GXEnableBreakPt; raises __OS_INTERRUPT_PI_CP).
   std::uint64_t cp_breakpoints() const noexcept { return m_cp_breakpoints; }
+  // In-memory NAND (ISFS) files created or written by the guest.
+  std::size_t nand_file_count() const noexcept { return m_nand.size(); }
+  std::uint64_t nand_writes() const noexcept { return m_nand_writes; }
+  const std::vector<std::uint8_t>* nand_file(const std::string& path) const {
+    const auto it = m_nand.find(path);
+    return it != m_nand.end() ? &it->second : nullptr;
+  }
   const AxHleStats& ax_stats() const noexcept { return m_ax.stats(); }
 
   std::uint32_t read_register(std::uint32_t addr, std::uint32_t size);
@@ -80,6 +88,9 @@ private:
   mpt::mem::GuestMemory* m_mem = nullptr;
   std::unordered_map<std::uint32_t, std::uint32_t> m_regs;
   std::unordered_map<std::int32_t, VirtualFile> m_ios_fds;
+  // In-memory NAND: files written or created by the guest during this session (path -> contents).
+  std::map<std::string, std::vector<std::uint8_t>> m_nand;
+  std::uint64_t m_nand_writes = 0;
   std::int32_t m_next_ios_fd = 1;
   std::uint32_t m_pending_irqs = 0;
   WgpWriteCallback m_wgp_cb;
