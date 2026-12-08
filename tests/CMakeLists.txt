@@ -19,6 +19,7 @@ target_link_libraries(mpt_tests PRIVATE
   mpt_memory
   mpt_disc
   mpt_input
+  mpt_audio
   mpt_gx
   mpt_runtime
   mpt_recomp_lib

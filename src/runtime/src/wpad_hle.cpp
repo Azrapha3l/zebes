@@ -1,0 +1,105 @@
+#include "mpt/runtime/wpad_hle.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace mpt::rt {
+
+void WpadHle::update_from_gamepad(float lx,
+                                  float ly,
+                                  float rx,
+                                  float ry,
+                                  std::uint32_t pad_buttons,
+                                  bool connected) {
+  m_state.connected = connected;
+  if (!connected) {
+    m_state.buttons = 0;
+    m_state.stick_x = 0;
+    m_state.stick_y = 0;
+    m_state.c_held = false;
+    m_state.z_held = false;
+    return;
+  }
+
+  const float clx = std::clamp(lx, -1.0f, 1.0f);
+  const float cly = std::clamp(ly, -1.0f, 1.0f);
+  m_state.stick_x = static_cast<std::int8_t>(std::clamp(std::lround(clx * 127.0f), -128L, 127L));
+  m_state.stick_y = static_cast<std::int8_t>(std::clamp(std::lround(cly * 127.0f), -128L, 127L));
+
+  const float crx = std::clamp(rx, -1.0f, 1.0f);
+  const float cry = std::clamp(ry, -1.0f, 1.0f);
+  constexpr float kIrSpeed = 0.05f;
+  m_state.ir_x = std::clamp(m_state.ir_x + crx * kIrSpeed, -1.0f, 1.0f);
+  m_state.ir_y = std::clamp(m_state.ir_y + cry * kIrSpeed, -1.0f, 1.0f);
+
+  std::uint16_t btn = 0;
+  if (pad_buttons & pad_mask::kA) btn |= wpad_btn::kA;
+  if (pad_buttons & pad_mask::kB) btn |= wpad_btn::kB;
+  if (pad_buttons & pad_mask::kX) btn |= wpad_btn::kOne;
+  if (pad_buttons & pad_mask::kY) btn |= wpad_btn::kTwo;
+  if (pad_buttons & pad_mask::kStart) btn |= wpad_btn::kPlus;
+  if (pad_buttons & pad_mask::kBack) btn |= wpad_btn::kMinus;
+  if (pad_buttons & pad_mask::kGuide) btn |= wpad_btn::kHome;
+  if (pad_buttons & pad_mask::kDpadLeft) btn |= wpad_btn::kLeft;
+  if (pad_buttons & pad_mask::kDpadRight) btn |= wpad_btn::kRight;
+  if (pad_buttons & pad_mask::kDpadDown) btn |= wpad_btn::kDown;
+  if (pad_buttons & pad_mask::kDpadUp) btn |= wpad_btn::kUp;
+
+  m_state.c_held = (pad_buttons & (pad_mask::kLb | pad_mask::kLt)) != 0u;
+  m_state.z_held = (pad_buttons & (pad_mask::kRb | pad_mask::kRt)) != 0u;
+  if (m_state.c_held) btn |= wpad_btn::kC;
+  if (m_state.z_held) btn |= wpad_btn::kZ;
+  m_state.buttons = btn;
+}
+
+void WpadHle::write_wpad_status(mpt::mem::GuestMemory& mem,
+                                std::uint32_t dst_va,
+                                int chan,
+                                bool include_nunchuk) const {
+  if (dst_va == 0u) {
+    return;
+  }
+
+  const std::size_t struct_sz = include_nunchuk ? 0x32u : 0x2Au;
+  std::array<std::uint8_t, 0x32> zero{};
+  mem.write_bytes(dst_va, zero.data(), struct_sz);
+
+  if (chan != 0 || !m_state.connected) {
+    mem.write_u8(dst_va + 0x28u, 0xFDu); // WPAD_DEV_NONE
+    mem.write_u8(dst_va + 0x29u, 0xFFu); // WPAD_ERR_NO_CONTROLLER (-1)
+    return;
+  }
+
+  mem.write_u16(dst_va + 0x00u, m_state.buttons);
+  // Neutral gravity reading on Z axis
+  mem.write_u16(dst_va + 0x02u, 0u);
+  mem.write_u16(dst_va + 0x04u, 0u);
+  mem.write_u16(dst_va + 0x06u, 100u);
+
+  // Two synthetic IR LED dots separated horizontally inside 1024x768 sensor view
+  const int cx = static_cast<int>(std::lround((m_state.ir_x * 0.5f + 0.5f) * 1023.0f));
+  const int cy = static_cast<int>(std::lround((-m_state.ir_y * 0.5f + 0.5f) * 767.0f));
+  const std::uint16_t d0x = static_cast<std::uint16_t>(std::clamp(cx - 80, 0, 1023));
+  const std::uint16_t d1x = static_cast<std::uint16_t>(std::clamp(cx + 80, 0, 1023));
+  const std::uint16_t dy = static_cast<std::uint16_t>(std::clamp(cy, 0, 767));
+  mem.write_u16(dst_va + 0x08u, d0x);
+  mem.write_u16(dst_va + 0x0Au, dy);
+  mem.write_u16(dst_va + 0x0Cu, 4u);
+  mem.write_u8(dst_va + 0x0Eu, 0u);
+  mem.write_u16(dst_va + 0x10u, d1x);
+  mem.write_u16(dst_va + 0x12u, dy);
+  mem.write_u16(dst_va + 0x14u, 4u);
+  mem.write_u8(dst_va + 0x16u, 1u);
+
+  mem.write_u8(dst_va + 0x28u, include_nunchuk ? 1u : 0u); // WPAD_DEV_FREESTYLE / WPAD_DEV_CORE
+  mem.write_u8(dst_va + 0x29u, 0u); // WPAD_ERR_NONE
+
+  if (include_nunchuk) {
+    mem.write_u16(dst_va + 0x2Eu, 100u); // fsAccZ neutral
+    mem.write_u8(dst_va + 0x30u, static_cast<std::uint8_t>(m_state.stick_x));
+    mem.write_u8(dst_va + 0x31u, static_cast<std::uint8_t>(m_state.stick_y));
+  }
+}
+
+} // namespace mpt::rt

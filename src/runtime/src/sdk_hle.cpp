@@ -109,6 +109,81 @@ SdkDiscoverySummary SdkHleManager::scan_and_install(const mpt::mem::GuestMemory&
   for (const auto& [name, addr] : m_summary.symbols) {
     MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK candidate: {} @ 0x{:08X}", name, addr);
   }
+
+  if (auto it = m_summary.symbols.find("WPADInit"); it != m_summary.symbols.end()) {
+    MPT_LOG_INFO(mpt::diag::LogCategory::Input,
+                 "Discovered WPADInit candidate @ 0x{:08X}", it->second);
+  }
+
+  // Locate WUDInit and BTE_Init via RVL_SDK wud.a string "BTA_Init() is started\n".
+  // WUDInit references that string, calls WUD_DEBUGPrint (1st bl), then calls BTE_Init (2nd bl).
+  constexpr char kBtaStartNeedle[] = "BTA_Init() is started\n";
+  std::uint32_t bta_str_va = 0;
+  for (std::size_t off = 0x4000u; off + sizeof(kBtaStartNeedle) <= mem1_sz; ++off) {
+    if (std::memcmp(mem1 + off, kBtaStartNeedle, sizeof(kBtaStartNeedle) - 1u) == 0) {
+      bta_str_va = static_cast<std::uint32_t>(0x80000000u + off);
+      break;
+    }
+  }
+  if (bta_str_va != 0u) {
+    std::memset(hi_valid, 0, sizeof(hi_valid));
+    for (std::uint32_t off = 0x6000u; off + 4u <= 0x00600000u; off += 4u) {
+      const std::uint32_t w = mpt::mem::read_be32(mem1 + off);
+      const std::uint32_t op = w >> 26;
+      const std::uint32_t rd = (w >> 21) & 31u;
+      const std::uint32_t ra = (w >> 16) & 31u;
+      if (op == 15u && ra == 0u) {
+        const std::int32_t simm = static_cast<std::int16_t>(w & 0xFFFFu);
+        hi_vals[rd] = static_cast<std::uint32_t>(simm) << 16;
+        hi_valid[rd] = true;
+      } else if ((op == 14u || op == 24u) && hi_valid[ra]) {
+        const std::uint32_t ea =
+            (op == 14u)
+                ? (hi_vals[ra] + static_cast<std::uint32_t>(static_cast<std::int16_t>(w & 0xFFFFu)))
+                : (hi_vals[ra] | (w & 0xFFFFu));
+        if (ea == bta_str_va) {
+          const std::uint32_t wud_init_fn = find_function_start_backwards(mem1, off);
+          if (wud_init_fn != 0u) {
+            m_summary.symbols["WUDInit"] = wud_init_fn;
+          }
+          int bl_count = 0;
+          for (std::uint32_t scan = off + 4u; scan <= off + 32u && scan + 4u <= 0x00600000u;
+               scan += 4u) {
+            const std::uint32_t bw = mpt::mem::read_be32(mem1 + scan);
+            if (bw == 0x4E800020u) {
+              break;
+            }
+            if ((bw & 0xFC000003u) == 0x48000001u) {
+              ++bl_count;
+              if (bl_count == 2) {
+                std::int32_t li = static_cast<std::int32_t>(bw & 0x03FFFFFCu);
+                if (li & 0x02000000) {
+                  li |= static_cast<std::int32_t>(0xFC000000u);
+                }
+                const std::uint32_t bte_init_fn =
+                    (0x80000000u + scan) + static_cast<std::uint32_t>(li);
+                m_summary.symbols["BTE_Init"] = bte_init_fn;
+                disp.register_hle_override(
+                    bte_init_fn, [](PpcContext& ctx, mpt::mem::GuestMemory&) {
+                      MPT_LOG_INFO(mpt::diag::LogCategory::Input,
+                                   "HLE BTE_Init() -> bypassed USB Bluetooth HCI for SDL3 WpadHle");
+                      ctx.gpr[3] = 0u;
+                    });
+                MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+                             "  SDK override: BTE_Init @ 0x{:08X} (via WUDInit @ 0x{:08X})",
+                             bte_init_fn, wud_init_fn);
+                break;
+              }
+            }
+          }
+          break;
+        }
+      }
+      if (w == 0x4E800020u) {
+        std::memset(hi_valid, 0, sizeof(hi_valid));
+      }
+    }
+  }
   return m_summary;
 }
 

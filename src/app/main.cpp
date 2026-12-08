@@ -1,11 +1,13 @@
 #include "gamelib_loader.hpp"
 
+#include "mpt/audio/audio_output.hpp"
 #include "mpt/config/config.hpp"
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/disc/dol_image.hpp"
 #include "mpt/disc/rvz_reader.hpp"
 #include "mpt/gx/gx_fifo.hpp"
+#include "mpt/gfx/vulkan/gx_vk_renderer.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/input/input_manager.hpp"
 #include "mpt/memory/endian.hpp"
@@ -16,6 +18,7 @@
 #include "mpt/runtime/ppc_context.hpp"
 #include "mpt/runtime/sdk_hle.hpp"
 #include "mpt/runtime/wii_mmio.hpp"
+#include "mpt/runtime/wpad_hle.hpp"
 #include "mpt/ui/config_menu.hpp"
 
 #include <SDL3/SDL.h>
@@ -177,12 +180,22 @@ int main(int argc, char** argv) {
   mpt::rt::WiiOsRuntime os_runtime;
   mpt::rt::WiiHardwareMmio mmio;
   mpt::gx::GxFifoProcessor gx_fifo;
+  mpt::audio::AudioOutput audio;
   mpt::rt::SdkHleManager sdk_hle;
   mpt::rt::PpcContext ppc_ctx;
 
   mmio.attach(mem);
   mmio.set_wgp_callback([&gx_fifo](std::uint32_t size, std::uint32_t value) {
     gx_fifo.push_write(size, value);
+  });
+  mmio.set_ai_dma_callback([&mem, &audio](std::uint32_t addr, std::uint32_t bytes) {
+    if (!audio.is_initialized() || bytes == 0u) {
+      return;
+    }
+    const std::uint8_t* ptr = mem.translate_ram(addr, bytes);
+    if (ptr) {
+      audio.push_pcm_be16(ptr, bytes);
+    }
   });
   gx_fifo.set_pe_finish_callback([&mmio]() { mmio.trigger_pe_finish_irq(); });
   gx_fifo.set_pe_token_callback([&mmio](std::uint16_t tok, bool irq) {
@@ -385,6 +398,9 @@ int main(int argc, char** argv) {
 
   mpt::input::InputManager input;
   input.init();
+  if (!cli.smoke_test) {
+    audio.init(32000);
+  }
 
   mpt::vk::VkContext vk;
   std::string vk_err;
@@ -397,10 +413,28 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  mpt::vk::GxVulkanRenderer gx_renderer;
+  std::string gx_vk_err;
+  if (!gx_renderer.init(vk, &gx_vk_err)) {
+    MPT_LOG_FATAL(mpt::diag::LogCategory::Vulkan, "GX Vulkan renderer init failed: {}", gx_vk_err);
+    vk.shutdown();
+    audio.shutdown();
+    input.shutdown();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    mpt::diag::shutdown_logging();
+    return 1;
+  }
+  gx_fifo.set_xfb_copy_callback([&gx_renderer](const mpt::gx::GxFrameSnapshot& snap) {
+    gx_renderer.submit_frame(snap);
+  });
+
   mpt::ui::ConfigMenu menu;
   if (!menu.init(window, vk)) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::UI, "Visor UI initialization failed.");
+    gx_renderer.shutdown(vk);
     vk.shutdown();
+    audio.shutdown();
     input.shutdown();
     SDL_DestroyWindow(window);
     SDL_Quit();
@@ -443,6 +477,7 @@ int main(int argc, char** argv) {
 
     const mpt::diag::FrameStats stats = timer.stats();
     const bool frame_ok = vk.render_frame([&](VkCommandBuffer cmd, VkExtent2D extent) {
+      gx_renderer.render(cmd, extent);
       menu.render(cmd, extent, cfg, config_path, vk, input, stats);
     });
 
@@ -471,8 +506,10 @@ int main(int argc, char** argv) {
   const std::uint32_t val_errors = vk.validation_error_count();
   vk.shutdown_imgui_vulkan();
   menu.shutdown();
+  gx_renderer.shutdown(vk);
   vk.shutdown();
   input.shutdown();
+  audio.shutdown();
   game_mod.unload();
   SDL_DestroyWindow(window);
   SDL_Quit();

@@ -67,6 +67,10 @@ public:
   std::uint32_t validation_error_count() const noexcept;
   VkExtent2D swapchain_extent() const noexcept { return m_swapchain_extent; }
   std::uint64_t pipeline_cache_bytes() const noexcept;
+  VkDevice device() const noexcept { return m_device; }
+  VmaAllocator allocator() const noexcept { return m_vma; }
+  VkFormat swapchain_format() const noexcept { return m_swapchain_format; }
+  VkPipelineCache pipeline_cache() const noexcept { return m_pipeline_cache; }
 
   void begin_debug_label(VkCommandBuffer cmd, const char* name, float r = 0.22f, float g = 0.85f, float b = 0.96f);
   void end_debug_label(VkCommandBuffer cmd);

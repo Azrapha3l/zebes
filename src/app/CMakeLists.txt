@@ -15,6 +15,7 @@ target_link_libraries(mpt_app_runtime PUBLIC
   mpt_runtime
   mpt_disc
   mpt_input
+  mpt_audio
   mpt_gx
   mpt_vk
   mpt_ui
@@ -34,6 +35,7 @@ set(_normal_archives
   "$<TARGET_FILE:mpt_ui>"
   "$<TARGET_FILE:mpt_vk>"
   "$<TARGET_FILE:mpt_gx>"
+  "$<TARGET_FILE:mpt_audio>"
   "$<TARGET_FILE:mpt_input>"
   "$<TARGET_FILE:mpt_disc>"
   "$<TARGET_FILE:mpt_config>"
@@ -68,6 +70,7 @@ add_custom_target(mpt_link_kit ALL
     mpt_ui
     mpt_vk
     mpt_gx
+    mpt_audio
     mpt_input
     mpt_disc
     mpt_runtime

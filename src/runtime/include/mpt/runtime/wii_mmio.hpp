@@ -27,6 +27,7 @@ struct MmioStats {
 
 using WgpWriteCallback = std::function<void(std::uint32_t size, std::uint32_t value)>;
 using DiscReadCallback = std::function<bool(std::uint64_t offset, std::uint8_t* dst, std::uint32_t size)>;
+using AiDmaCallback = std::function<void(std::uint32_t addr, std::uint32_t bytes)>;
 
 class WiiHardwareMmio {
 public:
@@ -35,6 +36,7 @@ public:
 
   void set_wgp_callback(WgpWriteCallback cb) { m_wgp_cb = std::move(cb); }
   void set_disc_backend(std::span<const std::uint8_t> disc_header, DiscReadCallback read_cb);
+  void set_ai_dma_callback(AiDmaCallback cb) { m_ai_dma_cb = std::move(cb); }
   MmioStats stats() const noexcept;
 
   void dispatch_pending_irqs(const RuntimeDispatcher& disp,
@@ -65,6 +67,7 @@ private:
   WgpWriteCallback m_wgp_cb;
   std::vector<std::uint8_t> m_disc_header;
   DiscReadCallback m_disc_read_cb;
+  AiDmaCallback m_ai_dma_cb;
   std::uint64_t m_reads = 0;
   std::uint64_t m_writes = 0;
   std::uint64_t m_wgp_bytes = 0;

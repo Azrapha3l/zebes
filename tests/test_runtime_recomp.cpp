@@ -1,4 +1,5 @@
 #include "test_harness.hpp"
+#include "mpt/audio/audio_output.hpp"
 #include "mpt/disc/dol_image.hpp"
 #include "mpt/gx/gx_fifo.hpp"
 #include "mpt/memory/endian.hpp"
@@ -12,6 +13,7 @@
 #include "mpt/runtime/ppc_helpers.hpp"
 #include "mpt/runtime/sdk_hle.hpp"
 #include "mpt/runtime/wii_mmio.hpp"
+#include "mpt/runtime/wpad_hle.hpp"
 
 #include <bit>
 #include <cstdint>
@@ -1084,4 +1086,172 @@ MPT_TEST(gx_fifo_pe_finish_and_token_irqs) {
   MPT_CHECK_EQ(fifo.stats().pe_tokens, 1u);
   MPT_CHECK_EQ(mem.read_u32(kTokSeenVa), 0x1234u);
   MPT_CHECK_EQ(mem.read_u16(0xCC00100Au), 0x0003u);
+}
+
+MPT_TEST(wpad_hle_gamepad_mapping_and_audio_be16_convert) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WpadHle wpad;
+  wpad.update_from_gamepad(
+      0.5f, -1.0f, 1.0f, 0.5f,
+      mpt::rt::pad_mask::kA | mpt::rt::pad_mask::kLb | mpt::rt::pad_mask::kRt | mpt::rt::pad_mask::kStart,
+      true);
+
+  const std::uint32_t st0 = 0x80007000u;
+  const std::uint32_t st1 = 0x80007100u;
+  wpad.write_wpad_status(mem, st0, 0, true);
+  wpad.write_wpad_status(mem, st1, 1, true);
+
+  const std::uint16_t btns = mem.read_u16(st0 + 0x00u);
+  MPT_CHECK((btns & mpt::rt::wpad_btn::kA) != 0u);
+  MPT_CHECK((btns & mpt::rt::wpad_btn::kPlus) != 0u);
+  MPT_CHECK((btns & mpt::rt::wpad_btn::kC) != 0u);
+  MPT_CHECK((btns & mpt::rt::wpad_btn::kZ) != 0u);
+  MPT_CHECK_EQ(mem.read_u8(st0 + 0x28u), 1u);   // WPAD_DEV_FREESTYLE
+  MPT_CHECK_EQ(mem.read_u8(st0 + 0x29u), 0u);   // WPAD_ERR_NONE
+  MPT_CHECK(static_cast<std::int8_t>(mem.read_u8(st0 + 0x30u)) > 60);
+  MPT_CHECK_EQ(static_cast<std::int8_t>(mem.read_u8(st0 + 0x31u)), -127);
+
+  // Channel 1 disconnected -> WPAD_DEV_NONE, err = -1
+  MPT_CHECK_EQ(mem.read_u8(st1 + 0x28u), 0xFDu);
+  MPT_CHECK_EQ(static_cast<std::int8_t>(mem.read_u8(st1 + 0x29u)), -1);
+
+  // Big-endian S16 PCM byte swap
+  const std::uint8_t be_samples[8] = {0x12, 0x34, 0x80, 0x01, 0xFF, 0xFE, 0x7F, 0xFF};
+  std::int16_t le_samples[4]{};
+  mpt::audio::AudioOutput::convert_be16_to_le16(be_samples, le_samples, 4u);
+  MPT_CHECK_EQ(le_samples[0], static_cast<std::int16_t>(0x1234));
+  MPT_CHECK_EQ(le_samples[1], static_cast<std::int16_t>(0x8001));
+  MPT_CHECK_EQ(le_samples[2], static_cast<std::int16_t>(-2));
+  MPT_CHECK_EQ(le_samples[3], static_cast<std::int16_t>(0x7FFF));
+
+  // Verify /dev/usb/oh1/57e/305 returns IPC_ENOENT (-6) + AI DMA callback triggers cleanly
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+  std::uint32_t cb_addr = 0;
+  std::uint32_t cb_bytes = 0;
+  mmio.set_ai_dma_callback([&](std::uint32_t a, std::uint32_t b) {
+    cb_addr = a;
+    cb_bytes = b;
+  });
+
+  const std::uint32_t req_phys = 0x133E0000u;
+  const std::uint32_t req_va = req_phys | 0x80000000u;
+  const std::uint32_t path_phys = 0x133E0100u;
+  const char bt_path[] = "/dev/usb/oh1/57e/305";
+  mem.write_bytes(path_phys | 0x80000000u, bt_path, sizeof(bt_path));
+  mem.write_u32(req_va + 0u, 1u);
+  mem.write_u32(req_va + 12u, path_phys);
+  mem.write_u32(0xCD000000u, req_phys);
+  mem.write_u32(0xCD000004u, 0x01u);
+  MPT_CHECK_EQ(static_cast<std::int32_t>(mem.read_u32(req_va + 4u)), -6);
+
+  mem.write_u32(0xCC005030u, 0x00123400u);
+  mem.write_u16(0xCC005036u, 0x8010u); // start + 16 * 32 = 512 bytes
+  MPT_CHECK_EQ(cb_addr, 0x80123400u);
+  MPT_CHECK_EQ(cb_bytes, 512u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC005036u) & 0x8000u, 0u);
+}
+
+MPT_TEST(sdk_hle_discovers_wud_and_bte_init) {
+  mpt::mem::GuestMemory mem;
+  const char bta_str[] = "BTA_Init() is started\n";
+  mem.write_bytes(0x80007000u, bta_str, sizeof(bta_str));
+
+  // Dummy WUD_DEBUGPrint at 0x80006000
+  mem.write_u32(0x80006000u, 0x4E800020u); // blr
+
+  // WUDInit at 0x80006020: loads "BTA_Init() is started\n", bl WUD_DEBUGPrint (1st), bl BTE_Init (2nd)
+  mem.write_u32(0x80006020u, 0x9421FFF0u); // stwu r1, -16(r1)
+  mem.write_u32(0x80006024u, 0x3C608000u); // lis r3, 0x8000
+  mem.write_u32(0x80006028u, 0x38637000u); // addi r3, r3, 0x7000
+  mem.write_u32(0x8000602Cu, 0x4BFFFFD5u); // bl 0x80006000 (-0x2C)
+  mem.write_u32(0x80006030u, 0x48000031u); // bl 0x80006060 (+0x30)
+  mem.write_u32(0x80006034u, 0x38210010u); // addi r1, r1, 16
+  mem.write_u32(0x80006038u, 0x4E800020u); // blr
+
+  // Unpatched BTE_Init stub at 0x80006060
+  mem.write_u32(0x80006060u, 0x38600001u); // li r3, 1
+  mem.write_u32(0x80006064u, 0x4E800020u); // blr
+
+  mpt::rt::RuntimeDispatcher disp;
+  mpt::rt::WiiOsRuntime os;
+  mpt::rt::SdkHleManager sdk;
+  const auto summary = sdk.scan_and_install(mem, disp, os);
+
+  auto wud_it = summary.symbols.find("WUDInit");
+  MPT_CHECK(wud_it != summary.symbols.end());
+  MPT_CHECK_EQ(wud_it->second, 0x80006020u);
+
+  auto bte_it = summary.symbols.find("BTE_Init");
+  MPT_CHECK(bte_it != summary.symbols.end());
+  MPT_CHECK_EQ(bte_it->second, 0x80006060u);
+
+  mpt::rt::PpcContext ctx{};
+  ctx.gpr[3] = 99u;
+  MPT_CHECK(disp.call(0x80006060u, ctx, mem));
+  MPT_CHECK_EQ(ctx.gpr[3], 0u);
+}
+
+MPT_TEST(gx_fifo_decodes_vertices_clear_color_and_xfb_snapshot) {
+  mpt::gx::GxFifoProcessor fifo;
+  int callbacks = 0;
+  mpt::gx::GxFrameSnapshot last_snap{};
+  fifo.set_xfb_copy_callback([&](const mpt::gx::GxFrameSnapshot& snap) {
+    ++callbacks;
+    last_snap = snap;
+  });
+
+  // BP 0x4F PE_COPY_CLEAR_AR: A=0xFF, R=0x33; BP 0x50 PE_COPY_CLEAR_GB: G=0x66, B=0xCC
+  fifo.push_write(1u, 0x61u);
+  fifo.push_write(4u, 0x4F00FF33u);
+  fifo.push_write(1u, 0x61u);
+  fifo.push_write(4u, 0x500066CCu);
+
+  // CP 0x50 VCD_LO (VAT 0): pos direct (1<<9) | col0 direct (1<<13)
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x50u);
+  fifo.push_write(4u, (1u << 9) | (1u << 13));
+
+  // CP 0x70 VAT_A (VAT 0): pos XYZ (1) | pos F32 (4<<1) | col0 RGBA8 (1<<13 | 5<<14)
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x70u);
+  fifo.push_write(4u, 1u | (4u << 1) | (1u << 13) | (5u << 14));
+
+  // GX_DRAW_TRIANGLES (0x90 | vat=0), count = 3
+  fifo.push_write(1u, 0x90u);
+  fifo.push_write(2u, 3u);
+
+  auto push_vtx = [&](float x, float y, float z, std::uint32_t rgba) {
+    fifo.push_write(4u, std::bit_cast<std::uint32_t>(x));
+    fifo.push_write(4u, std::bit_cast<std::uint32_t>(y));
+    fifo.push_write(4u, std::bit_cast<std::uint32_t>(z));
+    fifo.push_write(4u, rgba);
+  };
+  push_vtx(-0.5f, -0.5f, 0.0f, 0xFF0000FFu);
+  push_vtx(0.5f, -0.5f, 0.0f, 0x00FF00FFu);
+  push_vtx(0.0f, 0.5f, 0.0f, 0x0000FFFFu);
+
+  // BP 0x52 PE_COPY_EXECUTE triggers XfbCopyCallback snapshot
+  fifo.push_write(1u, 0x61u);
+  fifo.push_write(4u, 0x52000001u);
+
+  MPT_CHECK_EQ(callbacks, 1);
+  MPT_CHECK_EQ(fifo.stats().draw_calls, 1u);
+  MPT_CHECK_EQ(fifo.stats().vertices_submitted, 3u);
+  MPT_CHECK_EQ(fifo.stats().xfb_copies, 1u);
+  MPT_CHECK_EQ(last_snap.frame_index, 1u);
+  MPT_CHECK_EQ(last_snap.batches.size(), 1u);
+  MPT_CHECK_EQ(last_snap.batches[0].primitive, 0x90u);
+  MPT_CHECK_EQ(last_snap.batches[0].first_vertex, 0u);
+  MPT_CHECK_EQ(last_snap.batches[0].vertex_count, 3u);
+  MPT_CHECK_EQ(last_snap.vertices.size(), 3u);
+  MPT_CHECK_NEAR(last_snap.clear_color[0], 51.0f / 255.0f, 0.002f);
+  MPT_CHECK_NEAR(last_snap.clear_color[1], 102.0f / 255.0f, 0.002f);
+  MPT_CHECK_NEAR(last_snap.clear_color[2], 204.0f / 255.0f, 0.002f);
+  MPT_CHECK_NEAR(last_snap.clear_color[3], 1.0f, 0.002f);
+  MPT_CHECK_NEAR(last_snap.vertices[0].pos[0], -0.5f, 0.0001f);
+  MPT_CHECK_NEAR(last_snap.vertices[2].pos[1], 0.5f, 0.0001f);
+  MPT_CHECK_NEAR(last_snap.vertices[0].color[0], 1.0f, 0.002f);
+  MPT_CHECK_NEAR(last_snap.vertices[1].color[1], 1.0f, 0.002f);
+  MPT_CHECK_NEAR(last_snap.vertices[2].color[2], 1.0f, 0.002f);
 }

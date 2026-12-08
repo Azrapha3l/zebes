@@ -194,6 +194,11 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     const std::uint32_t path_va = (arg0 != 0u) ? (arg0 | 0x80000000u) : 0u;
     const std::string path =
         (path_va != 0u) ? WiiOsRuntime::read_guest_cstr(*m_mem, path_va, 128) : std::string{};
+    if (path == "/dev/usb/oh1/57e/305") {
+      result = -6; // IPC_ENOENT
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> IPC_ENOENT (-6)", path);
+      break;
+    }
     const std::int32_t new_fd = m_next_ios_fd++;
     VirtualFile vf{};
     vf.path = path;
@@ -508,6 +513,19 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
   } else if (aligned == 0xCC005000u && size == 2 && (addr & 2u) == 0u) {
     // Clearing CPU->DSP mailbox resets pending DSP->CPU handshake before next init pass.
     m_regs[0xCC005004u] = 0x00000000u;
+  } else if (aligned == 0xCC005034u && (size == 4u || (addr & 3u) == 2u)) {
+    // AI_DMA_CONTROL_LEN (0xCC005036): bit 15 = start/enable, lower 15 bits = 32B block count.
+    const std::uint16_t v16 = static_cast<std::uint16_t>(updated & 0xFFFFu);
+    if ((v16 & 0x8000u) != 0u) {
+      const std::uint32_t raw_addr = m_regs[0xCC005030u];
+      const std::uint32_t dma_addr =
+          ((raw_addr & 0xFFFFFFE0u) | 0x80000000u);
+      const std::uint32_t bytes = static_cast<std::uint32_t>(v16 & 0x7FFFu) * 32u;
+      if (m_ai_dma_cb && bytes > 0u) {
+        m_ai_dma_cb(dma_addr, bytes);
+      }
+      updated &= ~0x00008000u;
+    }
   }
   if (aligned == 0xCC001008u && (size == 4u || (addr & 3u) == 2u)) {
     const std::uint16_t old_sr = static_cast<std::uint16_t>(m_regs[0xCC001008u] & 0xFFFFu);

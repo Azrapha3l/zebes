@@ -3,10 +3,45 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-08 (Stage 3E Complete — RVZ `/dev/di` + MEM1 FST, `PE_FINISH`/`PE_TOKEN` IRQs, Watchdog, & Live `main()`/`GXInit` Boot)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3E Verified)
+**Last Updated**: 2026-12-08 (Stage 3F Complete — `WpadHle`, `mpt_audio` SDL3 `AI` PCM, `BTE_Init` Bypass, & `GxVulkanRenderer` Pipeline)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3F Verified; Ready for Post-`WPADGetStatus` Handoff)
+
+## 0. Claude / Developer Handoff Summary (Read First)
+
+- **Repository**: `C:\Projects\MPT\source` (clean MIT-compatible C++23 codebase; do NOT copy GPL code from `references/`, do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
+- **Toolchain & Shell**: Windows PowerShell 5.1 (never use `&&`/`||`), MSYS2 UCRT64 Clang (`C:\msys64\ucrt64\bin` MUST be prepended to `$env:Path` before running `cmake`, `ctest`, `clang++`, `mpt-build`, or `MetroidPrimeTrilogy.exe`).
+- **Build & Verify Commands**:
+  - Debug/Release unit tests (`41 passed, 0 failed`):
+    - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-debug` && `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-debug --output-on-failure`
+    - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-release` && `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-release --output-on-failure`
+  - Rebuild `fe_boot` (`C:\Projects\MPT\extracted\fe_boot\MetroidPrimeTrilogy.exe` + `mpt_fe.dll`):
+    - `C:\Projects\MPT\source\build\windows-ucrt64-clang-release\tools\mpt_build\mpt-build.exe code --data C:\Projects\MPT\extracted\fe_boot --target fe`
+  - Always guard `--boot-test` with `--timeout-ms 8000` AND a PowerShell `Start-Process` + `WaitForExit(20000)` + `Stop-Process -Force` wrapper so guest polling loops can never hang!
+- **Exact Current Boot State (`rs5fe_p.dol` / `fe_boot`)**:
+  - `rs5fe_p.dol` now clears Error #001, `/dev/es`, `.ctors`, `main()`, `GXInit()`, `GXWaitDrawDone()`, `/dev/di` Partition 1 reads (`DiReads=1 DiBytes=6336`), `WUDInit` -> `BTE_Init` (`0x804BDF28` HLE-bypassed), and `WPADInit` (`0x804A5340`), reaching game code polling at `LR=0x80374D24`.
+  - **Next Immediate Blocker to Unblock**: `rs5fe_p.dol` at `LR=0x80374D24` loops calling `0x804A53C0` (`WPADGetStatus()` -> `0x804EA550` `WUDGetStatus()`), waiting for `WPADGetStatus()` to return `WPAD_STATE_SETUP` (`3`) instead of `1` because `BTE_Init` was HLE'd and the background `WUD` state machine never finished!
+  - **Recommended Next Fix**: HLE `WPADGetStatus` (`0x804A53C0` in `rs5fe_p.dol` — discover dynamically in `SdkHleManager` via `"WPADInit()\n"` / caller `0x804A5340` or scanning `WPADGetStatus` + `WUDGetStatus` `0x804EA550`) to return `WPAD_STATE_SETUP (3)`, wire `WPADRead` / `KPADRead` HLE overrides to `WpadHle`, and advance `--boot-test` past `0x80374D24` into the first real game frame (`GX` draws / `.rso` loading / Trilogy main loop).
 
 ## 1. Completed Work (Verified)
+
+### Stage 3F — `WpadHle`, `mpt_audio` SDL3 `AI` PCM, `BTE_Init` Bypass & `GxVulkanRenderer` Pipeline
+- **Controller -> Wii `WPAD` Bridge (`src/runtime/include/mpt/runtime/wpad_hle.hpp`, `src/runtime/src/wpad_hle.cpp`)**:
+  - Added `WpadHle` mapping `mpt::input::InputState` (analog sticks, triggers, buttons, D-pad, rumble forwarding) into Wii `WPADStatus` (`0x54`-byte big-endian guest struct, `WPAD_DEV_NUNCHUK` `0x01` / `WPAD_ERR_NONE` `0` / `WPAD_ERR_NO_CONTROLLER` `-1`).
+- **SDL3 Audio Backend (`src/audio/CMakeLists.txt`, `src/audio/include/mpt/audio/audio_output.hpp`, `src/audio/src/audio_output.cpp`, `src/runtime/wii_mmio.hpp/.cpp`)**:
+  - Implemented `AudioOutput` using `SDL_AudioStream` (`32000 Hz`, stereo `S16LE`), including `convert_be16_to_le16` byte-swapper from big-endian Wii `AI` DMA RAM buffers.
+  - Added `AiDmaCallback` triggered on `AI_DMA_CONTROL` (`0xCC005036`) start bit (`0x8000`) in `WiiHardwareMmio` (`0xCC005030`/`0xCC005034`/`0xCC005036`), wired in `src/app/main.cpp`.
+- **`WUDInit` / `BTE_Init` Discovery & HLE Override (`src/runtime/src/sdk_hle.cpp`)**:
+  - Discovered that `rs5fe_p.dol` constructs `"/dev/usb/oh1/57e/305"` dynamically rather than as a contiguous string literal, while `WUDInit` (`0x804EA1EC`) references `"BTA_Init() is started\n"` (`0x8056FB38`), calls `WUD_DEBUGPrint`, then calls `BTE_Init` (`0x804BDF28`).
+  - Added dynamic `WUDInit` + `BTE_Init` signature discovery and installed a `BTE_Init` HLE override returning `0`, bypassing USB Bluetooth HCI initialization cleanly.
+- **Core `GX` -> Vulkan 1.3 Render Pipeline (`src/gfx/gx/`, `src/gfx/vulkan/include/mpt/gfx/vulkan/gx_vk_renderer.hpp`, `src/gfx/vulkan/src/gx_vk_renderer.cpp`, `src/app/main.cpp`)**:
+  - Extended `GxFifoProcessor` (`gx_fifo.hpp/.cpp`) with `GxVertex`, `GxDrawBatch`, `GxFrameSnapshot`, `XfbCopyCallback`, BP `0x4F`/`0x50` clear color capture, full vertex attribute decoding (`decode_vertex`), and frame snapshot submission on BP `0x52` (`PE_COPY_EXECUTE`).
+  - Implemented `GxVulkanRenderer` using Vulkan 1.3 dynamic rendering, push-constant `mat4 mvp`, `glslc`-compiled SPIR-V (`kGxVertSpv`/`kGxFragSpv`), 2 MiB VMA host-visible VBO, triangle/strip/fan/quad topology expansion, and thread-safe snapshot consumption; wired into `src/app/main.cpp` ahead of the F1 Visor UI overlay.
+- **Verification**:
+  - Added `wpad_hle_gamepad_mapping_and_audio_be16_convert`, `sdk_hle_discovers_wud_and_bte_init`, and `gx_fifo_decodes_vertices_clear_color_and_xfb_snapshot` in `tests/test_runtime_recomp.cpp`.
+  - Debug & Release builds clean (0 warnings, 0 errors); `ctest --output-on-failure` passed `100%` on both Debug and Release; `Release\tests\mpt_tests.exe` passed **`41 passed, 0 failed`**; verified `DBG_EXE=False` and `REL_EXE=False` (CMake never builds `MetroidPrimeTrilogy.exe`).
+  - `fe_boot` rebuilt (`20,514` functions, `42` chunks, `fallback_insns=14`) via `mpt-build.exe code`.
+  - Guarded Vulkan smoke test (`--smoke-test --vk-validation --console`) passed on `NVIDIA GeForce RTX 4060`: `Initialized GxVulkanRenderer (Vulkan 1.3 dynamic pipeline + 2 MiB VMA VBO)`, `Shutdown clean. Frames=8, VulkanValidationErrors=0`.
+  - Guarded `--boot-test --max-calls 500000 --timeout-ms 8000` confirmed `SDK override: BTE_Init @ 0x804BDF28 (via WUDInit @ 0x804EA1EC)` and `HLE BTE_Init() -> bypassed USB Bluetooth HCI for SDL3 WpadHle`, reporting `TotalCalls=500001 Halted=YES HaltReason='Call budget reached (500000)' MissingTargets=0 MmioReads=6404 MmioWrites=5991 WgpBytes=3084 IpcRequests=38 ViRetraces=394 DiReads=1 DiBytes=6336 UniqueMmioRegs=80 GxStats: CP=69 XF=48 BP=332 Draws=0 Vertices=0 XfbCopies=1 Unknown=0 FinalRegs: PC=0x800060A4 LR=0x80374D24 LastCalls: 0x804A53C0 0x804EA550 0x804922D0 0x804922F8 ...`.
 
 ### Stage 3E — RVZ `/dev/di` + MEM1 FST, `PE_FINISH`/`PE_TOKEN` IRQs, Watchdog & Live `main()`/`GXInit` Boot
 - **Analyzer Recovery (`tools/mpt_recomp/`)**:
@@ -138,13 +173,15 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Immediate Stage (Stage 3F — `WPAD`/`PAD`, `AI`/`DSP`, & Core `GX` -> Vulkan 1.3 Frame Presentation)
+## 2. Next Immediate Stage (Stage 3G — Complete `WPADGetStatus` / `WPADRead` HLE, First Active GX Draw Loop & RSO Boot)
 
-**Target**: Unblock `WPADInit()` (`/dev/usb/oh1/57e/305`) so `rs5fe_p.dol` completes initialization into its active game/launcher loop, wire basic SDL3 audio (`AI`/`DSP`) + `WPAD`/`PAD` input, and render initial `GX` -> Vulkan 1.3 EFB/XFB frames in the native window to finish **Milestone 3**.
+**Target**: Unblock the post-`WPADInit` polling loop at `LR=0x80374D24` (`0x804A53C0` `WPADGetStatus` / `0x804EA550` `WUDGetStatus`), wire `WPADRead` / `KPADRead` HLE to `WpadHle`, add `OSThread` / `.rso` dynamic loading support if hit next, and render live `rs5fe_p.dol` `GX` draws through `GxVulkanRenderer` to finish **Milestone 3**.
 
-1. **Stage 3F — `WPAD` / `/dev/usb/oh1/57e/305` + `AI`/`DSP` + `GX` -> Vulkan 1.3 Frame (`src/runtime/`, `src/input/`, `src/gfx/`, `src/app/`)**:
-   - Unblock `WPADInit()` (`/dev/usb/oh1/57e/305` HCI / `WPAD` HLE) + SDL3 gamepad -> `WPAD`/`PAD` input bridge.
-   - Implement basic SDL3 `AI`/`DSP` audio streaming and `GX` -> Vulkan 1.3 XF/TEV/texture/XFB frame presentation.
+1. **`WPADGetStatus` + `WPADRead` / `KPADRead` HLE (`src/runtime/src/sdk_hle.cpp`)**:
+   - Discover and override `WPADGetStatus` (and `WUDGetStatus` if polled directly) to return `WPAD_STATE_SETUP (3)` once `WPADInit`/`BTE_Init` completes.
+   - Discover `WPADRead` / `WPADProbe` / `WPADSetSamplingCallback` / `WPADSetDataFormat` and route controller state reads from `mpt::input::InputManager` via `WpadHle::write_wpad_status`.
+2. **Thread/Scheduler, `GX` Draw Progression & Live Frame Loop (`src/runtime/`, `src/gfx/`, `src/app/`)**:
+   - Re-run guarded `fe_boot --boot-test` past `LR=0x80374D24` to inspect live `Draws > 0` / `Vertices > 0` / audio DMA / `.rso` requests and resolve any `OSThread` or dynamic `.rso` module loading (`RsoImage` -> `mpt_recomp`/JIT-free dispatch) needed for the Trilogy launcher loop.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.
