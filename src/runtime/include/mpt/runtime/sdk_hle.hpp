@@ -51,7 +51,8 @@ public:
   // thread may publish while the guest thread reads. Neutral until first published.
   static void publish_wpad_input(const WpadHle& input);
   // Diagnostics: buttons (WPAD_BUTTON_* bits) OR-ed into every channel 0 report.
-  static void set_wpad_forced_buttons(std::uint16_t buttons) noexcept;
+  // `pulse`: pressed ~0.2 s of every second instead of held.
+  static void set_wpad_forced_buttons(std::uint16_t buttons, bool pulse = false) noexcept;
 
   // Virtual IOS descriptor table for /dev/fs, /dev/es, /dev/di, /dev/stm/*, /dev/usb/*
   std::int32_t ios_open(std::string_view path);

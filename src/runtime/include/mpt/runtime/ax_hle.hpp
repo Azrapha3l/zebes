@@ -17,6 +17,8 @@ struct AxHleStats {
   std::uint64_t command_lists = 0;
   std::uint64_t frames_output = 0;
   std::uint64_t voices_mixed = 0;
+  std::uint64_t pbs_walked = 0;   // parameter blocks visited in PROCESS lists
+  std::uint32_t max_pb_list = 0;  // longest PB list seen in one frame
   std::uint64_t unknown_lists = 0;
   std::int32_t peak = 0; // largest |sample| written to an output buffer
   int format = -1;       // detected command-list dialect (CmdFormat), -1 = none yet

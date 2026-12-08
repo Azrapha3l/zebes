@@ -11,6 +11,7 @@
 #include "mpt/recomp/ppc_decode.hpp"
 #include "mpt/runtime/ax_hle.hpp"
 #include "mpt/runtime/dispatch.hpp"
+#include "mpt/runtime/guest_clock.hpp"
 #include "mpt/runtime/guest_threads.hpp"
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
@@ -1889,4 +1890,117 @@ MPT_TEST(mmio_ai_dma_paces_blocks_and_raises_aidint) {
   mem.write_u16(0xCC005036u, 12u); // disable
   mmio.advance_audio(1000u + 4u * kPeriod, kTbHz);
   MPT_CHECK_EQ(dmas.size(), 2u);
+}
+
+MPT_TEST(guest_clock_realtime_paces_timebase_and_vi) {
+  mpt::rt::PpcContext ctx{};
+  ctx.tbl = 5000u;
+  mpt::rt::GuestClock clock;
+  // Deterministic: every tick is a retrace and mftb steps by 64.
+  clock.set_deterministic(ctx);
+  MPT_CHECK(clock.vi_due(0u));
+  MPT_CHECK_EQ(mpt::rt::ppc_read_tbl(ctx), 5064u);
+
+  constexpr std::uint64_t kStart = 1'000'000'000u;
+  clock.start_realtime(ctx, kStart, 60750000u);
+  MPT_CHECK(clock.mode() == mpt::rt::GuestClock::Mode::RealTime);
+  MPT_CHECK_EQ(mpt::rt::ppc_read_tbl(ctx), 5065u); // one tick per read
+  // 10 ms of host time = 607500 ticks past the TB value at start.
+  clock.sync(ctx, kStart + 10'000'000u);
+  MPT_CHECK_EQ(ctx.tbl, 5064u + 607500u);
+  clock.sync(ctx, kStart + 5'000'000u); // never moves backwards
+  MPT_CHECK_EQ(ctx.tbl, 5064u + 607500u);
+  // Long sessions: 100 s does not overflow.
+  clock.sync(ctx, kStart + 100'000'000'000ull);
+  const std::uint64_t tb = (static_cast<std::uint64_t>(ctx.tbu) << 32) | ctx.tbl;
+  MPT_CHECK_EQ(tb, 5064ull + 6'075'000'000ull);
+
+  // VI: one retrace per 59.94 Hz field, no burst after a stall.
+  const std::uint64_t before = clock.retraces();
+  MPT_CHECK(!clock.vi_due(kStart + 1'000'000u));
+  MPT_CHECK(clock.vi_due(kStart + mpt::rt::GuestClock::kNtscFieldNs));
+  MPT_CHECK(!clock.vi_due(kStart + mpt::rt::GuestClock::kNtscFieldNs + 1u));
+  MPT_CHECK(clock.vi_due(kStart + 2u * mpt::rt::GuestClock::kNtscFieldNs));
+  const std::uint64_t stall = kStart + 100u * mpt::rt::GuestClock::kNtscFieldNs;
+  MPT_CHECK(clock.vi_due(stall));
+  MPT_CHECK(!clock.vi_due(stall + 1u));
+  MPT_CHECK_EQ(clock.retraces() - before, 3u);
+}
+
+MPT_TEST(mmio_cp_fifo_breakpoint_raises_cp_interrupt) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+  mem.write_u32(0xCC00300Cu, 0x00400000u); // PI FIFO base
+  mem.write_u32(0xCC003010u, 0x00400100u); // end (256 bytes)
+  mem.write_u32(0xCC003014u, 0x00400000u); // write pointer
+
+  // GXEnableBreakPt: BP_LO/BP_HI = 0x00400040, CP_CR |= BP enable | BP interrupt | read enable.
+  mem.write_u16(0xCC00003Cu, 0x0040u);
+  mem.write_u16(0xCC00003Eu, 0x0040u);
+  mem.write_u16(0xCC000002u, 0x0023u);
+  MPT_CHECK_EQ(mmio.cp_breakpoints(), 0u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC000000u) & 0x10u, 0u);
+
+  // 64 bytes through the gather pipe reach the breakpoint.
+  for (int i = 0; i < 15; ++i) {
+    mem.write_u32(0xCC008000u, 0u);
+  }
+  MPT_CHECK_EQ(mmio.cp_breakpoints(), 0u);
+  MPT_CHECK_EQ(mem.read_u32(0xCC003014u), 0x00400020u);
+  mem.write_u32(0xCC008000u, 0u);
+  MPT_CHECK_EQ(mem.read_u32(0xCC003014u), 0x00400040u);
+  MPT_CHECK_EQ(mmio.cp_breakpoints(), 1u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC000000u) & 0x10u, 0x10u);
+
+  // Disabling the breakpoint clears its status; re-arming at the current pointer hits at once.
+  mem.write_u16(0xCC000002u, 0x0001u);
+  MPT_CHECK_EQ(mem.read_u16(0xCC000000u) & 0x10u, 0u);
+  mem.write_u16(0xCC000002u, 0x0023u);
+  MPT_CHECK_EQ(mmio.cp_breakpoints(), 2u);
+
+  // The write pointer wraps at the FIFO end and toggles WRAP.
+  mem.write_u16(0xCC000002u, 0x0001u);
+  for (int i = 0; i < 48; ++i) {
+    mem.write_u32(0xCC008000u, 0u);
+  }
+  MPT_CHECK_EQ(mem.read_u32(0xCC003014u), 0x04400000u);
+}
+
+MPT_TEST(sdk_hle_wpad_pulsed_forced_buttons) {
+  mpt::rt::SdkHleManager::reset_wpad_emulation();
+  mpt::mem::GuestMemory mem;
+  const char sampling_str[] = "WPADSetSamplingCallback()\n";
+  mem.write_bytes(0x80007000u, sampling_str, sizeof(sampling_str));
+  mem.write_u32(0x80006000u, 0x4E800020u);
+  const std::uint32_t set_sampling[] = {0x9421FFF0u, 0x3C608000u, 0x38637000u, 0x38210010u,
+                                        0x4E800020u};
+  for (std::size_t i = 0; i < std::size(set_sampling); ++i) {
+    mem.write_u32(0x80006020u + static_cast<std::uint32_t>(i) * 4u, set_sampling[i]);
+  }
+  const std::uint32_t wpad_read[] = {0x9421FFE0u, 0x880308C8u, 0x7C000034u, 0x1C000060u,
+                                     0x388300A0u, 0x88A300C9u, 0x38210020u, 0x4E800020u};
+  for (std::size_t i = 0; i < std::size(wpad_read); ++i) {
+    mem.write_u32(0x80006100u + static_cast<std::uint32_t>(i) * 4u, wpad_read[i]);
+  }
+  mpt::rt::RuntimeDispatcher disp;
+  disp.register_function(0x80006020u, &wpad_test_nop);
+  disp.register_function(0x80006100u, &wpad_test_nop);
+  mpt::rt::WiiOsRuntime os;
+  mpt::rt::SdkHleManager sdk;
+  sdk.scan_and_install(mem, disp, os);
+
+  mpt::rt::SdkHleManager::set_wpad_forced_buttons(mpt::rt::wpad_btn::kA, true);
+  int pressed = 0;
+  for (int i = 0; i < 100; ++i) {
+    mpt::rt::PpcContext ctx{};
+    ctx.gpr[3] = 0u;
+    ctx.gpr[4] = 0x80008000u;
+    mem.write_u16(0x80008000u, 0u);
+    MPT_CHECK(disp.call(0x80006100u, ctx, mem));
+    pressed += (mem.read_u16(0x80008000u) & mpt::rt::wpad_btn::kA) != 0u ? 1 : 0;
+  }
+  MPT_CHECK_EQ(pressed, 20);
+  mpt::rt::SdkHleManager::set_wpad_forced_buttons(0u);
+  mpt::rt::SdkHleManager::reset_wpad_emulation();
 }

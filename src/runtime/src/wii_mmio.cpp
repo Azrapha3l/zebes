@@ -64,6 +64,19 @@ constexpr std::uint32_t kIrqDspAi = 5u;                      // __OS_INTERRUPT_D
 constexpr std::uint32_t kDspCsrAidIntMask = 0x0010u;
 constexpr std::uint32_t kAiDmaControl = 0xCC005034u;         // AI_DMA_CONTROL_LEN in the low half
 constexpr std::uint32_t kIrqAiAi = 8u;                       // __OS_INTERRUPT_AI_AI
+constexpr std::uint32_t kIrqPiCp = 17u;                      // __OS_INTERRUPT_PI_CP
+// Command processor (16-bit registers, two per word): SR in the high half of 0xCC000000, CR in
+// the low half; the FIFO breakpoint is BP_LO (0x3C, high half) / BP_HI (0x3E, low half).
+constexpr std::uint32_t kCpSrCr = 0xCC000000u;
+constexpr std::uint32_t kCpBp = 0xCC00003Cu;
+constexpr std::uint32_t kCpSrBreakpoint = 0x0010u;
+constexpr std::uint32_t kCpCrBpIntEnable = 0x0002u;
+constexpr std::uint32_t kCpCrBpEnable = 0x0020u;
+// Processor interface CPU FIFO (where the write-gather pipe stores GX commands).
+constexpr std::uint32_t kPiFifoBase = 0xCC00300Cu;
+constexpr std::uint32_t kPiFifoEnd = 0xCC003010u;
+constexpr std::uint32_t kPiFifoWp = 0xCC003014u;
+constexpr std::uint32_t kFifoAddrMask = 0x03FFFFE0u;
 
 } // namespace
 
@@ -75,6 +88,8 @@ void WiiHardwareMmio::reset() {
   m_reads = 0;
   m_writes = 0;
   m_wgp_bytes = 0;
+  m_wgp_burst = 0;
+  m_cp_breakpoints = 0;
   m_ipc_requests = 0;
   m_vi_retraces = 0;
   m_di_reads = 0;
@@ -199,6 +214,38 @@ void WiiHardwareMmio::trigger_pe_token_irq(std::uint16_t token, bool raise_irq) 
     if ((sr_word & 0x00000001u) != 0u) { // PE_SR TOKEN enable (bit 0)
       m_pending_irqs |= (1u << 18); // __OS_INTERRUPT_PI_PE_TOKEN (0x12)
     }
+  }
+}
+
+void WiiHardwareMmio::advance_cpu_fifo(std::uint32_t bytes) {
+  const std::uint32_t base = m_regs[kPiFifoBase] & kFifoAddrMask;
+  const std::uint32_t end = m_regs[kPiFifoEnd] & kFifoAddrMask;
+  std::uint32_t wp = (m_regs[kPiFifoWp] & kFifoAddrMask) + bytes;
+  std::uint32_t wrap = m_regs[kPiFifoWp] & ~kFifoAddrMask;
+  if (end > base && wp >= end) {
+    wp = base;
+    wrap ^= 0x04000000u; // WRAP toggles each time the pointer returns to the base
+  }
+  m_regs[kPiFifoWp] = wrap | wp;
+  check_cp_breakpoint();
+}
+
+void WiiHardwareMmio::check_cp_breakpoint() {
+  std::uint32_t& sr_cr = m_regs[kCpSrCr];
+  const std::uint32_t cr = sr_cr & 0xFFFFu;
+  if ((cr & kCpCrBpEnable) == 0u || ((sr_cr >> 16) & kCpSrBreakpoint) != 0u) {
+    return;
+  }
+  const std::uint32_t bp_word = m_regs[kCpBp];
+  const std::uint32_t bp = (((bp_word & 0xFFFFu) << 16) | (bp_word >> 16)) & kFifoAddrMask;
+  if (bp != (m_regs[kPiFifoWp] & kFifoAddrMask)) {
+    return;
+  }
+  // The GP read pointer (== write pointer) reached the breakpoint.
+  ++m_cp_breakpoints;
+  sr_cr |= static_cast<std::uint32_t>(kCpSrBreakpoint) << 16;
+  if ((cr & kCpCrBpIntEnable) != 0u) {
+    m_pending_irqs |= (1u << kIrqPiCp);
   }
 }
 
@@ -609,6 +656,13 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
     if (m_wgp_cb) {
       m_wgp_cb(size, value);
     }
+    // The gather pipe stores 32-byte bursts at the CPU FIFO write pointer; the HLE GP consumes
+    // commands immediately, so its read pointer always equals the write pointer.
+    m_wgp_burst += size;
+    while (m_wgp_burst >= 32u) {
+      m_wgp_burst -= 32u;
+      advance_cpu_fifo(32u);
+    }
     return;
   }
 
@@ -672,6 +726,18 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
     const std::uint16_t new_sr =
         static_cast<std::uint16_t>((old_sr & ~(v16 & 0x000Cu) & 0x000Cu) | (v16 & 0x0003u));
     updated = (updated & 0xFFFF0000u) | new_sr;
+  } else if (aligned == kCpSrCr && (size == 4u || (addr & 2u) != 0u)) {
+    // CP_CR: disabling the breakpoint clears its status.
+    if ((updated & kCpCrBpEnable) == 0u) {
+      updated &= ~(static_cast<std::uint32_t>(kCpSrBreakpoint) << 16);
+    }
+    m_regs[aligned] = updated;
+    check_cp_breakpoint();
+    return;
+  } else if (aligned == kCpBp) {
+    m_regs[aligned] = updated;
+    check_cp_breakpoint();
+    return;
   } else if (aligned == kAiCr) {
     // AI_CR: AIINT (bit 3) is write-1-to-clear; SCRESET (bit 5) zeroes AI_SCNT and self-clears.
     const std::uint32_t prev = m_regs[kAiCr];

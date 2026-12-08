@@ -40,7 +40,7 @@ MPT_TEST(tool_protocol_parse_events) {
 }
 
 MPT_TEST(platform_run_process_and_abi) {
-  MPT_CHECK_EQ(mpt::rt::kGameLibAbiVersion, 1u);
+  MPT_CHECK_EQ(mpt::rt::kGameLibAbiVersion, 2u);
 
 #if defined(_WIN32)
   std::vector<std::string> out_lines;

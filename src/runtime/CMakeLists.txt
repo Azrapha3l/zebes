@@ -1,6 +1,7 @@
 add_library(mpt_runtime STATIC
   src/ax_hle.cpp
   src/dispatch.cpp
+  src/guest_clock.cpp
   src/guest_threads.cpp
   src/os_hle.cpp
   src/rso_modules.cpp

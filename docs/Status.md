@@ -3,15 +3,15 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-08 (Stage 3I — Wii Remote Connect/Sampling/`WPADRead` -> `WpadHle`, Windowed Runtime Runs the Guest and Presents `XfbCopies`, AI DMA Pacing + AX DSP HLE Command-List Mixing)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3I verified; next: Stage 3J — real-time pacing, audible AX voices, launcher input response)
+**Last Updated**: 2026-12-08 (Stage 3J — Host-Clock `GuestClock` Pacing, GX CP FIFO Breakpoint Interrupts (Launcher Now Renders ~60 fps), Pulsed Wii Remote Input Advances the Launcher)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3J verified; next: Stage 3K — disc streaming/sound start, keyboard input, frame fidelity)
 
 ## 0. Claude / Developer Handoff Summary (Read First)
 
 - **Repository**: `C:\Projects\MPT\source` (clean MIT-compatible C++23 codebase; do NOT copy GPL code from `references/`, do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
 - **Toolchain & Shell**: Windows PowerShell 5.1 (never use `&&`/`||`), MSYS2 UCRT64 Clang (`C:\msys64\ucrt64\bin` MUST be prepended to `$env:Path` before running `cmake`, `ctest`, `clang++`, `mpt-build`, or `MetroidPrimeTrilogy.exe`).
 - **Build & Verify Commands**:
-  - Debug/Release unit tests (`52 passed, 0 failed`):
+  - Debug/Release unit tests (`55 passed, 0 failed`):
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-debug` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-debug --output-on-failure`
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-release` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-release --output-on-failure`
   - Rebuild `fe_boot` (`C:\Projects\MPT\extracted\fe_boot\MetroidPrimeTrilogy.exe` + `extracted\mpt_fe.dll` incl. the 5 recompiled RSOs, ~90 s):
@@ -20,6 +20,7 @@
     - `MetroidPrimeTrilogy.exe --data C:\Projects\MPT\extracted\fe_boot --rvz "C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz" --game fe --boot-test --max-calls 100000000 --timeout-ms 8000 --console`
   - Always guard `--boot-test` with `--timeout-ms 8000` AND a hard process kill (PowerShell `Start-Process` + `WaitForExit(20000)` + `Stop-Process -Force`, or Git Bash `timeout -s KILL 20`). **Observed**: the PowerShell `Start-Process -RedirectStandardOutput/-RedirectStandardError` guard intermittently stalled the game inside `WriteFile` on stderr before guest boot (gdb backtrace in `log_message` -> `fprintf(stderr)`); the Git Bash `timeout -s KILL 20 ... > out 2> err < /dev/null` guard never stalled. Both produce identical reports when they complete.
   - Windowed runtime with the guest (Stage 3I): `MetroidPrimeTrilogy.exe --data C:\Projects\MPT\extracted\fe_boot --rvz "C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz" --game fe` runs the recompiled game on a guest thread and presents its frames; `--no-guest` keeps the old shell-only window. Headless check: add `--smoke-test --smoke-guest --smoke-frames 1200 --vk-validation --console` (prints `SmokeGuest:`; guard with a hard kill as for `--boot-test`).
+  - Stage 3J pacing: the windowed runtime uses the host clock by default (`--deterministic` opts out); `--boot-test` stays deterministic unless `--realtime` is given (then a run is bounded by `--timeout-ms`, so pass a large `--max-calls`). `--wpad-pulse <hex>` presses buttons 0.2 s of every second (a held `--wpad-hold` only produces one press, at the first sample). Report line `Clock:` (`Mode`, `ViFields`, `CpBreakpoints`); `Audio:` adds `AxPbs`/`AxMaxList`.
   - Stage 3I diagnostics: report lines `Wpad:` (connect callbacks registered/delivered, samples, `WPADRead` calls) and `Audio:` (`AiDmaBlocks`, `AxCmdLists`, `AxFrames`, `AxVoices`, `AxUnknown`, `AxFormat`, `AxPeak`); `--profile-range lo:hi` (hex) prints per-target dispatcher call counts (`Profile` lines); `--wpad-hold <hex>` ORs Wii Remote button bits into every channel 0 report.
   - New boot diagnostics: `--halt-on-unmapped` (halts at the first unmapped guest access), plus report lines `FirstUnmapped:` (address, guest call stack, LR, all GPRs), `GuestCallStack:` (shadow call stack at the halt) `GuestThreads:` (`Started`, `Switches`, `DspTasks`), `RsoModules:` (`Available`, `Bound`, `Veneers`, `prefix@link_base`) and `FinalGprs:` (timebase, MSR, all GPRs). `--dump-mem addr:len` (hex) prints guest words as `Mem` lines and `--dump-ram <dir>` writes `mem1.bin`/`mem2.bin` at the end of the run. Guest `OSReport` text is logged as `[OSReport] ...` and `OSPanic` as `[OSPanic] file:line: msg` (and halts).
 - **Exact Current Boot State (`rs5fe_p.dol` / `fe_boot`)**:
@@ -27,9 +28,21 @@
   - Report (`--max-calls 100000000`, deterministic): `TotalCalls=100000001 HaltReason='Call budget reached' MissingTargets=0 MmioReads=763743 MmioWrites=566732 WgpBytes=1163399 IpcRequests=211 ViRetraces=108134 DiReads=22 DiBytes=1489952 GxStats: CP=8832 XF=6343 BP=38822 Draws=219 Vertices=32684 XfbCopies=113 Unknown=0 GuestThreads: Started=2 Switches=4 DspTasks=1 RsoModules: Available=5 Bound=1 Veneers=4 mpt_fe_rso_rhbm@0x9015EFE0`.
   - Report (`--max-calls 400000000`, stops at the 8 s wall clock): `TotalCalls=220124680 HaltReason='Wall-clock timeout (8000 ms)' MissingTargets=0 ViRetraces=237655 GxStats: Draws=487 Vertices=71812 XfbCopies=247 Unknown=0`, no guest panic (exact numbers vary slightly with host speed).
   - Stage 3I report (`--max-calls 400000000`, 8 s wall clock, Release): `TotalCalls=204334339 MissingTargets=0 GxStats: Draws=445 Vertices=65680 XfbCopies=226 Unknown=0 RsoModules: Bound=1 Audio: AiDmaBlocks=18774 AxCmdLists=18774 AxFrames=18774 AxVoices=0 AxUnknown=0 AxFormat=0 AxPeak=0 Wpad: ConnectCallbacks=4 ConnectDelivered=1 Connected=1 Samples=5631 Reads=5631`, no guest panic.
-  - **Next Immediate Work (Stage 3J)**: guest time (timebase, VI, AI) is not tied to the wall clock, the launcher has not started any AX voice yet (mixing is only verified by unit tests), and no launcher reaction to Wii Remote input has been observed. See section 2.
+  - Stage 3J reports (Release, guarded): real time, 25 s: `ViFields=1499 CpBreakpoints=1492 XfbCopies=1493 AiDmaBlocks=8294 Wpad Samples=2486` (60 fps, real-speed audio/WPAD clocks), launcher idles on a ~6-draw screen; real time + `--wpad-pulse 0800`, 15 s: `Draws=36570` vs `1779` without input (input advances the launcher); deterministic `--max-calls 100000000`: `TotalCalls=50201638 XfbCopies=9238 CpBreakpoints=9237 Draws=465759` within 8 s. All runs `MissingTargets=0`, no guest panic. `AxPbs`: 96 PBs walked per frame, none running yet.
+  - **Next Immediate Work (Stage 3K)**: the launcher has still not started an AX voice (disc reads stay at 22, so no sound data is loaded), the window has no keyboard fallback for players without a gamepad, and the GX renderer's output fidelity is unchecked. See section 2.
 
 ## 1. Completed Work (Verified)
+
+### Stage 3J — Host-Clock Pacing, GX CP FIFO Breakpoints & Launcher Input
+- **`GuestClock` (`src/runtime/include/mpt/runtime/guest_clock.hpp`, `src/runtime/src/guest_clock.cpp`)**: deterministic mode keeps the old behaviour (a VI retrace every dispatcher tick of 1024 calls — ~25,000/s — and `+64` timebase ticks per `mftb`); real-time mode maps host `now_ns` to the 60.75 MHz timebase (`sync` raises TB, never lowers it; overflow-safe), steps `mftb` by one tick, and raises VI retraces at 59.94 Hz (at most one per tick, backlogs over 4 fields dropped). `PpcContext::tb_read_step` carries the per-read step into the recompiled code, so `kGameLibAbiVersion` is now **2** (module DLLs must be rebuilt with `mpt-build code`). The windowed runtime starts the guest in real time (`--deterministic` to opt out); `--boot-test --realtime` measures it headlessly. Result: `ViFields≈60/s`, `AiDmaBlocks≈333/s` (3 ms blocks), Wii Remote sampling ≈100/s.
+- **GX command-processor FIFO breakpoints (`src/runtime/src/wii_mmio.cpp`)**: real-time runs exposed that the launcher presented only ~4 fps — every frame timed out a 250 ms wait in `0x8039AA80`. Tracing showed the game's frame handshake: after a frame it registers `0x8039A328` with `GXSetBreakPtCallback` (`0x8047ECD0`) and arms `GXEnableBreakPt` (`0x8047ED14`: `CP_BP_LO/HI` at `0xCC00003C/3E`, `CP_CR |= 0x22`); the CP interrupt (`__OS_INTERRUPT_PI_CP` 17 -> `0x8047E2E0`) runs the callback, which lets the pre/post-retrace callbacks (`0x8039A350`/`0x8039A470`) retire the frame. The MMIO now advances the PI CPU FIFO write pointer (`0xCC003014`, 32-byte bursts from the write-gather pipe, wrap at `PI_FIFO_END` toggling `WRAP`), treats the GP read pointer as equal to it (commands are consumed immediately), and when an enabled breakpoint equals it sets `CP_SR` bit 4 and raises IRQ 17; clearing `CP_CR` bit 5 clears the status. Real time: ~60 fps (one breakpoint per frame); deterministic: `XfbCopies` 236 -> 9,238 per 8 s and the launcher reaches a heavier scene (`~50` draws/frame, new call stack `0x800AAAC4 0x8031FA70 0x802F7830`).
+- **Launcher input**: KPAD runs per frame and the game calls its read (`0x80488134`) every frame. A held button only registers one press at the very first sample, so `--wpad-pulse <hex>` (pressed 20 of every 100 reads) was added: pulsing A advances the launcher in real time (`Draws` 1,779 -> 36,570 over 15 s); holding A or HOME changes nothing.
+- **AX observation**: the command list (`SETUP`, `ADD_ADD_1_TO_LR`, `PROCESS 0x8058FB40`, `COMPRESSOR`, `WM_OUTPUT`, `OUTPUT`, `END`) chains 96 PBs at a 0x140 stride (the PB variant with the `updates` block); none is running after 15–25 s, and disc reads stay at 22, so no sound has been started or loaded yet. Mixing remains verified by unit tests only.
+- **Verification**:
+  - Added `guest_clock_realtime_paces_timebase_and_vi`, `mmio_cp_fifo_breakpoint_raises_cp_interrupt`, `sdk_hle_wpad_pulsed_forced_buttons`; `platform_run_process_and_abi` now expects ABI 2.
+  - Debug & Release builds clean (0 warnings, 0 errors); `ctest` 100% on both; `mpt_tests.exe` **`55 passed, 0 failed`**; no `MetroidPrimeTrilogy.exe` in either CMake build dir.
+  - `--smoke-test --vk-validation --console`: `Shutdown clean. Frames=8, GuestXfbCopies=0, VulkanValidationErrors=0`; `--smoke-test --smoke-guest --smoke-frames 1200 --vk-validation` (real-time clock): `SmokeGuest: Frames=1200 GuestXfbCopies=429 GuestCalls=165874969 MissingTargets=0`, `VulkanValidationErrors=0`.
+  - Guarded boot tests (Git Bash `timeout -s KILL`, `--timeout-ms`): see section 0.
 
 ### Stage 3I — Wii Remote Read Path, Windowed Guest Presentation & AX DSP HLE
 - **Wii Remote connection & sampling (`src/runtime/src/sdk_hle.cpp`)**:
@@ -235,19 +248,22 @@
 - Inspected TriRod (`C:\Projects\EoW\EoW-Recomp`, unmodified) and `Metroid Prime Trilogy (USA).rvz` (`R3ME01`).
 - Authored complete 15-file documentation suite and committed Milestone 0 (`1c81f47`).
 
-## 2. Next Immediate Stage (Stage 3J — Real-Time Pacing, Audible AX Voices & Launcher Input)
+## 2. Next Immediate Stage (Stage 3K — Sound Start, Keyboard Input & Frame Fidelity)
 
-**Target**: make the windowed launcher run at real speed with sound and respond to the controller.
+**Target**: get the launcher to a state that loads and plays sound, make it controllable without a gamepad, and check what the renderer shows.
 
-1. **Pacing**: guest timebase advances per read (`+64`), VI retraces per call count and AI blocks per timebase, so guest audio runs ~20x faster than VI-paced video (`AiDmaBlocks=18774` vs `XfbCopies=226` in 8 s). Tie timebase/VI/AI to the host clock in the windowed runtime (keep the deterministic mode for `--boot-test`) and remove the need for the 150 ms drop cap.
-2. **AX on real voices**: reach a launcher screen that starts AX voices; confirm the PB variant (with/without the `updates` block), the output channel order (L, R assumed) and ADPCM loop behaviour against audible output; add polyphase (4-tap) SRC, `UPL_AUX*`/compressor/Wii Remote speaker commands as they are observed.
-3. **Input response**: find where the launcher consumes KPAD data (IR pointer + A/B, HOME) and verify that `WpadHle` input moves its cursor/selection; map the right stick to the IR pointer as already modelled.
-4. **RSO robustness**: other `fe` RSOs (`ScriptGUIScreenFrontEndUI`, `Tweaks`, ...) are recompiled but not yet linked by the guest in the observed boot; verify they bind when loaded, and handle module unlink.
+1. **Disc streaming / sound start**: find why disc reads stop at 22 after the launcher's first screens (async `DVDReadAsync` completion, `/dev/di` command coverage, or a launcher state still waiting for input) and follow the launcher until it starts AX voices; then confirm the PB variant, L/R order and ADPCM looping audibly.
+2. **Keyboard input**: map keyboard keys (Enter/Space = A, Backspace = B, arrows = D-pad, Esc = HOME, mouse = IR pointer) into `WpadHle` in the windowed runtime, alongside the SDL gamepad.
+3. **Frame fidelity**: capture a presented frame (e.g. a `--dump-frame` PNG from `GxVulkanRenderer`) and compare it with the expected launcher screen; textures, TEV and EFB copies are not implemented yet.
+4. **Deterministic boot budget**: CP breakpoints make deterministic runs heavier (`100M` calls no longer finish within 8 s); consider a frame-count budget for `--boot-test`.
+5. **RSO robustness**: verify other `fe` RSOs bind when the guest links them, and handle module unlink.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.
 - **MSVC & Linux CI**: Presets `windows-msvc-*` and `linux-clang-*` are defined in `CMakePresets.json` but untested locally (`cl.exe` and Linux host are not present on this build machine).
 - **Guest threads on host threads**: `GuestThreadSwitcher` parks worker coroutines on detached host threads; parked threads stay blocked until process exit (by design, single-run boot/test process). Spawned coroutines use the EXE's default stack reserve, same as the main thread.
 - **DSP/AX**: `AxDspHle` processes every AX command list, but no voice has been observed running in the launcher yet, so the mixer is verified only by unit tests; the L/R output order is an unverified assumption. Unsupported commands (`UPL_AUX*_MIX_LRSC`, compressor, Wii Remote speaker output, `ADD/SUB_*_TO_LR`) are parsed and skipped.
+- **Decrementer**: `DEC` is stored but never counts down or raises the decrementer exception, so `OSSetAlarm` alarms never fire; nothing observed so far depends on them (the launcher's waits poll `OSGetTime`).
+- **GP FIFO model**: GX commands are consumed as they are written, so the GP read pointer always equals the PI write pointer; FIFO high/low watermark interrupts and GP stalls at a breakpoint are not modelled.
 - **Guest thread in windowed mode**: `GuestMemory`, `WiiHardwareMmio` and the GX FIFO are only touched by the guest thread; the host thread reads the renderer (own mutex), publishes Wii Remote input (mutex) and requests halts (dispatcher stop mutex).
 - **RSO binding limits**: modules are bound lazily on the first call into them and stay registered until another module is bound over an overlapping range; an unlinked module whose memory is reused for non-RSO code would keep stale registrations. Only one placement per module is tracked (one `g_rso_bias` per module).

@@ -57,6 +57,8 @@ public:
   // block-duration of timebase ticks (pushing it to the AI DMA callback) and raises AIDINT.
   void advance_audio(std::uint64_t tb, std::uint32_t tb_hz);
   std::uint64_t ai_dma_blocks() const noexcept { return m_ai_dma_blocks; }
+  // GX command-processor FIFO breakpoints reached (GXEnableBreakPt; raises __OS_INTERRUPT_PI_CP).
+  std::uint64_t cp_breakpoints() const noexcept { return m_cp_breakpoints; }
   const AxHleStats& ax_stats() const noexcept { return m_ax.stats(); }
 
   std::uint32_t read_register(std::uint32_t addr, std::uint32_t size);
@@ -72,6 +74,8 @@ private:
   std::uint32_t compute_word_read(std::uint32_t aligned_addr);
   void handle_ipc_submit(std::uint32_t& ctrl_reg);
   void raise_dsp_mail_int(bool raise_dspint);
+  void advance_cpu_fifo(std::uint32_t bytes);
+  void check_cp_breakpoint();
 
   mpt::mem::GuestMemory* m_mem = nullptr;
   std::unordered_map<std::uint32_t, std::uint32_t> m_regs;
@@ -102,6 +106,8 @@ private:
   bool m_ai_dma_active = false;
   std::uint64_t m_ai_next_tb = 0;
   std::uint64_t m_ai_dma_blocks = 0;
+  std::uint32_t m_wgp_burst = 0;
+  std::uint64_t m_cp_breakpoints = 0;
 };
 
 } // namespace mpt::rt

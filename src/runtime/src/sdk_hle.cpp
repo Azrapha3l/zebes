@@ -111,6 +111,7 @@ WpadSamplingState g_wpad_sampling;
 std::mutex g_wpad_input_mutex;
 WpadHle g_wpad_input{};
 std::atomic<std::uint16_t> g_wpad_forced_buttons{0};
+std::atomic<bool> g_wpad_forced_pulse{false};
 std::atomic<std::uint32_t> g_wpad_reads{0};
 
 // WPADRead(s32 chan, WPADStatus* status): the emulated core Wii Remote state from WpadHle.
@@ -124,7 +125,12 @@ void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   const std::uint32_t status = ctx.gpr[4];
   ++g_wpad_reads;
   src.write_wpad_status(mem, status, static_cast<int>(chan), false);
-  const std::uint16_t forced = g_wpad_forced_buttons.load(std::memory_order_relaxed);
+  std::uint16_t forced = g_wpad_forced_buttons.load(std::memory_order_relaxed);
+  // Pulse mode: pressed for 20 of every 100 reads (~0.2 s per second at 100 Hz sampling), so the
+  // game sees repeated fresh presses instead of one press held from the first sample.
+  if (g_wpad_forced_pulse.load(std::memory_order_relaxed) && (g_wpad_reads.load(std::memory_order_relaxed) % 100u) >= 20u) {
+    forced = 0;
+  }
   if (chan == 0u && status != 0u && forced != 0u) {
     mem.write_u16(status, static_cast<std::uint16_t>(mem.read_u16(status) | forced));
   }
@@ -417,8 +423,9 @@ void SdkHleManager::publish_wpad_input(const WpadHle& input) {
   g_wpad_input = input;
 }
 
-void SdkHleManager::set_wpad_forced_buttons(std::uint16_t buttons) noexcept {
+void SdkHleManager::set_wpad_forced_buttons(std::uint16_t buttons, bool pulse) noexcept {
   g_wpad_forced_buttons.store(buttons, std::memory_order_relaxed);
+  g_wpad_forced_pulse.store(pulse, std::memory_order_relaxed);
 }
 
 SdkHleManager::WpadEmulationStats SdkHleManager::wpad_stats() noexcept {

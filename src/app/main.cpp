@@ -14,6 +14,7 @@
 #include "mpt/memory/endian.hpp"
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/platform/platform.hpp"
+#include "mpt/runtime/guest_clock.hpp"
 #include "mpt/runtime/guest_threads.hpp"
 #include "mpt/runtime/rso_modules.hpp"
 #include "mpt/runtime/dispatch.hpp"
@@ -63,6 +64,8 @@ struct CliOptions {
   bool version = false;
   bool no_guest = false;    // --no-guest: windowed shell without running the game
   bool smoke_guest = false; // --smoke-guest: run the guest during --smoke-test
+  bool realtime = false;      // --realtime: host-clock pacing in --boot-test
+  bool deterministic = false; // --deterministic: call-count pacing in the windowed runtime
   int smoke_frames = 8;
   std::uint64_t max_calls = 50000;
   std::uint64_t timeout_ms = 15000;
@@ -73,6 +76,7 @@ struct CliOptions {
   std::filesystem::path dump_ram_dir;                                // --dump-ram <dir>
   std::uint32_t profile_lo = 0;                                      // --profile-range lo:hi
   std::uint16_t wpad_hold = 0;                                       // --wpad-hold <hex buttons>
+  bool wpad_pulse = false;                                           // --wpad-pulse <hex buttons>
   std::uint32_t profile_hi = 0;
 };
 
@@ -97,6 +101,9 @@ CliOptions parse_cli(int argc, char** argv) {
       const auto addr = static_cast<std::uint32_t>(std::strtoul(spec, &end, 16));
       const auto len = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0x40u;
       opts.dump_ranges.emplace_back(addr, len);
+    } else if (std::strcmp(argv[i], "--wpad-pulse") == 0 && i + 1 < argc) {
+      opts.wpad_hold = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 16));
+      opts.wpad_pulse = true;
     } else if (std::strcmp(argv[i], "--wpad-hold") == 0 && i + 1 < argc) {
       opts.wpad_hold = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 16));
     } else if (std::strcmp(argv[i], "--profile-range") == 0 && i + 1 < argc) {
@@ -109,6 +116,10 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.halt_on_unmapped = true;
     } else if (std::strcmp(argv[i], "--smoke-frames") == 0 && i + 1 < argc) {
       opts.smoke_frames = std::max(2, std::atoi(argv[++i]));
+    } else if (std::strcmp(argv[i], "--realtime") == 0) {
+      opts.realtime = true;
+    } else if (std::strcmp(argv[i], "--deterministic") == 0) {
+      opts.deterministic = true;
     } else if (std::strcmp(argv[i], "--no-guest") == 0) {
       opts.no_guest = true;
     } else if (std::strcmp(argv[i], "--smoke-guest") == 0) {
@@ -216,6 +227,7 @@ int main(int argc, char** argv) {
   mpt::audio::AudioOutput audio;
   mpt::rt::SdkHleManager sdk_hle;
   mpt::rt::PpcContext ppc_ctx;
+  mpt::rt::GuestClock guest_clock;
 
   mmio.attach(mem);
   mmio.set_wgp_callback([&gx_fifo](std::uint32_t size, std::uint32_t value) {
@@ -235,14 +247,30 @@ int main(int argc, char** argv) {
     mmio.trigger_pe_token_irq(tok, irq);
   });
   dispatcher.set_irq_check_callback(
-      [&mmio](const mpt::rt::RuntimeDispatcher& disp, mpt::rt::PpcContext& ctx, mpt::mem::GuestMemory& m) {
+      [&mmio, &guest_clock](const mpt::rt::RuntimeDispatcher& disp, mpt::rt::PpcContext& ctx,
+                            mpt::mem::GuestMemory& m) {
+        guest_clock.sync(ctx, mpt::platform::now_ns());
         const std::uint32_t bus_hz = m.read_u32(0x800000F8u);
         mmio.advance_audio((static_cast<std::uint64_t>(ctx.tbu) << 32) | ctx.tbl,
                            bus_hz != 0u ? bus_hz / 4u : 60750000u);
         mmio.dispatch_pending_irqs(disp, ctx, m);
         mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, m);
       });
-  dispatcher.set_vi_tick_callback([&mmio]() { mmio.trigger_vi_retrace_irq(); });
+  dispatcher.set_vi_tick_callback([&mmio, &guest_clock]() {
+    if (guest_clock.vi_due(mpt::platform::now_ns())) {
+      mmio.trigger_vi_retrace_irq();
+    }
+  });
+  const auto start_guest_clock = [&](bool realtime) {
+    if (realtime) {
+      const std::uint32_t bus_hz = mem.read_u32(0x800000F8u);
+      guest_clock.start_realtime(ppc_ctx, mpt::platform::now_ns(), bus_hz != 0u ? bus_hz / 4u : 60750000u);
+    } else {
+      guest_clock.set_deterministic(ppc_ctx);
+    }
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Guest clock: {}",
+                 realtime ? "real time (host clock)" : "deterministic (call count)");
+  };
 
   std::uint32_t mem1_arena_lo = 0x80800000u;
   std::uint32_t loaded_dol_entry = 0;
@@ -358,7 +386,8 @@ int main(int argc, char** argv) {
     dispatcher.set_call_budget(cli.max_calls);
     dispatcher.set_trace_enabled(cli.trace_calls);
     dispatcher.set_profile_range(cli.profile_lo, cli.profile_hi);
-    mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold);
+    mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold, cli.wpad_pulse);
+    start_guest_clock(cli.realtime);
 
     // Records the guest call stack at the first unmapped access (and optionally halts there).
     std::uint32_t first_unmapped_addr = 0;
@@ -447,13 +476,18 @@ int main(int argc, char** argv) {
       }
       std::printf("\n");
     }
+    std::printf("Clock: Mode=%s ViFields=%llu CpBreakpoints=%llu\n",
+                guest_clock.mode() == mpt::rt::GuestClock::Mode::RealTime ? "realtime" : "deterministic",
+                static_cast<unsigned long long>(guest_clock.retraces()),
+                static_cast<unsigned long long>(mmio.cp_breakpoints()));
     {
       const auto& ax = mmio.ax_stats();
-      std::printf("Audio: AiDmaBlocks=%llu AxCmdLists=%llu AxFrames=%llu AxVoices=%llu AxUnknown=%llu AxFormat=%d AxPeak=%d\n",
+      std::printf("Audio: AiDmaBlocks=%llu AxCmdLists=%llu AxFrames=%llu AxVoices=%llu AxPbs=%llu AxMaxList=%u AxUnknown=%llu AxFormat=%d AxPeak=%d\n",
                   static_cast<unsigned long long>(mmio.ai_dma_blocks()),
                   static_cast<unsigned long long>(ax.command_lists),
                   static_cast<unsigned long long>(ax.frames_output),
                   static_cast<unsigned long long>(ax.voices_mixed),
+                  static_cast<unsigned long long>(ax.pbs_walked), ax.max_pb_list,
                   static_cast<unsigned long long>(ax.unknown_lists), ax.format, ax.peak);
     }
     {
@@ -617,7 +651,8 @@ int main(int argc, char** argv) {
     dispatcher.reset_run_state();
     dispatcher.set_call_budget(0);
     dispatcher.set_trace_enabled(cli.trace_calls);
-    mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold);
+    mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold, cli.wpad_pulse);
+    start_guest_clock(!cli.deterministic);
     MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Starting guest at 0x{:08X} on the guest thread.",
                  loaded_dol_entry);
     guest_thread = std::thread([&]() {

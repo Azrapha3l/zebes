@@ -55,6 +55,10 @@ struct PpcContext {
   // Reservation state for lwarx / stwcx.
   std::uint32_t reserve_addr = 0;
   bool reserve_valid = false;
+
+  // Timebase ticks added per mftb read. 64 keeps deterministic runs moving through busy-waits;
+  // the real-time clock sets 1 and raises TB to host time itself (see GuestClock).
+  std::uint32_t tb_read_step = 64;
 };
 
 } // namespace mpt::rt

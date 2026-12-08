@@ -13,7 +13,7 @@
 
 namespace mpt::rt {
 
-inline constexpr std::uint32_t kGameLibAbiVersion = 1u;
+inline constexpr std::uint32_t kGameLibAbiVersion = 2u; // 2: PpcContext::tb_read_step
 inline constexpr const char* kGameLibTablesSymbol = "mpt_gamelib_tables";
 
 // Exported table descriptor at the root of each recompiled game module DLL (.dll/.so/.dylib).
