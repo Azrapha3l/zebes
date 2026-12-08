@@ -5,6 +5,14 @@
 #include <thread>
 
 namespace mpt::rt {
+
+namespace {
+// Exception return (OSLoadContext of the interrupted context) while a decrementer exception is
+// delivered. Each guest thread runs on its own host thread, so the stack is thread-local.
+struct ExceptionReturn {};
+thread_local std::vector<std::uint32_t> t_exception_contexts;
+} // namespace
+
 namespace {
 
 bool match_masked(const std::uint8_t* p,
@@ -112,6 +120,9 @@ bool GuestThreadSwitcher::install(const std::uint8_t* mem1, RuntimeDispatcher& d
     self.on_context_saved(ctx, context_addr);
   });
   disp.register_hle_override(m_load_fn, [](PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+    if (!t_exception_contexts.empty() && t_exception_contexts.back() == ctx.gpr[3]) {
+      throw ExceptionReturn{}; // return from the exception being delivered on this guest thread
+    }
     instance().on_load_context(ctx, mem, ctx.gpr[3]);
   });
   MPT_LOG_INFO(mpt::diag::LogCategory::OS,
@@ -251,6 +262,41 @@ void GuestThreadSwitcher::coroutine_main(Coroutine* co, mpt::mem::GuestMemory* m
     m_current = m_main;
     m_main->cv.notify_one();
   }
+}
+
+} // namespace mpt::rt
+
+namespace mpt::rt {
+
+bool GuestThreadSwitcher::deliver_decrementer(const RuntimeDispatcher& disp, PpcContext& ctx,
+                                              mpt::mem::GuestMemory& mem) {
+  if (!disp.take_decrementer_exception(ctx)) {
+    return false;
+  }
+  const std::uint32_t handler = mem.read_u32(0x80003000u + 8u * 4u); // __OS_EXCEPTION_DECREMENTER
+  const std::uint32_t context = mem.read_u32(0x800000D4u);           // OSGetCurrentContext()
+  if (handler < 0x80000000u || context < 0x80000000u) {
+    return false;
+  }
+  const PpcContext saved = ctx;
+  ctx.msr &= ~0x8000u;
+  ctx.gpr[1] = (ctx.gpr[1] - 64u) & ~15u;
+  ctx.gpr[3] = 8u;
+  ctx.gpr[4] = context;
+  ctx.lr = 0x80003000u;
+  t_exception_contexts.push_back(context);
+  try {
+    disp.call(handler, ctx, mem);
+  } catch (const ExceptionReturn&) {
+    // normal exception return
+  } catch (...) {
+    t_exception_contexts.pop_back();
+    ctx = saved;
+    throw;
+  }
+  t_exception_contexts.pop_back();
+  ctx = saved;
+  return true;
 }
 
 } // namespace mpt::rt

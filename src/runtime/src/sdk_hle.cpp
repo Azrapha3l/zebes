@@ -74,12 +74,66 @@ std::vector<std::uint32_t> find_address_xrefs(const std::uint8_t* mem1, std::uin
 }
 
 RuntimeDispatcher* g_panic_dispatcher = nullptr;
+RuntimeDispatcher* g_exec_dispatcher = nullptr;
+SdkHleManager::ExecRequest g_exec_request;
 
-// WPADProbe(s32 chan, u32* type): channel 0 is a connected core Wii Remote (WpadHle input source);
+// Name of the file whose FST offset field (disc offset >> 2) is `offset_field`, from the FST the
+// apploader published at [0x80000038].
+std::string fst_file_at(mpt::mem::GuestMemory& mem, std::uint32_t offset_field) {
+  const std::uint32_t fst = mem.read_u32(0x80000038u);
+  if (fst < 0x80000000u || fst >= 0x81800000u) {
+    return {};
+  }
+  const std::uint32_t count = mem.read_u32(fst + 8u); // root entry: number of entries
+  if (count > 0x100000u) {
+    return {};
+  }
+  for (std::uint32_t i = 1; i < count; ++i) {
+    const std::uint32_t type_name = mem.read_u32(fst + i * 12u);
+    if ((type_name >> 24) == 0u && mem.read_u32(fst + i * 12u + 4u) == offset_field) {
+      return WiiOsRuntime::read_guest_cstr(mem, fst + count * 12u + (type_name & 0x00FFFFFFu), 256);
+    }
+  }
+  return {};
+}
+
+// The SDK's DOL boot routine behind OSExec:
+//   boot(s32 offset = -1, u32 restart_code, void* save_start, void* save_end, BOOL, s32 argc, char** argv)
+// argv[0] is the DOL's FST offset field (disc offset >> 2) as text. Records the request and stops the guest.
+void os_exec_boot_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  auto& req = g_exec_request;
+  req = {};
+  req.requested = true;
+  const std::uint32_t argc = ctx.gpr[8];
+  const std::uint32_t argv = ctx.gpr[9];
+  for (std::uint32_t i = 0; i < argc && i < 16u && argv >= 0x80000000u; ++i) {
+    const std::uint32_t s = mem.read_u32(argv + i * 4u);
+    req.argv.push_back(s >= 0x80000000u ? WiiOsRuntime::read_guest_cstr(mem, s, 256) : std::string{});
+  }
+  if (!req.argv.empty() && !req.argv[0].empty() &&
+      req.argv[0].find_first_not_of("0123456789") == std::string::npos) {
+    req.dol_name = fst_file_at(mem, static_cast<std::uint32_t>(std::stoul(req.argv[0])));
+  }
+  req.save_start = ctx.gpr[5];
+  req.save_end = ctx.gpr[6];
+  if (req.save_start >= 0x80000000u && req.save_end > req.save_start && req.save_end - req.save_start <= 0x100000u) {
+    req.save_region.resize(req.save_end - req.save_start);
+    mem.read_bytes(req.save_start, req.save_region.data(), req.save_region.size());
+  }
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+               "OSExec: boot '{}' (argv[0]='{}', argc={}, save region 0x{:08X}-0x{:08X})", req.dol_name,
+               req.argv.empty() ? std::string{} : req.argv[0], argc, req.save_start, req.save_end);
+  if (g_exec_dispatcher != nullptr) {
+    g_exec_dispatcher->halt_now("Guest OSExec: " + (req.dol_name.empty() ? std::string("?") : req.dol_name));
+  }
+  ctx.gpr[3] = 0u;
+}
+
+// WPADProbe(s32 chan, u32* type): channel 0 is a connected Wii Remote with a Nunchuk (WpadHle input source);
 // the other channels report WPAD_ERR_NO_CONTROLLER.
 constexpr std::uint32_t kWpadErrNone = 0u;
 constexpr std::uint32_t kWpadErrNoController = 0xFFFFFFFFu; // -1
-constexpr std::uint32_t kWpadDevCore = 0u;
+constexpr std::uint32_t kWpadDevFreestyle = 1u; // core Wii Remote + Nunchuk (the Trilogy requires one)
 
 // WPAD connection emulation. With the Bluetooth stack bypassed no Wii Remote ever connects, so the
 // guest connect callbacks (registered via WPADSetConnectCallback, e.g. by KPAD) are captured and a
@@ -114,6 +168,24 @@ std::atomic<std::uint16_t> g_wpad_forced_buttons{0};
 std::atomic<bool> g_wpad_forced_pulse{false};
 std::atomic<std::uint32_t> g_wpad_reads{0};
 
+// IR pointer (DPD) and report format. Turning the Wii Remote camera on and choosing a report mode
+// are Bluetooth transactions (output reports acknowledged by the remote); with the BT stack bypassed
+// they never complete, so WPAD's control block keeps "camera off / buttons only" and KPAD never
+// computes a pointer. These HLEs apply the requested mode at once for the emulated remote (channel
+// 0), mirror it into the guest control block (`table[chan]`, DPD mode at +0x838, data format at
+// +0x8B8) and deliver the WPADControlDpd completion callback from the deferred-event pump.
+struct WpadDpdState {
+  std::uint32_t control_block_table = 0; // WPAD's per-channel control block pointers
+  std::array<std::uint32_t, 4> dpd_mode{};
+  std::array<std::uint32_t, 4> data_format{};
+  std::uint32_t pending_cb = 0;
+  std::uint32_t pending_chan = 0;
+  bool cb_pending = false;
+  std::uint32_t dpd_requests = 0;
+  std::uint32_t format_requests = 0;
+};
+WpadDpdState g_wpad_dpd;
+
 // WPADRead(s32 chan, WPADStatus* status): the emulated core Wii Remote state from WpadHle.
 void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   WpadHle src;
@@ -124,7 +196,9 @@ void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   const std::uint32_t chan = ctx.gpr[3];
   const std::uint32_t status = ctx.gpr[4];
   ++g_wpad_reads;
-  src.write_wpad_status(mem, status, static_cast<int>(chan), false);
+  // Data formats 3..5 (WPAD_FMT_FREESTYLE*) carry the Nunchuk (WPADFSStatus).
+  const std::uint32_t format = chan < 4u ? g_wpad_dpd.data_format[chan] : 0u;
+  src.write_wpad_status(mem, status, static_cast<int>(chan), format >= 3u && format <= 5u);
   std::uint16_t forced = g_wpad_forced_buttons.load(std::memory_order_relaxed);
   // Pulse mode: pressed for 20 of every 100 reads (~0.2 s per second at 100 Hz sampling), so the
   // game sees repeated fresh presses instead of one press held from the first sample.
@@ -134,6 +208,70 @@ void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   if (chan == 0u && status != 0u && forced != 0u) {
     mem.write_u16(status, static_cast<std::uint16_t>(mem.read_u16(status) | forced));
   }
+}
+
+
+void wpad_mirror_field(mpt::mem::GuestMemory& mem, std::uint32_t chan, std::uint32_t offset, std::uint32_t value) {
+  if (g_wpad_dpd.control_block_table == 0u || chan >= 4u) {
+    return;
+  }
+  const std::uint32_t cb = mem.read_u32(g_wpad_dpd.control_block_table + chan * 4u);
+  if (cb >= 0x80000000u && cb < 0x81800000u) {
+    mem.write_u32(cb + offset, value);
+  }
+}
+
+// WPADControlDpd(s32 chan, u32 mode, WPADCallback cb)
+void wpad_control_dpd_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const std::uint32_t chan = ctx.gpr[3];
+  if (chan != 0u) {
+    ctx.gpr[3] = kWpadErrNoController;
+    return;
+  }
+  const std::uint32_t mode = ctx.gpr[4];
+  ++g_wpad_dpd.dpd_requests;
+  if (g_wpad_dpd.dpd_mode[chan] != mode) {
+    MPT_LOG_INFO(mpt::diag::LogCategory::Input, "WPAD: channel {} DPD mode {} -> {}", chan, g_wpad_dpd.dpd_mode[chan],
+                 mode);
+  }
+  g_wpad_dpd.dpd_mode[chan] = mode;
+  wpad_mirror_field(mem, chan, 0x838u, mode);
+  if (ctx.gpr[5] != 0u) {
+    g_wpad_dpd.pending_cb = ctx.gpr[5];
+    g_wpad_dpd.pending_chan = chan;
+    g_wpad_dpd.cb_pending = true;
+  }
+  ctx.gpr[3] = kWpadErrNone;
+}
+
+// WPADIsDpdEnabled(s32 chan) -> current DPD mode (0 = off)
+void wpad_is_dpd_enabled_hle(PpcContext& ctx, mpt::mem::GuestMemory&) {
+  const std::uint32_t chan = ctx.gpr[3];
+  ctx.gpr[3] = chan < 4u ? g_wpad_dpd.dpd_mode[chan] : 0u;
+}
+
+// WPADSetDataFormat(s32 chan, u32 format)
+void wpad_set_data_format_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const std::uint32_t chan = ctx.gpr[3];
+  if (chan != 0u) {
+    ctx.gpr[3] = kWpadErrNoController;
+    return;
+  }
+  const std::uint32_t format = ctx.gpr[4];
+  ++g_wpad_dpd.format_requests;
+  if (g_wpad_dpd.data_format[chan] != format) {
+    MPT_LOG_INFO(mpt::diag::LogCategory::Input, "WPAD: channel {} data format {} -> {}", chan,
+                 g_wpad_dpd.data_format[chan], format);
+  }
+  g_wpad_dpd.data_format[chan] = format;
+  wpad_mirror_field(mem, chan, 0x8B8u, format);
+  ctx.gpr[3] = kWpadErrNone;
+}
+
+// WPADGetDataFormat(s32 chan)
+void wpad_get_data_format_hle(PpcContext& ctx, mpt::mem::GuestMemory&) {
+  const std::uint32_t chan = ctx.gpr[3];
+  ctx.gpr[3] = chan < 4u ? g_wpad_dpd.data_format[chan] : 0u;
 }
 
 void wpad_set_sampling_callback_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
@@ -170,7 +308,7 @@ void wpad_probe_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   const std::uint32_t type_ptr = ctx.gpr[4];
   if (chan == 0u) {
     if (type_ptr != 0u) {
-      mem.write_u32(type_ptr, kWpadDevCore);
+      mem.write_u32(type_ptr, kWpadDevFreestyle);
     }
     ctx.gpr[3] = kWpadErrNone;
   } else {
@@ -347,6 +485,7 @@ SdkDiscoverySummary SdkHleManager::scan_and_install(const mpt::mem::GuestMemory&
   }
   discover_wud_get_status(mem1, disp);
   discover_os_report_panic(mem1, disp);
+  discover_os_exec_boot(mem1, disp);
   install_static_symbol_overrides(disp);
   discover_wpad_sampling(mem1, disp);
   if (GuestThreadSwitcher::instance().install(mem1, disp)) {
@@ -402,6 +541,12 @@ void SdkHleManager::deliver_deferred_events(const RuntimeDispatcher& disp,
     return;
   }
 
+  if (g_wpad_dpd.cb_pending) {
+    g_wpad_dpd.cb_pending = false;
+    run_callback(g_wpad_dpd.pending_cb, g_wpad_dpd.pending_chan, kWpadErrNone);
+    return;
+  }
+
   // Wii Remote reports: invoke the channel 0 sampling callback at kWpadSampleHz of guest time.
   const std::uint32_t sample_cb = g_wpad_sampling.sampling_cbs[0];
   if (!g_wpad.connected || sample_cb == 0u || g_wpad_sampling.original_read == nullptr) {
@@ -439,6 +584,7 @@ void SdkHleManager::reset_wpad_emulation() noexcept {
   g_wpad_reads.store(0, std::memory_order_relaxed);
   const std::lock_guard<std::mutex> lock(g_wpad_input_mutex);
   g_wpad_input = WpadHle{};
+  g_wpad_dpd = WpadDpdState{};
 }
 
 // WPADSetSamplingCallback is not imported by any RSO (absent from selfile.sel); it is the function
@@ -513,6 +659,95 @@ void SdkHleManager::discover_wpad_sampling(const std::uint8_t* mem1, RuntimeDisp
   disp.register_hle_override(read_fn, &wpad_read_hle);
   m_summary.symbols["WPADRead"] = read_fn;
   MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK override: WPADRead @ 0x{:08X} -> WpadHle", read_fn);
+  discover_wpad_dpd(mem1, disp, found);
+}
+
+// WPADControlDpd / WPADIsDpdEnabled / WPADSetDataFormat / WPADGetDataFormat: identified inside WPAD
+// by how they use the channel control block (each loads `table[chan]` via lis/addi + lwzx):
+//  - WPADGetDataFormat: short accessor loading +0x8B8, no stores;
+//  - WPADIsDpdEnabled:  short accessor loading +0x838, no stores;
+//  - WPADSetDataFormat: loads +0x8DC/+0x8BC (remote state) and stores +0x8B8;
+//  - WPADControlDpd:    large frame (>= 0x400 bytes of command buffers), loads +0x838 and +0x8CC.
+// Every role must match exactly one function or nothing is overridden.
+void SdkHleManager::discover_wpad_dpd(const std::uint8_t* mem1, RuntimeDispatcher& disp, std::uint32_t anchor) {
+  const std::uint32_t lo = anchor > 0x80004000u + 0x8000u ? anchor - 0x8000u : 0x80004000u;
+  const std::uint32_t hi = std::min<std::uint32_t>(anchor + 0x8000u, 0x81800000u - 0x200u);
+  auto word = [&](std::uint32_t a) { return mpt::mem::read_be32(mem1 + (a - 0x80000000u)); };
+  auto field = [](std::uint32_t w, std::uint32_t op, std::uint32_t off) {
+    return (w & 0xFC00FFFFu) == ((op << 26) | off);
+  };
+  std::array<std::vector<std::uint32_t>, 4> hits; // get_fmt, is_dpd, set_fmt, control_dpd
+  std::array<std::uint32_t, 4> tables{};
+  for (std::uint32_t a = lo; a < hi; a += 4u) {
+    const std::uint32_t w0 = word(a);
+    if ((w0 & 0xFFFF8000u) != 0x94218000u) { // stwu r1,-N(r1)
+      continue;
+    }
+    const auto frame = static_cast<std::int32_t>(static_cast<std::int16_t>(w0 & 0xFFFFu));
+    std::uint32_t len = 0;
+    bool lwzx = false, ld8b8 = false, st8b8 = false, ld838 = false, st838 = false, ld8dc = false, ld8bc = false,
+         ld8cc = false;
+    std::uint32_t lis_hi = 0, table = 0;
+    for (std::uint32_t k = 1; k < 48u; ++k) {
+      const std::uint32_t w = word(a + k * 4u);
+      if ((w & 0xFFFF8000u) == 0x94218000u) {
+        break;
+      }
+      len = k;
+      if ((w & 0xFC1F0000u) == 0x3C000000u) { // lis rX,hi
+        lis_hi = w & 0xFFFFu;
+      } else if ((w & 0xFC000000u) == 0x38000000u && lis_hi != 0u && table == 0u) { // addi rX,rX,lo
+        table = (lis_hi << 16) + static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(w & 0xFFFFu)));
+      }
+      lwzx |= (w & 0xFC0007FEu) == 0x7C00002Eu;
+      ld8b8 |= field(w, 32u, 0x8B8u);
+      st8b8 |= field(w, 36u, 0x8B8u);
+      ld838 |= field(w, 32u, 0x838u);
+      st838 |= field(w, 36u, 0x838u);
+      ld8dc |= field(w, 32u, 0x8DCu);
+      ld8bc |= field(w, 32u, 0x8BCu);
+      ld8cc |= field(w, 34u, 0x8CCu);
+      if (w == 0x4E800020u) {
+        break;
+      }
+    }
+    if (!lwzx) {
+      continue;
+    }
+    if (len <= 20u && ld8b8 && !st8b8 && !ld838) {
+      hits[0].push_back(a);
+      tables[0] = table;
+    } else if (len <= 20u && ld838 && !st838 && !ld8b8) {
+      hits[1].push_back(a);
+      tables[1] = table;
+    } else if (st8b8 && ld8dc && ld8bc) {
+      hits[2].push_back(a);
+      tables[2] = table;
+    } else if (frame <= -0x400 && ld838 && ld8cc) {
+      hits[3].push_back(a);
+      tables[3] = table;
+    }
+  }
+  static constexpr const char* kNames[4] = {"WPADGetDataFormat", "WPADIsDpdEnabled", "WPADSetDataFormat",
+                                            "WPADControlDpd"};
+  for (int i = 0; i < 4; ++i) {
+    if (hits[i].size() != 1u || tables[i] == 0u || tables[i] != tables[0]) {
+      MPT_LOG_WARN(mpt::diag::LogCategory::OS, "  {} not identified ({} candidates); IR pointer stays off", kNames[i],
+                   hits[i].size());
+      return;
+    }
+  }
+  g_wpad_dpd.control_block_table = tables[0];
+  static constexpr GuestFn kHle[4] = {&wpad_get_data_format_hle, &wpad_is_dpd_enabled_hle, &wpad_set_data_format_hle,
+                                      &wpad_control_dpd_hle};
+  for (int i = 0; i < 4; ++i) {
+    disp.register_hle_override(hits[i][0], kHle[i]);
+    m_summary.symbols[kNames[i]] = hits[i][0];
+  }
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+               "  SDK override: WPADGetDataFormat @ 0x{:08X}, WPADIsDpdEnabled @ 0x{:08X}, WPADSetDataFormat @ "
+               "0x{:08X}, WPADControlDpd @ 0x{:08X} (control blocks @ 0x{:08X})",
+               hits[0][0], hits[1][0], hits[2][0], hits[3][0], tables[0]);
 }
 
 void SdkHleManager::install_static_symbol_overrides(RuntimeDispatcher& disp) {
@@ -529,7 +764,7 @@ void SdkHleManager::install_static_symbol_overrides(RuntimeDispatcher& disp) {
     disp.register_hle_override(*probe, &wpad_probe_hle);
     m_summary.symbols["WPADProbe"] = *probe;
     MPT_LOG_INFO(mpt::diag::LogCategory::OS,
-                 "  SDK override: WPADProbe @ 0x{:08X} (static module symbol) -> channel 0 core",
+                 "  SDK override: WPADProbe @ 0x{:08X} (static module symbol) -> channel 0 Wii Remote + Nunchuk",
                  *probe);
   }
 }
@@ -685,6 +920,167 @@ void SdkHleManager::discover_wud_get_status(const std::uint8_t* mem1, RuntimeDis
   MPT_LOG_INFO(mpt::diag::LogCategory::OS,
                "  SDK override: WUDGetStatus @ 0x{:08X} -> WPAD_STATE_SETUP ({})", found,
                kWpadStateSetup);
+
+  // The WUD control block WUDGetStatus reads (lis/addi base; its status byte sits further in).
+  const std::uint32_t wud_cb =
+      (mpt::mem::read_be32(mem1 + (found - 0x80000000u) + 5u * 4u) << 16) +
+      static_cast<std::uint32_t>(static_cast<std::int32_t>(
+          static_cast<std::int16_t>(mpt::mem::read_be32(mem1 + (found - 0x80000000u) + 6u * 4u) & 0xFFFFu)));
+  discover_wud_is_busy(mem1, disp, lo_bound, hi_bound, wud_cb);
+}
+
+void SdkHleManager::discover_wud_is_busy(const std::uint8_t* mem1, RuntimeDispatcher& disp, std::uint32_t lo_bound,
+                                         std::uint32_t hi_bound, std::uint32_t wud_cb) {
+  // WUD "busy" query used by WPAD's OS shutdown function: idle only when the WUD sub-state machines
+  // (bytes +0xC/+0xD of the control block are 0, +0xF is 4 and +0x10 is 5) have settled:
+  //   stwu r1,-16(r1); mflr r0; stw r0,20(r1); stw r31,12(r1); lis r31,hi; addi r31,r31,lo;
+  //   bl OSDisableInterrupts; lbz r0,0xC(r31); cmpwi r0,0; bne; lbz r0,0xD(r31); cmpwi r0,0; bne;
+  //   lbz r0,0xF(r31); cmplwi r0,4; bne; lbz r0,0x10(r31); cmplwi r0,5
+  // Those machines are driven by Bluetooth events; with BTE_Init bypassed they never run, so the
+  // query would report "busy" forever and WPAD would block OS shutdown (and every title hand-off).
+  // The emulated remote has no link to tear down: report idle.
+  struct Masked {
+    std::uint32_t mask;
+    std::uint32_t value;
+  };
+  static constexpr Masked kPattern[] = {
+      {0xFFFFFFFFu, 0x9421FFF0u}, {0xFFFFFFFFu, 0x7C0802A6u}, {0xFFFFFFFFu, 0x90010014u},
+      {0xFFFFFFFFu, 0x93E1000Cu}, {0xFFFF0000u, 0x3FE00000u}, {0xFFFF0000u, 0x3BFF0000u},
+      {0xFC000003u, 0x48000001u}, {0xFFFFFFFFu, 0x881F000Cu}, {0xFFFFFFFFu, 0x2C000000u},
+      {0xFFFF0003u, 0x40820000u}, {0xFFFFFFFFu, 0x881F000Du}, {0xFFFFFFFFu, 0x2C000000u},
+      {0xFFFF0003u, 0x40820000u}, {0xFFFFFFFFu, 0x881F000Fu}, {0xFFFFFFFFu, 0x28000004u},
+      {0xFFFF0003u, 0x40820000u}, {0xFFFFFFFFu, 0x881F0010u}, {0xFFFFFFFFu, 0x28000005u},
+  };
+  constexpr std::uint32_t kPatternLen = static_cast<std::uint32_t>(std::size(kPattern));
+  std::uint32_t found = 0;
+  int matches = 0;
+  for (std::uint32_t off = lo_bound; off + kPatternLen * 4u <= hi_bound; off += 4u) {
+    bool ok = true;
+    for (std::uint32_t k = 0; k < kPatternLen; ++k) {
+      if ((mpt::mem::read_be32(mem1 + off + k * 4u) & kPattern[k].mask) != kPattern[k].value) {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) {
+      continue;
+    }
+    const std::uint32_t base = (mpt::mem::read_be32(mem1 + off + 4u * 4u) << 16) +
+                               static_cast<std::uint32_t>(static_cast<std::int32_t>(
+                                   static_cast<std::int16_t>(mpt::mem::read_be32(mem1 + off + 5u * 4u) & 0xFFFFu)));
+    if (base == wud_cb) {
+      ++matches;
+      found = 0x80000000u + off;
+    }
+  }
+  if (matches != 1) {
+    MPT_LOG_WARN(mpt::diag::LogCategory::Input,
+                 "WUD busy query matched {} candidate(s) for control block 0x{:08X}; not overriding.", matches,
+                 wud_cb);
+    return;
+  }
+  m_summary.symbols["WUDIsBusy"] = found;
+  disp.register_hle_override(found, [](PpcContext& ctx, mpt::mem::GuestMemory&) { ctx.gpr[3] = 0u; });
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK override: WUD busy query @ 0x{:08X} -> idle (control block 0x{:08X})",
+               found, wud_cb);
+  discover_wpad_shutdown(mem1, disp, m_summary.symbols["WUDGetStatus"], found);
+}
+
+void SdkHleManager::discover_wpad_shutdown(const std::uint8_t* mem1, RuntimeDispatcher& disp,
+                                           std::uint32_t wud_get_status, std::uint32_t wud_is_busy) {
+  // WPAD's OS shutdown function (registered by WPADInit with OSRegisterShutdownFunction) reports
+  // done only once WUD's status falls to 0, i.e. after Bluetooth has disconnected the remotes and
+  // closed the stack; until then it returns FALSE and OS shutdown (and with it every hand-off from
+  // the launcher to a game) keeps waiting. With BTE_Init bypassed there is no link to close and
+  // WUDGetStatus is pinned at SETUP, so the emulated remote shuts down at once: the function
+  // returns TRUE. Identified as the function whose first two calls are WUDGetStatus and then the
+  // WUD busy query.
+  auto word = [&](std::uint32_t va) { return mpt::mem::read_be32(mem1 + (va - 0x80000000u)); };
+  auto bl_target = [](std::uint32_t va, std::uint32_t w) {
+    const std::int32_t disp24 = static_cast<std::int32_t>((w & 0x03FFFFFCu) << 6) >> 6;
+    return va + static_cast<std::uint32_t>(disp24);
+  };
+  std::uint32_t found = 0;
+  int matches = 0;
+  for (std::uint32_t va = 0x80004000u; va < 0x80600000u; va += 4u) {
+    if ((word(va) & 0xFFFF8000u) != 0x94218000u) { // stwu r1,-N(r1)
+      continue;
+    }
+    std::uint32_t calls[2] = {};
+    int n = 0;
+    bool keeps_final = false, keeps_event = false; // mr r31,r3 / mr r30,r4 before the first call
+    for (std::uint32_t k = 1; k < 16u && n < 2; ++k) {
+      const std::uint32_t a = va + k * 4u;
+      const std::uint32_t w = word(a);
+      if ((w & 0xFFFF8000u) == 0x94218000u || w == 0x4E800020u) {
+        break;
+      }
+      if ((w & 0xFC000003u) == 0x48000001u) {
+        calls[n++] = bl_target(a, w);
+      } else if (n == 0 && w == 0x7C7F1B78u) {
+        keeps_final = true;
+      } else if (n == 0 && w == 0x7C9E2378u) {
+        keeps_event = true;
+      }
+    }
+    if (n == 2 && calls[0] == wud_get_status && calls[1] == wud_is_busy && keeps_final && keeps_event) {
+      ++matches;
+      found = va;
+    }
+  }
+  if (matches != 1) {
+    MPT_LOG_WARN(mpt::diag::LogCategory::Input, "WPAD shutdown function matched {} candidate(s); not overriding.",
+                 matches);
+    return;
+  }
+  m_summary.symbols["WPADShutdown"] = found;
+  disp.register_hle_override(found, [](PpcContext& ctx, mpt::mem::GuestMemory&) { ctx.gpr[3] = 1u; });
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK override: WPAD shutdown function @ 0x{:08X} -> done (no BT link)",
+               found);
+}
+
+void SdkHleManager::discover_os_exec_boot(const std::uint8_t* mem1, RuntimeDispatcher& disp) {
+  // OSExec's last step hands the argv it built to the SDK DOL boot routine:
+  //   lwz r5,12(r1); mr r9,r3; lwz r6,8(r1); mr r4,r29; addi r8,r31,1; li r3,-1; li r7,0; bl boot
+  // (save region start/end from the stack, argc = n+1, offset -1 = "look the DOL up by argv[0]").
+  // The boot routine re-reads the disc's partition table and reloads IOS; in a recompilation the
+  // next DOL is another recompiled module, so the request is captured there instead.
+  static constexpr std::uint32_t kCallSite[] = {0x80A1000Cu, 0x7C691B78u, 0x80C10008u, 0x7FA4EB78u,
+                                                0x391F0001u, 0x3860FFFFu, 0x38E00000u};
+  constexpr std::uint32_t kLen = static_cast<std::uint32_t>(std::size(kCallSite));
+  std::uint32_t found = 0;
+  int matches = 0;
+  for (std::uint32_t off = 0x4000u; off + (kLen + 1u) * 4u <= 0x00600000u; off += 4u) {
+    bool ok = true;
+    for (std::uint32_t k = 0; k < kLen && ok; ++k) {
+      ok = mpt::mem::read_be32(mem1 + off + k * 4u) == kCallSite[k];
+    }
+    const std::uint32_t bl = mpt::mem::read_be32(mem1 + off + kLen * 4u);
+    if (!ok || (bl & 0xFC000003u) != 0x48000001u) {
+      continue;
+    }
+    const std::int32_t rel = static_cast<std::int32_t>((bl & 0x03FFFFFCu) << 6) >> 6;
+    found = 0x80000000u + off + kLen * 4u + static_cast<std::uint32_t>(rel);
+    ++matches;
+  }
+  if (matches != 1) {
+    MPT_LOG_WARN(mpt::diag::LogCategory::OS, "OSExec boot routine matched {} call site(s); OSExec not captured.",
+                 matches);
+    return;
+  }
+  g_exec_dispatcher = &disp;
+  m_summary.symbols["OSExecBoot"] = found;
+  disp.register_hle_override(found, &os_exec_boot_hle);
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK override: OSExec boot routine @ 0x{:08X} -> hand-off request",
+               found);
+}
+
+const SdkHleManager::ExecRequest& SdkHleManager::exec_request() noexcept {
+  return g_exec_request;
+}
+
+void SdkHleManager::reset_exec_request() noexcept {
+  g_exec_request = {};
 }
 
 std::int32_t SdkHleManager::ios_open(std::string_view path) {

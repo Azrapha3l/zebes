@@ -4,6 +4,7 @@
 #include "mpt/diagnostics/log.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <bit>
 #include <cstring>
 
@@ -778,6 +779,7 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       if (avail - off < 6u) break;
       const std::uint8_t reg = data[off + 1u];
       m_cp_regs[reg] = read_be32_buf(&data[off + 2u]);
+      trace_cmd(op, depth, 6u, reg, m_cp_regs[reg]);
       ++m_stats.cp_writes;
       off += 6u;
     } else if (op == 0x10u) { // LOAD_XF_REG: [op][u16 cnt_m1][u16 addr][(cnt_m1+1)*4 bytes]
@@ -793,6 +795,7 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
         }
       }
       ++m_stats.xf_writes;
+      trace_cmd(op, depth, static_cast<std::uint32_t>(need), addr, cnt);
       off += need;
     } else if (op == 0x20u || op == 0x28u || op == 0x30u || op == 0x38u) {
       // LOAD_INDX_A..D: [op][u16 array index][u16 (len-1)<<12 | xf addr]
@@ -804,6 +807,7 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       const std::uint32_t addr = read_be32_buf(&data[off + 1u]);
       const std::uint32_t size = read_be32_buf(&data[off + 5u]);
       off += 9u;
+      trace_cmd(op, depth, 9u, addr, size);
       call_display_list(addr, size, depth);
     } else if (op == 0x48u) { // INVAL_VTX_CACHE
       ++off;
@@ -811,6 +815,7 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       if (avail - off < 5u) break;
       const std::uint32_t bp = read_be32_buf(&data[off + 1u]);
       off += 5u;
+      trace_cmd(op, depth, 5u, bp);
       handle_bp(bp);
     } else if ((op & 0xC0u) == 0x80u) { // Primitives (0x80..0xBF)
       if (avail - off < 3u) break;
@@ -819,6 +824,8 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       const VtxLayout lay = layout(vat);
       const std::size_t need = 3u + static_cast<std::size_t>(vtx_cnt) * lay.size;
       if (avail - off < need) break;
+      trace_cmd(op, depth, static_cast<std::uint32_t>(need), vtx_cnt, lay.size, m_cp_regs[0x50u], m_cp_regs[0x60u],
+                m_cp_regs[0x70u + vat]);
       GxDrawBatch batch{};
       batch.primitive = op & 0xF8u;
       batch.first_vertex = static_cast<std::uint32_t>(m_pending_vertices.size());
@@ -854,6 +861,26 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       off += need;
     } else {
       ++m_stats.unknown_opcodes;
+      if (!m_trace_dumped) {
+        m_trace_dumped = true;
+        MPT_LOG_WARN(mpt::diag::LogCategory::GX, "GX stream lost sync at opcode 0x{:02X} (depth {}); last commands:", op,
+                     depth);
+        std::string bytes;
+        const std::size_t from = off >= 48u ? off - 48u : 0u;
+        for (std::size_t k = from; k < std::min(avail, off + 32u); ++k) {
+          char hex[4];
+          std::snprintf(hex, sizeof(hex), k == off ? "[%02X" : " %02X", data[k]);
+          bytes += hex;
+          if (k == off) bytes += "]";
+        }
+        MPT_LOG_WARN(mpt::diag::LogCategory::GX, "  bytes around it: {}", bytes);
+        for (std::uint32_t k = 0; k < 16u; ++k) {
+          const CmdTrace& t = m_trace[(m_trace_pos + k) & 15u];
+          MPT_LOG_WARN(mpt::diag::LogCategory::GX,
+                       "  op=0x{:02X} depth={} size={} a=0x{:X} b=0x{:X} c=0x{:08X} d=0x{:08X} e=0x{:08X}", t.op,
+                       t.depth, t.size, t.a, t.b, t.c, t.d, t.e);
+        }
+      }
       MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Warn,
                     "gx_unknown_op", op, "Unknown GX FIFO opcode 0x{:02X}", op);
       ++off;

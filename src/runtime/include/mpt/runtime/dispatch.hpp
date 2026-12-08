@@ -101,6 +101,15 @@ public:
   // interrupt-handler nesting state.
   void set_active_ctx(PpcContext* ctx) const noexcept { m_active_ctx = ctx; }
   bool in_irq() const noexcept { return m_in_irq; }
+
+  // Decrementer (SPR 22): counts down at the timebase rate and raises the decrementer exception
+  // when it passes zero. One register for the whole CPU, so it lives here (shared by every guest
+  // thread and by the game module, which reaches it through `disp`), not in a PpcContext.
+  std::uint32_t mfdec(const PpcContext& ctx) const noexcept;
+  void mtdec(const PpcContext& ctx, std::uint32_t value) const noexcept;
+  // True once per expiry of an armed decrementer (a write re-arms it).
+  bool take_decrementer_exception(const PpcContext& ctx) const noexcept;
+  std::uint64_t decrementer_exceptions() const noexcept { return m_dec_exceptions; }
   void set_in_irq(bool v) const noexcept { m_in_irq = v; }
   std::size_t registered_count() const noexcept { return m_count; }
 
@@ -125,6 +134,10 @@ private:
   mutable std::uint32_t m_halt_pc = 0;
   mutable bool m_halted = false;
   mutable bool m_in_irq = false;
+  mutable std::uint32_t m_dec_value = 0x7FFFFFFFu;
+  mutable std::uint64_t m_dec_base_tb = 0;
+  mutable bool m_dec_armed = false;
+  mutable std::uint64_t m_dec_exceptions = 0;
   mutable std::string m_halt_reason;
   mutable std::uint64_t m_total_calls = 0;
   mutable std::uint64_t m_loop_ticks = 0;

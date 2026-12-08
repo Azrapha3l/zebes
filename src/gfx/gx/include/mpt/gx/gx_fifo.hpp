@@ -183,6 +183,20 @@ private:
   MemoryReadFn m_mem_read;
   bool m_decode_textures = false;
   std::vector<GxTexture> m_pending_textures;
+  // Last decoded commands (logged once when an unknown opcode shows the stream lost sync).
+  struct CmdTrace {
+    std::uint8_t op = 0;
+    int depth = 0;
+    std::uint32_t size = 0;
+    std::uint32_t a = 0, b = 0, c = 0, d = 0, e = 0;
+  };
+  std::array<CmdTrace, 16> m_trace{};
+  std::uint32_t m_trace_pos = 0;
+  bool m_trace_dumped = false;
+  void trace_cmd(std::uint8_t op, int depth, std::uint32_t size, std::uint32_t a = 0, std::uint32_t b = 0,
+                 std::uint32_t c = 0, std::uint32_t d = 0, std::uint32_t e = 0) {
+    m_trace[m_trace_pos++ & 15u] = {op, depth, size, a, b, c, d, e};
+  }
   std::vector<GxTevState> m_pending_tev;
   std::vector<GxTexCoords> m_pending_texcoords;
   std::array<std::array<float, 4>, 4> m_tev_regs{};

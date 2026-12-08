@@ -115,9 +115,14 @@ void WpadHle::write_wpad_status(mpt::mem::GuestMemory& mem,
   mem.write_u16(dst_va + 0x04u, 0u);
   mem.write_u16(dst_va + 0x06u, 100u);
 
-  // Two synthetic IR LED dots separated horizontally inside 1024x768 sensor view
-  const int cx = static_cast<int>(std::lround((m_state.ir_x * 0.5f + 0.5f) * 1023.0f));
-  const int cy = static_cast<int>(std::lround((-m_state.ir_y * 0.5f + 0.5f) * 767.0f));
+  // Two synthetic sensor-bar LED dots in the 1024x768 camera image. The camera sees the bar move
+  // opposite to where the remote points (pointing right/up moves the dots left/down), and KPAD maps
+  // the dot midpoint to the screen at about kIrPixelsX/Y camera pixels per half screen (measured on
+  // the launcher's cursor), so ir_x/ir_y in [-1, 1] land on the same spot of the picture.
+  constexpr float kIrPixelsX = 252.0f;
+  constexpr float kIrPixelsY = 270.0f;
+  const int cx = static_cast<int>(std::lround(512.0f - m_state.ir_x * kIrPixelsX));
+  const int cy = static_cast<int>(std::lround(384.0f + m_state.ir_y * kIrPixelsY));
   const std::uint16_t d0x = static_cast<std::uint16_t>(std::clamp(cx - 80, 0, 1023));
   const std::uint16_t d1x = static_cast<std::uint16_t>(std::clamp(cx + 80, 0, 1023));
   const std::uint16_t dy = static_cast<std::uint16_t>(std::clamp(cy, 0, 767));

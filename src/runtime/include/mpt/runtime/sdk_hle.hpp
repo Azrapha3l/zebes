@@ -54,6 +54,20 @@ public:
   // `pulse`: pressed ~0.2 s of every second instead of held.
   static void set_wpad_forced_buttons(std::uint16_t buttons, bool pulse = false) noexcept;
 
+  // OSExec hand-off: the guest asked the OS to boot another DOL from the disc (the trilogy launcher
+  // starting Metroid Prime 1/2/3). Captured where the SDK boots it, after the OS shutdown
+  // functions have run; the dispatcher halts and the host decides what to load next.
+  struct ExecRequest {
+    bool requested = false;
+    std::vector<std::string> argv; // argv[0] as the guest passed it (the DOL's FST offset field, as text)
+    std::string dol_name;          // FST name of argv[0] (e.g. "rs5mp1_p.dol"), if it resolves
+    std::uint32_t save_start = 0;  // reset save region (OSSetSaveRegion), kept across the reboot
+    std::uint32_t save_end = 0;
+    std::vector<std::uint8_t> save_region;
+  };
+  static const ExecRequest& exec_request() noexcept;
+  static void reset_exec_request() noexcept;
+
   // Virtual IOS descriptor table for /dev/fs, /dev/es, /dev/di, /dev/stm/*, /dev/usb/*
   std::int32_t ios_open(std::string_view path);
   std::int32_t ios_close(std::int32_t fd);
@@ -69,9 +83,15 @@ public:
 
 private:
   void discover_wud_get_status(const std::uint8_t* mem1, RuntimeDispatcher& disp);
+  void discover_wud_is_busy(const std::uint8_t* mem1, RuntimeDispatcher& disp, std::uint32_t lo_bound,
+                            std::uint32_t hi_bound, std::uint32_t wud_cb);
+  void discover_wpad_shutdown(const std::uint8_t* mem1, RuntimeDispatcher& disp, std::uint32_t wud_get_status,
+                              std::uint32_t wud_is_busy);
   void discover_os_report_panic(const std::uint8_t* mem1, RuntimeDispatcher& disp);
+  void discover_os_exec_boot(const std::uint8_t* mem1, RuntimeDispatcher& disp);
   void install_static_symbol_overrides(RuntimeDispatcher& disp);
   void discover_wpad_sampling(const std::uint8_t* mem1, RuntimeDispatcher& disp);
+  void discover_wpad_dpd(const std::uint8_t* mem1, RuntimeDispatcher& disp, std::uint32_t anchor);
 
   SdkDiscoverySummary m_summary;
   std::unordered_map<std::string, std::uint32_t> m_static_symbols;

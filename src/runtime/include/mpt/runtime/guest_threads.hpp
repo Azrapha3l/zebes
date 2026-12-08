@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace mpt::rt {
 
@@ -56,6 +57,13 @@ public:
   // HLE entry points (also used by unit tests).
   void on_context_saved(PpcContext& ctx, std::uint32_t context_addr);
   void on_load_context(PpcContext& ctx, mpt::mem::GuestMemory& mem, std::uint32_t context_addr);
+
+  // Decrementer exception: when DEC has passed zero, runs the OS handler installed for exception 8
+  // (0x80003000 + 8*4; the SDK's alarm dispatcher) with the interrupted context, as the CPU would
+  // vector to 0x900. The handler ends with OSLoadContext(interrupted context) - the exception
+  // return - which unwinds back here instead of continuing past the call. Returns true if a
+  // handler ran.
+  static bool deliver_decrementer(const RuntimeDispatcher& disp, PpcContext& ctx, mpt::mem::GuestMemory& mem);
 
 private:
   struct Coroutine {

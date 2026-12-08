@@ -11,6 +11,9 @@
 namespace mpt::rt {
 namespace {
 
+std::vector<std::uint8_t> synthesize_sysconf();
+std::vector<std::uint8_t> synthesize_setting_txt();
+
 std::uint32_t extract_be_lane(std::uint32_t word, std::uint32_t addr, std::uint32_t size) noexcept {
   if (size == 4u) {
     return word;
@@ -73,6 +76,7 @@ constexpr std::uint32_t kCpBp = 0xCC00003Cu;
 constexpr std::uint32_t kCpSrBreakpoint = 0x0010u;
 constexpr std::uint32_t kCpCrBpIntEnable = 0x0002u;
 constexpr std::uint32_t kCpCrBpEnable = 0x0020u;
+constexpr std::uint32_t kCpCrGpLinkEnable = 0x0010u;
 // Processor interface CPU FIFO (where the write-gather pipe stores GX commands).
 constexpr std::uint32_t kPiFifoBase = 0xCC00300Cu;
 constexpr std::uint32_t kPiFifoEnd = 0xCC003010u;
@@ -86,6 +90,9 @@ void WiiHardwareMmio::reset() {
   m_ios_fds.clear();
   m_nand.clear();
   seed_nand_dirs();
+  // System files every console has.
+  m_nand["/shared2/sys/SYSCONF"] = synthesize_sysconf();
+  m_nand["/title/00000001/00000002/data/setting.txt"] = synthesize_setting_txt();
   m_nand_writes = 0;
   m_next_ios_fd = 1;
   m_pending_irqs = 0;
@@ -93,8 +100,14 @@ void WiiHardwareMmio::reset() {
   m_writes = 0;
   m_wgp_bytes = 0;
   m_wgp_burst = 0;
+  m_wgp_buf = {};
+  m_gp_link_seen = false;
+  m_wgp_unlinked_bytes = 0;
   m_cp_breakpoints = 0;
   m_ipc_requests = 0;
+  m_ipc_replies.clear();
+  m_ipc_round = 0;
+  m_ipc_poll_reads = 0;
   m_vi_retraces = 0;
   m_di_reads = 0;
   m_di_bytes_read = 0;
@@ -178,6 +191,69 @@ void WiiHardwareMmio::seed_nand_dirs() {
 }
 
 namespace {
+// A console's system configuration (/shared2/sys/SYSCONF, 16 KiB): "SCv0", u16 item count,
+// u16 offsets of each item plus the end of the list, the items, zero padding and "SCed" at 0x3FFC.
+// Each item is a header byte (type << 5 | name length - 1), the name and a value (3 = byte,
+// 4 = short, 5 = long). The values are a freshly set-up US console: English, 4:3, stereo,
+// interlaced 60 Hz, sensor bar above the screen at sensitivity 3, rumble on.
+std::vector<std::uint8_t> synthesize_sysconf() {
+  struct Item {
+    const char* name;
+    std::uint8_t type;
+    std::uint32_t value;
+  };
+  static constexpr Item kItems[] = {
+      {"IPL.LNG", 3u, 1u}, {"IPL.AR", 3u, 0u},   {"IPL.SND", 3u, 1u},   {"IPL.PGS", 3u, 0u},
+      {"IPL.E60", 3u, 1u}, {"BT.BAR", 3u, 1u},   {"BT.SENS", 5u, 3u},   {"BT.MOT", 3u, 1u},
+      {"BT.SPKV", 3u, 0x58u}, {"IPL.SSV", 3u, 1u},
+  };
+  constexpr std::size_t kCount = sizeof(kItems) / sizeof(kItems[0]);
+  std::vector<std::uint8_t> d(0x4000u, 0u);
+  d[0] = 'S'; d[1] = 'C'; d[2] = 'v'; d[3] = '0';
+  d[4] = 0u;
+  d[5] = static_cast<std::uint8_t>(kCount);
+  std::size_t pos = 6u + (kCount + 1u) * 2u;
+  for (std::size_t i = 0; i < kCount; ++i) {
+    d[6u + i * 2u] = static_cast<std::uint8_t>(pos >> 8);
+    d[7u + i * 2u] = static_cast<std::uint8_t>(pos);
+    const std::size_t len = std::strlen(kItems[i].name);
+    d[pos++] = static_cast<std::uint8_t>((kItems[i].type << 5) | (len - 1u));
+    std::memcpy(&d[pos], kItems[i].name, len);
+    pos += len;
+    const std::size_t bytes = kItems[i].type == 5u ? 4u : (kItems[i].type == 4u ? 2u : 1u);
+    for (std::size_t k = 0; k < bytes; ++k) {
+      d[pos++] = static_cast<std::uint8_t>(kItems[i].value >> (8u * (bytes - 1u - k)));
+    }
+  }
+  d[6u + kCount * 2u] = static_cast<std::uint8_t>(pos >> 8);
+  d[7u + kCount * 2u] = static_cast<std::uint8_t>(pos);
+  d[0x3FFCu] = 'S'; d[0x3FFDu] = 'C'; d[0x3FFEu] = 'e'; d[0x3FFFu] = 'd';
+  return d;
+}
+
+// setting.txt (/title/00000001/00000002/data): console region/model, obfuscated with the
+// rotating-key XOR the system menu uses.
+std::vector<std::uint8_t> synthesize_setting_txt() {
+  static constexpr const char kSettingTxt[] =
+      "AREA=USA\r\n"
+      "MODEL=RVL-001(USA)\r\n"
+      "DVD=0\r\n"
+      "MPCH=0x7FFE\r\n"
+      "CODE=LU\r\n"
+      "SERNO=123456789\r\n"
+      "VIDEO=NTSC\r\n"
+      "GAME=US\r\n";
+  std::vector<std::uint8_t> d(0x100u, 0u);
+  std::uint32_t key = 0x73B5DBFAu;
+  const std::size_t len = sizeof(kSettingTxt) - 1u;
+  for (std::size_t i = 0; i < d.size(); ++i) {
+    const std::uint8_t plain = (i < len) ? static_cast<std::uint8_t>(kSettingTxt[i]) : 0u;
+    d[i] = static_cast<std::uint8_t>(plain ^ (key & 0xFFu));
+    key = (key << 1) | (key >> 31);
+  }
+  return d;
+}
+
 std::string nand_parent(const std::string& p) {
   const auto slash = p.find_last_of('/');
   return slash == 0u || slash == std::string::npos ? std::string("/") : p.substr(0, slash);
@@ -497,9 +573,8 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     }
     const bool is_device = path.rfind("/dev/", 0) == 0;
     const auto nand_it = is_device ? m_nand.end() : m_nand.find(path);
-    const bool synthesized = path == "/shared2/sys/SYSCONF" || path == "/title/00000001/00000002/data/setting.txt";
-    if (!is_device && nand_it == m_nand.end() && !synthesized) {
-      // NAND files only exist once the guest creates them (the system files above are synthesized).
+    if (!is_device && nand_it == m_nand.end()) {
+      // NAND files exist once seeded (system files) or created by the guest.
       result = -106; // FS_ENOENT
       MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> FS_ENOENT (-106)", path);
       break;
@@ -509,28 +584,6 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     vf.path = path;
     if (nand_it != m_nand.end()) {
       vf.data = nand_it->second;
-    } else if (path == "/shared2/sys/SYSCONF") {
-      vf.data.assign(0x4000u, 0u);
-      vf.data[0] = 'S'; vf.data[1] = 'C'; vf.data[2] = 'v'; vf.data[3] = '0';
-      vf.data[0x3FFCu] = 'S'; vf.data[0x3FFDu] = 'C'; vf.data[0x3FFEu] = 'v'; vf.data[0x3FFFu] = '0';
-    } else if (path == "/title/00000001/00000002/data/setting.txt") {
-      static constexpr const char kSettingTxt[] =
-          "AREA=USA\r\n"
-          "MODEL=RVL-001(USA)\r\n"
-          "DVD=0\r\n"
-          "MPCH=0x7FFE\r\n"
-          "CODE=LU\r\n"
-          "SERNO=123456789\r\n"
-          "VIDEO=NTSC\r\n"
-          "GAME=US\r\n";
-      vf.data.assign(0x100u, 0u);
-      std::uint32_t key = 0x73B5DBFAu;
-      const std::size_t len = sizeof(kSettingTxt) - 1u;
-      for (std::size_t i = 0; i < vf.data.size(); ++i) {
-        const std::uint8_t plain = (i < len) ? static_cast<std::uint8_t>(kSettingTxt[i]) : 0u;
-        vf.data[i] = static_cast<std::uint8_t>(plain ^ (key & 0xFFu));
-        key = (key << 1) | (key >> 31);
-      }
     }
     m_ios_fds.emplace(new_fd, std::move(vf));
     result = new_fd;
@@ -838,15 +891,33 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
   }
 
   if (send_reply) {
+    // The request block is completed now; IOS announces it later (advance_ipc).
     m_mem->write_u32(va + 0u, 8u); // IPC_REPLY
     m_mem->write_u32(va + 4u, static_cast<std::uint32_t>(result));
     m_mem->write_u32(va + 8u, cmd); // orig_cmd expected by __IpcReplyHandler
-    m_regs[0xCD000008u] = phys;     // IPC_ARMMSG
-    ctrl_reg |= 0x06u;              // Y1 | Y2
-  } else {
-    ctrl_reg |= 0x02u;              // Y2 ack only
+    m_ipc_replies.push_back(IpcReply{phys, m_ipc_round});
   }
+  ctrl_reg |= 0x02u; // Y2: request accepted
   m_pending_irqs |= (1u << 27);
+}
+
+void WiiHardwareMmio::deliver_ipc_reply() {
+  std::uint32_t& ctrl = m_regs[0xCD000004u];
+  if (m_ipc_replies.empty() || (ctrl & 0x04u) != 0u) {
+    return; // nothing queued, or the previous reply has not been acknowledged yet
+  }
+  m_regs[0xCD000008u] = m_ipc_replies.front().phys; // IPC_ARMMSG
+  m_ipc_replies.pop_front();
+  m_ipc_poll_reads = 0;
+  ctrl |= 0x04u; // Y1
+  m_pending_irqs |= (1u << 27);
+}
+
+void WiiHardwareMmio::advance_ipc() {
+  ++m_ipc_round;
+  if (!m_ipc_replies.empty() && m_ipc_replies.front().round + kIpcReplyRounds <= m_ipc_round) {
+    deliver_ipc_reply();
+  }
 }
 
 std::uint32_t WiiHardwareMmio::compute_word_read(std::uint32_t aligned_addr) {
@@ -894,6 +965,9 @@ std::uint32_t WiiHardwareMmio::compute_word_read(std::uint32_t aligned_addr) {
     return scnt;
   }
   case 0xCD000004u:
+    if (!m_ipc_replies.empty() && ++m_ipc_poll_reads >= kIpcReplyPollReads) {
+      deliver_ipc_reply();
+    }
     return m_regs[aligned_addr];
   case 0xCD800064u:
     return 0x00000021u;
@@ -930,15 +1004,32 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
     m_wgp_bytes += size;
     MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Debug,
                   "wgp_write", 0, "First GX Write Gather Pipe write (size={})", size);
-    if (m_wgp_cb) {
-      m_wgp_cb(size, value);
+    // CP_CR bit 4 links the CPU FIFO to the GP. GXBeginDisplayList points the CPU FIFO at the
+    // list buffer and unlinks it: the commands are only stored (and run later through CALL_DL,
+    // usually with a vertex format set by the caller), so they must not reach the GP now.
+    const bool linked = (m_regs[kCpSrCr] & kCpCrGpLinkEnable) != 0u;
+    m_gp_link_seen = m_gp_link_seen || linked;
+    if (linked || !m_gp_link_seen) {
+      if (m_wgp_cb) {
+        m_wgp_cb(size, value);
+      }
+    } else {
+      m_wgp_unlinked_bytes += size;
     }
     // The gather pipe stores 32-byte bursts at the CPU FIFO write pointer; the HLE GP consumes
-    // commands immediately, so its read pointer always equals the write pointer.
-    m_wgp_burst += size;
-    while (m_wgp_burst >= 32u) {
-      m_wgp_burst -= 32u;
-      advance_cpu_fifo(32u);
+    // commands as they are written, so its read pointer always equals the write pointer.
+    for (std::uint32_t k = 0; k < size && k < 4u; ++k) {
+      m_wgp_buf[m_wgp_burst++] = static_cast<std::uint8_t>(value >> (8u * (size - 1u - k)));
+      if (m_wgp_burst == 32u) {
+        m_wgp_burst = 0u;
+        const std::uint32_t base = m_regs[kPiFifoBase] & kFifoAddrMask;
+        const std::uint32_t end = m_regs[kPiFifoEnd] & kFifoAddrMask;
+        const std::uint32_t wp = m_regs[kPiFifoWp] & kFifoAddrMask;
+        if (m_mem != nullptr && base != 0u && end > base && wp >= base && wp + 32u <= end + 32u) {
+          m_mem->write_bytes(wp | 0x80000000u, m_wgp_buf.data(), m_wgp_buf.size());
+        }
+        advance_cpu_fifo(32u);
+      }
     }
     return;
   }

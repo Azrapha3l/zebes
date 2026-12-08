@@ -35,6 +35,10 @@ void RuntimeDispatcher::reset_run_state() const {
   m_halt_pc = 0;
   m_halted = false;
   m_in_irq = false;
+  m_dec_value = 0x7FFFFFFFu;
+  m_dec_base_tb = 0;
+  m_dec_armed = false;
+  m_dec_exceptions = 0;
   m_halt_reason.clear();
   m_total_calls = 0;
   m_loop_ticks = 0;
@@ -125,6 +129,32 @@ void RuntimeDispatcher::tick_loop_interrupts() const {
     m_vi_tick_cb();
   }
   check_interrupts(*m_active_ctx, *m_active_mem);
+}
+
+namespace {
+std::uint64_t timebase(const PpcContext& ctx) noexcept {
+  return (static_cast<std::uint64_t>(ctx.tbu) << 32) | ctx.tbl;
+}
+} // namespace
+
+std::uint32_t RuntimeDispatcher::mfdec(const PpcContext& ctx) const noexcept {
+  return m_dec_value - static_cast<std::uint32_t>(timebase(ctx) - m_dec_base_tb);
+}
+
+void RuntimeDispatcher::mtdec(const PpcContext& ctx, std::uint32_t value) const noexcept {
+  m_dec_value = value;
+  m_dec_base_tb = timebase(ctx);
+  // The exception is raised when bit 0 goes from 0 to 1; a negative value just keeps counting.
+  m_dec_armed = (value & 0x80000000u) == 0u;
+}
+
+bool RuntimeDispatcher::take_decrementer_exception(const PpcContext& ctx) const noexcept {
+  if (!m_dec_armed || timebase(ctx) - m_dec_base_tb <= m_dec_value) {
+    return false;
+  }
+  m_dec_armed = false;
+  ++m_dec_exceptions;
+  return true;
 }
 
 void RuntimeDispatcher::check_interrupts(PpcContext& ctx, mpt::mem::GuestMemory& mem) const {

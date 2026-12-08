@@ -320,7 +320,9 @@ int main(int argc, char** argv) {
         const std::uint32_t bus_hz = m.read_u32(0x800000F8u);
         mmio.advance_audio((static_cast<std::uint64_t>(ctx.tbu) << 32) | ctx.tbl,
                            bus_hz != 0u ? bus_hz / 4u : 60750000u);
+        mmio.advance_ipc();
         mmio.dispatch_pending_irqs(disp, ctx, m);
+        mpt::rt::GuestThreadSwitcher::deliver_decrementer(disp, ctx, m);
         mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, m);
       });
   dispatcher.set_vi_tick_callback([&mmio, &guest_clock]() {
@@ -598,10 +600,22 @@ int main(int argc, char** argv) {
       }
       std::printf("\n");
     }
-    std::printf("Clock: Mode=%s ViFields=%llu CpBreakpoints=%llu\n",
+    std::printf("Clock: Mode=%s ViFields=%llu CpBreakpoints=%llu WgpUnlinkedBytes=%llu DecExceptions=%llu PendingIrqs=0x%08X\n",
                 guest_clock.mode() == mpt::rt::GuestClock::Mode::RealTime ? "realtime" : "deterministic",
                 static_cast<unsigned long long>(guest_clock.retraces()),
-                static_cast<unsigned long long>(mmio.cp_breakpoints()));
+                static_cast<unsigned long long>(mmio.cp_breakpoints()),
+                static_cast<unsigned long long>(mmio.wgp_unlinked_bytes()),
+                static_cast<unsigned long long>(dispatcher.decrementer_exceptions()),
+                static_cast<unsigned>(mmio.pending_irqs()));
+    if (const auto& exec = mpt::rt::SdkHleManager::exec_request(); exec.requested) {
+      std::string args;
+      for (const auto& a : exec.argv) {
+        args += (args.empty() ? "" : " ") + a;
+      }
+      std::printf("Exec: Dol=%s Argv=[%s] SaveRegion=0x%08X-0x%08X (%zu bytes)\n",
+                  exec.dol_name.empty() ? "?" : exec.dol_name.c_str(), args.c_str(), exec.save_start,
+                  exec.save_end, exec.save_region.size());
+    }
     {
       const auto& ax = mmio.ax_stats();
       std::printf("Audio: AiDmaBlocks=%llu AxCmdLists=%llu AxFrames=%llu AxVoices=%llu AxPbs=%llu AxMaxList=%u AxUnknown=%llu AxFormat=%d AxPeak=%d\n",

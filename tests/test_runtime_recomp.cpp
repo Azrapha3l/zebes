@@ -578,6 +578,12 @@ MPT_TEST(wii_mmio_ipc_open_and_irq27_delivery) {
   MPT_CHECK_EQ(mem.read_u32(req_va + 0u), 8u);       // IPC_REPLY
   MPT_CHECK_EQ(mem.read_u32(req_va + 4u), 1u);       // fd = 1
   MPT_CHECK_EQ(mem.read_u32(req_va + 8u), 1u);       // orig_cmd = IOS_OPEN
+  // IOS answers later, never inside the submitting call: only the Y2 accept is visible at first.
+  MPT_CHECK_EQ(mmio.ipc_replies_queued(), 1u);
+  mmio.advance_ipc();
+  MPT_CHECK_EQ(mmio.ipc_replies_queued(), 1u);
+  mmio.advance_ipc();
+  MPT_CHECK_EQ(mmio.ipc_replies_queued(), 0u);
   MPT_CHECK_EQ(mem.read_u32(0xCD000008u), req_phys); // IPC_ARMMSG
   MPT_CHECK_EQ(mem.read_u32(0xCD000004u), 0x36u);    // IY2 | IY1 | Y1 | Y2 (X1 cleared)
   MPT_CHECK_EQ(mmio.stats().ipc_requests, 1u);
@@ -677,7 +683,7 @@ MPT_TEST(recomp_trampoline_and_sysconf_read) {
   mem.write_u32(0xCD000004u, 0x37u);
   MPT_CHECK_EQ(mem.read_u32(req_va + 4u), 0x4000u);
   MPT_CHECK_EQ(mem.read_u32(buf_va + 0u), 0x53437630u);      // "SCv0"
-  MPT_CHECK_EQ(mem.read_u32(buf_va + 0x3FFCu), 0x53437630u); // "SCv0"
+  MPT_CHECK_EQ(mem.read_u32(buf_va + 0x3FFCu), 0x53436564u); // "SCed"
 }
 
 MPT_TEST(recomp_discovers_lis_addi_callback_leaf) {
@@ -1627,7 +1633,7 @@ MPT_TEST(static_module_symbols_and_wpad_probe_hle) {
   ctx.gpr[4] = 0x80007000u;
   MPT_CHECK(disp.call(0x80006400u, ctx, mem));
   MPT_CHECK_EQ(ctx.gpr[3], 0u);
-  MPT_CHECK_EQ(mem.read_u32(0x80007000u), 0u); // WPAD_DEV_CORE
+  MPT_CHECK_EQ(mem.read_u32(0x80007000u), 1u); // WPAD_DEV_FREESTYLE (remote + Nunchuk)
   ctx.gpr[3] = 1u;
   MPT_CHECK(disp.call(0x80006400u, ctx, mem));
   MPT_CHECK_EQ(ctx.gpr[3], 0xFFFFFFFFu); // WPAD_ERR_NO_CONTROLLER
@@ -2414,4 +2420,58 @@ MPT_TEST(wii_mmio_nand_directories_and_es_title_dir) {
   set_path(0u, "/title/00010000/52334d45/data/sub");
   MPT_CHECK_EQ(fs_ioctl(0x7u, 0u), 0);
   MPT_CHECK(!mmio.nand_dir_exists("/title/00010000/52334d45/data/sub"));
+}
+
+MPT_TEST(wpad_hle_ir_dots_mirror_the_pointer_and_nunchuk_status) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WpadHle wpad;
+  wpad.update_from_gamepad(0.5f, 0.0f, 0.0f, 0.0f, 0u, true);
+  mpt::rt::WpadKeyboardMouse km{};
+  km.pointer_valid = true;
+  km.pointer_x = 0.5f;   // right of centre
+  km.pointer_y = -0.25f; // below centre
+  wpad.apply_keyboard_mouse(km);
+  const std::uint32_t st = 0x80100000u;
+  wpad.write_wpad_status(mem, st, 0, true);
+  // The camera sees the sensor bar move opposite to the pointer: left of and above the centre.
+  const int x0 = static_cast<std::int16_t>(mem.read_u16(st + 0x08u));
+  const int x1 = static_cast<std::int16_t>(mem.read_u16(st + 0x10u));
+  const int y0 = static_cast<std::int16_t>(mem.read_u16(st + 0x0Au));
+  MPT_CHECK_EQ((x0 + x1) / 2, 386);
+  MPT_CHECK_EQ(y0, 317);
+  // WPADFSStatus: freestyle device with the Nunchuk stick.
+  MPT_CHECK_EQ(mem.read_u8(st + 0x28u), 1u);
+  MPT_CHECK_EQ(mem.read_u8(st + 0x29u), 0u);
+  MPT_CHECK_EQ(static_cast<std::int8_t>(mem.read_u8(st + 0x30u)), 64);
+}
+
+MPT_TEST(wii_mmio_gather_pipe_stores_bursts_and_skips_gp_when_unlinked) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+  std::vector<std::uint8_t> gp;
+  mmio.set_wgp_callback([&gp](std::uint32_t size, std::uint32_t value) {
+    for (std::uint32_t k = 0; k < size; ++k) {
+      gp.push_back(static_cast<std::uint8_t>(value >> (8u * (size - 1u - k))));
+    }
+  });
+  mem.write_u32(0xCC00300Cu, 0x00200000u); // CPU FIFO base
+  mem.write_u32(0xCC003010u, 0x00210000u); // end
+  mem.write_u32(0xCC003014u, 0x00200000u); // write pointer
+  mem.write_u16(0xCC000002u, 0x0010u);     // CP_CR: GP link enable
+  for (std::uint32_t i = 0; i < 8u; ++i) {
+    mem.write_u32(0xCC008000u, 0x61000000u + i);
+  }
+  MPT_CHECK_EQ(gp.size(), 32u);
+  MPT_CHECK_EQ(mem.read_u32(0x80200000u), 0x61000000u); // burst stored at the write pointer
+  MPT_CHECK_EQ(mem.read_u32(0x80200000u + 28u), 0x61000007u);
+
+  // Display-list recording: the FIFO is unlinked, bytes only go to RAM.
+  mem.write_u16(0xCC000002u, 0x0000u);
+  for (std::uint32_t i = 0; i < 8u; ++i) {
+    mem.write_u32(0xCC008000u, 0x98000000u + i);
+  }
+  MPT_CHECK_EQ(gp.size(), 32u);
+  MPT_CHECK_EQ(mmio.wgp_unlinked_bytes(), 32u);
+  MPT_CHECK_EQ(mem.read_u32(0x80200020u), 0x98000000u);
 }

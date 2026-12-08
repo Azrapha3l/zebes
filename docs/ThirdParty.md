@@ -23,7 +23,7 @@
 | `aldelaro5/ghidra-gekko-broadway-lang` | `48228fb` | Apache-2.0 / GPL | Broadway 750CL & Paired-Singles ISA reference |
 | `gminustwo/primerecomp` | `c17c8c6` | MIT | Build/runtime layout reference |
 | `Azrapha3l/trirod` (`C:\Projects\EoW\EoW-Recomp`) | Local | MIT | F1 menu UX, `LOG_FIRST`, GPU UUID, `VkPipelineCache`, `ShaderPrep` reference |
-| `shiiion/dolphin` (PrimeHack) | `53f53e0` | GPL-2.0-or-later | **Study-only** (camera/control/motion puzzle addresses; zero code copied) |
+| `shiiion/dolphin` (PrimeHack) | `53f53e0` | GPL-2.0-or-later | **Study-only** (camera/control/motion puzzle addresses, launcher cursor location used to calibrate the IR pointer; zero code copied) |
 | `dolphin-emu/dolphin` | `d15875a` | GPL-2.0-or-later | **Study-only** (RVZ & HD texture naming specs; zero code copied) |
 | `ExpansionPak/DolRecomp` | `02e27ac` | GPL-3.0 | **Study-only** (zero code copied) |
 | `OpenGP-dev/OpenGP` | `95417f5` | GPL-3.0 | **Study-only** (zero code copied) |

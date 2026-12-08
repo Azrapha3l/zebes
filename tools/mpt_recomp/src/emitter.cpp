@@ -626,7 +626,7 @@ bool emit_instruction(std::ostringstream& out,
     if (insn.spr == 1) out << "    " << rd << " = ctx.xer;\n";
     else if (insn.spr == 8) out << "    " << rd << " = ctx.lr;\n";
     else if (insn.spr == 9) out << "    " << rd << " = ctx.ctr;\n";
-    else if (insn.spr == 22) out << "    " << rd << " = ctx.dec;\n";
+    else if (insn.spr == 22) out << "    " << rd << " = disp ? disp->mfdec(ctx) : ctx.dec;\n";
     else if (insn.spr == 26) out << "    " << rd << " = ctx.srr0;\n";
     else if (insn.spr == 27) out << "    " << rd << " = ctx.srr1;\n";
     else if (insn.spr >= 272 && insn.spr <= 275) out << "    " << rd << " = ctx.sprg[" << (insn.spr - 272) << "];\n";
@@ -638,7 +638,7 @@ bool emit_instruction(std::ostringstream& out,
     if (insn.spr == 1) out << "    ctx.xer = " << rs << ";\n";
     else if (insn.spr == 8) out << "    ctx.lr = " << rs << ";\n";
     else if (insn.spr == 9) out << "    ctx.ctr = " << rs << ";\n";
-    else if (insn.spr == 22) out << "    ctx.dec = " << rs << ";\n";
+    else if (insn.spr == 22) out << "    ctx.dec = " << rs << "; if (disp) disp->mtdec(ctx, ctx.dec);\n";
     else if (insn.spr == 26) out << "    ctx.srr0 = " << rs << ";\n";
     else if (insn.spr == 27) out << "    ctx.srr1 = " << rs << ";\n";
     else if (insn.spr >= 272 && insn.spr <= 275) out << "    ctx.sprg[" << (insn.spr - 272) << "] = " << rs << ";\n";

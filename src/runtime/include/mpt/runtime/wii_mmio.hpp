@@ -4,6 +4,7 @@
 #include "mpt/runtime/ax_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -48,6 +49,15 @@ public:
                              PpcContext& ctx,
                              mpt::mem::GuestMemory& mem);
   void trigger_vi_retrace_irq();
+  // IPC replies: IOS answers a request some time after it is submitted, never inside the submitting
+  // call. A reply (IPC_ARMMSG + Y1 + IRQ 27) becomes visible once kIpcReplyRounds interrupt-check
+  // rounds have passed since submission, one at a time (the next waits until the guest clears Y1).
+  // Call once per interrupt-check round, before dispatch_pending_irqs.
+  void advance_ipc();
+  std::size_t ipc_replies_queued() const noexcept { return m_ipc_replies.size(); }
+  static constexpr std::uint64_t kIpcReplyRounds = 2;
+  // Guests that poll IPC_PPCCTRL with interrupts off still see the reply after this many reads.
+  static constexpr std::uint32_t kIpcReplyPollReads = 64;
   void trigger_pe_finish_irq();
   void trigger_pe_token_irq(std::uint16_t token, bool raise_irq);
 
@@ -61,6 +71,11 @@ public:
   std::uint64_t ai_dma_blocks() const noexcept { return m_ai_dma_blocks; }
   // GX command-processor FIFO breakpoints reached (GXEnableBreakPt; raises __OS_INTERRUPT_PI_CP).
   std::uint64_t cp_breakpoints() const noexcept { return m_cp_breakpoints; }
+  // Gather-pipe bytes written while the CPU FIFO was not linked to the GP (display lists being
+  // recorded): stored in guest RAM at the CPU FIFO write pointer, not executed.
+  std::uint64_t wgp_unlinked_bytes() const noexcept { return m_wgp_unlinked_bytes; }
+  // Interrupt causes raised but not yet delivered to the guest (bit n = __OS_INTERRUPT n).
+  std::uint32_t pending_irqs() const noexcept { return m_pending_irqs; }
   // In-memory NAND (ISFS) files created or written by the guest.
   std::size_t nand_file_count() const noexcept { return m_nand.size(); }
   std::uint64_t nand_writes() const noexcept { return m_nand_writes; }
@@ -110,6 +125,14 @@ private:
   std::uint64_t m_writes = 0;
   std::uint64_t m_wgp_bytes = 0;
   std::uint64_t m_ipc_requests = 0;
+  struct IpcReply {
+    std::uint32_t phys = 0;
+    std::uint64_t round = 0;
+  };
+  std::deque<IpcReply> m_ipc_replies;
+  std::uint64_t m_ipc_round = 0;
+  std::uint32_t m_ipc_poll_reads = 0;
+  void deliver_ipc_reply();
   std::uint64_t m_vi_retraces = 0;
   std::uint64_t m_di_reads = 0;
   std::uint64_t m_di_bytes_read = 0;
@@ -127,6 +150,9 @@ private:
   std::uint64_t m_ai_next_tb = 0;
   std::uint64_t m_ai_dma_blocks = 0;
   std::uint32_t m_wgp_burst = 0;
+  std::array<std::uint8_t, 32> m_wgp_buf{}; // current 32-byte gather-pipe burst
+  bool m_gp_link_seen = false;               // the game has linked the CPU and GP FIFOs at least once
+  std::uint64_t m_wgp_unlinked_bytes = 0;    // bytes stored to RAM only (display-list recording)
   std::uint64_t m_cp_breakpoints = 0;
 };
 
