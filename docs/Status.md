@@ -53,6 +53,7 @@
 - **Diagnostics**: `--dump-batches n1,n2,..` writes a dumped frame cut after n batches; frame summaries list PE modes (`cm=`), TEV stages, per-map textures, C0 and konst colors, and each distinct EFB copy destination is logged once with its format.
 - **MP3 cockpit**: scripted pointer positions turn the cockpit view (the game is waiting for the console to be used).
 - **Tests**: `73/73` — new `ppc_locked_cache_dma_moves_lines_both_ways`; the EFB copy test checks the rectangle clear.
+- **Playtest fixes**: the Milestone 1 welcome card no longer covers the game (a corner hint shows the F1 menu keys for ~6 s instead); `--vk-validation` / `--verbose` apply to that run only and are no longer saved into `mpt.ini`.
 
 ### Stage 3Q — Fog, Color Channel 1, Gameplay Input, IOS Descriptors
 - **Fog**: each draw captures BP 0xEE..0xF2 and the XF viewport depth range; screen depth is rebuilt from the Vulkan depth (`far_z - z_range * (1 - depth)`), then perspective (`A / (B_mag - (z >> B_shift))`) or orthographic (`A * z`) eye depth, minus C, through the linear / exp / exp2 / backward functions, blended toward the fog color at 1/256 steps. Shared by `gx.frag` and the CPU rasterizer (`gx_fog_amount`); range adjustment (BP 0xE8..0xED) is not applied. Frame summaries list a batch's fog registers.

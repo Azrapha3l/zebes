@@ -36,6 +36,8 @@ public:
               const mpt::diag::FrameStats& frame_stats);
 
   bool is_open() const noexcept { return m_open; }
+  // While a game runs the welcome card is replaced by a short corner hint.
+  void set_guest_running(bool running) noexcept { m_guest_running = running; }
   void set_open(bool open, mpt::config::AppConfig& cfg, const std::filesystem::path& config_path);
 
 private:
@@ -60,6 +62,8 @@ private:
 
   bool m_initialized = false;
   bool m_open = false;
+  bool m_guest_running = false;
+  int m_hint_frames = 0; // frames the corner hint has been shown
   bool m_display_mode_dirty = true;
   bool m_back_down = false;
   bool m_start_down = false;

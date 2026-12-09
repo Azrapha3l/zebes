@@ -222,8 +222,20 @@ void ConfigMenu::render(VkCommandBuffer cmd,
   ImGui::NewFrame();
   ImGui::GetIO().FontGlobalScale = scale;
 
-  if (!m_open) {
+  if (!m_open && !m_guest_running) {
     draw_welcome_shell(scale, cfg, vk, input, frame_stats);
+  } else if (!m_open) {
+    // In game: a small hint in the corner for the first ~6 seconds, then nothing.
+    if (m_hint_frames < 360) {
+      ++m_hint_frames;
+      ImGui::SetNextWindowPos(ImVec2(12.0f * scale, 12.0f * scale), ImGuiCond_Always);
+      ImGui::SetNextWindowBgAlpha(0.55f);
+      ImGui::Begin("##visor_hint", nullptr,
+                   ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
+      ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.18f, 1.0f), "[F1] / [Back + Start] / [Guide]: Visor Configuration Menu");
+      ImGui::End();
+    }
   } else {
     draw_menu_overlay(scale, cfg, config_path, vk, input);
   }

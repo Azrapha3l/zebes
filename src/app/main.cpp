@@ -299,6 +299,8 @@ int main(int argc, char** argv) {
 
   mpt::config::AppConfig cfg{};
   mpt::config::load_config(config_path, cfg);
+  // Command-line debug switches apply to this run only: the saved settings keep their own values.
+  const mpt::config::AppConfig saved_cfg = cfg;
 
   if (cli.verbose) {
     cfg.verbose_logging = true;
@@ -924,7 +926,12 @@ int main(int argc, char** argv) {
 
   mpt::vk::VkContext vk;
   std::string vk_err;
-  if (!vk.init(window, cfg, cache_dir, &vk_err)) {
+  const bool vk_ok = vk.init(window, cfg, cache_dir, &vk_err);
+  // The instance is created: drop the run-only overrides so nothing below saves them.
+  cfg.vulkan_validation = saved_cfg.vulkan_validation;
+  cfg.verbose_logging = saved_cfg.verbose_logging;
+  cfg.log_level = saved_cfg.log_level;
+  if (!vk_ok) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::Vulkan, "Vulkan initialization failed: {}", vk_err);
     input.shutdown();
     SDL_DestroyWindow(window);
@@ -980,6 +987,7 @@ int main(int argc, char** argv) {
   // halt) while this thread pumps SDL events, publishes Wii Remote input and presents GX frames.
   const bool run_guest = game_mod.is_loaded() && loaded_dol_entry != 0u && !cli.no_guest &&
                          (!cli.smoke_test || cli.smoke_guest);
+  menu.set_guest_running(run_guest);
   std::atomic<bool> guest_finished{false};
   std::thread guest_thread;
   mpt::rt::WpadHle wpad_input;
