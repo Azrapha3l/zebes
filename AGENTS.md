@@ -7,9 +7,10 @@ This file defines permanent architectural, legal, and workflow rules for human d
 - **NEVER commit copyrighted Nintendo/Retro Studios files** into `C:\Projects\MPT\source`:
   - No `.rvz`, `.iso`, `.wbfs`, `.gcz`, `.dol`, `.rel`, `.rso`, `.pak`, `.thp`, `.dsp`, extracted assets, or encryption keys (`common-key`, `key.bin`, etc.).
   - Keep user ROMs in `C:\Projects\MPT\rom\`, extracted files in `C:\Projects\MPT\extracted\`, and cloned reference repositories in `C:\Projects\MPT\references\`. All three sit **outside** `C:\Projects\MPT\source`.
-- **NEVER copy GPL-licensed source code** (e.g., Dolphin, PrimeHack, UnleashedRecomp, DolRecomp, OpenGP) or commercial-restricted code (`NWiiRecomp`) into `C:\Projects\MPT\source`.
-  - Use GPL/restricted repositories strictly for architectural study, binary format understanding, and address/behavior research.
-  - All code in `C:\Projects\MPT\source` must remain **MIT-compatible** with permissively licensed third-party dependencies listed in `docs/ThirdParty.md`.
+- **Project license: GPL-3.0-or-later** (`LICENSE`; relicensed from MIT on 2026-12-09 by the project owner).
+  - Code may be copied or adapted from GPL-3.0-compatible references: permissive ones (Aurora, XenonRecomp, N64Recomp, nod, decomp-toolkit: MIT/Apache-2.0) and GPL-2.0-or-later / GPL-3.0 ones (Dolphin, PrimeHack, DolRecomp, OpenGP).
+  - Keep the original copyright/license notice of copied code (a comment naming the source file and its license), and record each source in `docs/ThirdParty.md`.
+  - **NEVER copy GPL-2.0-only code** (incompatible with GPL-3.0) or commercial-restricted code (`NWiiRecomp`, Modified MIT Non-Commercial): study only.
 - **NEVER modify external repositories or ROMs**:
   - `C:\Projects\EoW\EoW-Recomp` (TriRod) and `C:\Projects\MPT\rom\*` are strictly read-only.
   - Do not copy Nintendo Switch-specific code (`nvn`, `maxwell`, `Horizon` kernel/IPC/SVC, `nxpkg`, Objective-C `.mm`, Android) from TriRod.

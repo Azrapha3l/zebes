@@ -8,7 +8,7 @@
 
 ## 0. Claude / Developer Handoff Summary (Read First)
 
-- **Repository**: `C:\Projects\MPT\source` (clean MIT-compatible C++23 codebase; do NOT copy GPL code from `references/`, do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
+- **Repository**: `C:\Projects\MPT\source` (GPL-3.0-or-later C++23 codebase; code from GPL-3.0-compatible `references/` may be adapted with credit (never NWiiRecomp), do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
 - **Toolchain & Shell**: Windows PowerShell 5.1 (never use `&&`/`||`), MSYS2 UCRT64 Clang (`C:\msys64\ucrt64\bin` MUST be prepended to `$env:Path` before running `cmake`, `ctest`, `clang++`, `mpt-build`, or `MetroidPrimeTrilogy.exe`).
 - **Build & Verify Commands**:
   - Debug/Release unit tests (`76 passed, 0 failed`):

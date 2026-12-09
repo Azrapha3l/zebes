@@ -15,7 +15,7 @@
 
 | Repository | Commit SHA | License | Usage Policy |
 |---|---|---|---|
-| `encounter/aurora` | `f77492f` | MIT | GX/TEV/XF/WPAD reference & permissive design inspiration (Stage 3K: CP/XF register, `LOAD_INDX` and projection/viewport layouts checked against it; no code copied) |
+| `encounter/aurora` | `f77492f` | MIT | Reuse allowed. GX/TEV/XF/WPAD reference (Stage 3K: CP/XF register, `LOAD_INDX` and projection/viewport layouts checked against it; no code copied) |
 | `hedge-dev/XenonRecomp` | `ddd128b` | MIT | Static PPC recompiler design reference |
 | `N64Recomp/N64Recomp` | `598ce20` | MIT | Static recompiler pipeline & TOML patching reference |
 | `encounter/nod` | `ebd80ca` | MIT / Apache-2.0 | RVZ/WIA/Wii disc specification reference |
@@ -23,8 +23,8 @@
 | `aldelaro5/ghidra-gekko-broadway-lang` | `48228fb` | Apache-2.0 / GPL | Broadway 750CL & Paired-Singles ISA reference |
 | `gminustwo/primerecomp` | `c17c8c6` | MIT | Build/runtime layout reference |
 | `Azrapha3l/trirod` (`C:\Projects\EoW\EoW-Recomp`) | Local | MIT | F1 menu UX, `LOG_FIRST`, GPU UUID, `VkPipelineCache`, `ShaderPrep` reference |
-| `shiiion/dolphin` (PrimeHack) | `53f53e0` | GPL-2.0-or-later | **Study-only** (camera/control/motion puzzle addresses, launcher cursor location used to calibrate the IR pointer; zero code copied) |
-| `dolphin-emu/dolphin` | `d15875a` | GPL-2.0-or-later | **Study-only** (RVZ & HD texture naming specs; zero code copied) |
-| `ExpansionPak/DolRecomp` | `02e27ac` | GPL-3.0 | **Study-only** (zero code copied) |
-| `OpenGP-dev/OpenGP` | `95417f5` | GPL-3.0 | **Study-only** (zero code copied) |
+| `shiiion/dolphin` (PrimeHack) | `53f53e0` | GPL-2.0-or-later | Reuse allowed (GPL-3.0-or-later project); facts used so far: camera/control/motion puzzle addresses, launcher cursor location for IR pointer calibration |
+| `dolphin-emu/dolphin` | `d15875a` | GPL-2.0-or-later | Reuse allowed (GPL-3.0-or-later project); facts used so far: RVZ & HD texture naming specs, EFB copy behaviour |
+| `ExpansionPak/DolRecomp` | `02e27ac` | GPL-3.0 | Reuse allowed (GPL-3.0-or-later project) |
+| `OpenGP-dev/OpenGP` | `95417f5` | GPL-3.0 | Reuse allowed (GPL-3.0-or-later project) |
 | `BlackLineInteractive/NWiiRecomp` | `595f176` | Modified MIT (Non-Commercial) | **Study-only** (zero code copied) |

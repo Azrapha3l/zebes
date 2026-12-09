@@ -3,7 +3,9 @@
 A standalone native PC recompilation project for the Nintendo Wii release of **Metroid Prime Trilogy** (`R3ME01`), targeting Windows x64 first with a portable architecture designed for Linux and Steam Deck.
 
 > [!IMPORTANT]
-> This repository contains **only** original project code, permissively licensed third-party dependencies, and documentation. It does **not** include copyrighted Nintendo/Retro Studios executables, game assets, disc images, or encryption keys. Users must provide their own legally obtained copy of *Metroid Prime Trilogy*.
+> Licensed under the **GNU General Public License v3.0 or later** (see `LICENSE`).
+>
+> This repository contains **only** project code (including code adapted from GPL-compatible references, credited in `docs/ThirdParty.md`), third-party dependencies, and documentation. It does **not** include copyrighted Nintendo/Retro Studios executables, game assets, disc images, or encryption keys. Users must provide their own legally obtained copy of *Metroid Prime Trilogy*.
 
 ## Project Goals
 
