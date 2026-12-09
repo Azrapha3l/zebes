@@ -1284,6 +1284,65 @@ MPT_TEST(gx_fifo_decodes_vertices_clear_color_and_xfb_snapshot) {
   MPT_CHECK_NEAR(last_snap.vertices[2].color[2], 1.0f, 0.002f);
 }
 
+MPT_TEST(gx_fifo_efb_copy_is_used_only_while_size_and_memory_match) {
+  // Dolphin's texture cache rules: a copy stands in for a texture at its address only while the
+  // texture has the copy's size and texel width and guest memory there is unchanged.
+  mpt::gx::GxFifoProcessor fifo;
+  fifo.set_decode_textures(true);
+  fifo.set_gpu_efb_copies(true);
+  std::vector<std::uint8_t> ram(0x00200000u, 0x11u);
+  fifo.set_memory_reader([&](std::uint32_t addr, std::uint8_t* dst, std::uint32_t size) {
+    if (addr + size > ram.size()) {
+      return false;
+    }
+    std::memcpy(dst, &ram[addr], size);
+    return true;
+  });
+  mpt::gx::GxFrameSnapshot snap{};
+  fifo.set_xfb_copy_callback([&](const mpt::gx::GxFrameSnapshot& s) { snap = s; });
+  auto bp = [&](std::uint32_t v) {
+    fifo.push_write(1u, 0x61u);
+    fifo.push_write(4u, v);
+  };
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x50u);
+  fifo.push_write(4u, (1u << 9) | (1u << 13));
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x70u);
+  fifo.push_write(4u, 1u | (4u << 1) | (1u << 13) | (5u << 14));
+  auto triangle = [&]() {
+    fifo.push_write(1u, 0x90u);
+    fifo.push_write(2u, 3u);
+    for (int i = 0; i < 3; ++i) {
+      fifo.push_write(4u, std::bit_cast<std::uint32_t>(static_cast<float>(i) * 0.25f));
+      fifo.push_write(4u, std::bit_cast<std::uint32_t>(0.5f));
+      fifo.push_write(4u, std::bit_cast<std::uint32_t>(0.0f));
+      fifo.push_write(4u, 0xFFFFFFFFu);
+    }
+  };
+  auto texture_format = [&](std::uint32_t w, std::uint32_t h) -> std::uint32_t {
+    bp(0x28000040u);                                               // TEV stage 0 samples map 0
+    bp(0x88000000u | (w - 1u) | ((h - 1u) << 10) | (6u << 20));   // map 0: RGBA8 w x h
+    bp(0x94000000u | (0x00100000u >> 5));
+    triangle();
+    bp(0x52004001u); // to XFB
+    return snap.textures.empty() ? 0xFFFFFFFFu : snap.textures.back().format;
+  };
+  // RGBA8 copy (format 6) of 64x64, halved to 32x32, at 0x00100000.
+  bp(0x49000000u);
+  bp(0x4A000000u | 63u | (63u << 10));
+  bp(0x4B000000u | (0x00100000u >> 5));
+  bp(0x52000000u | (1u << 9) | (6u << 4));
+  MPT_CHECK_EQ(texture_format(32u, 32u), mpt::gx::kGxFormatGpuEfbCopy);
+  MPT_CHECK_EQ(texture_format(64u, 64u), 6u); // another size: decoded from guest memory
+  MPT_CHECK_EQ(fifo.stats().efb_copy_mismatches, 1u);
+  MPT_CHECK_EQ(texture_format(32u, 32u), mpt::gx::kGxFormatGpuEfbCopy);
+  ram[0x00100000u + 100u] = 0x22u; // the game loads something else there
+  MPT_CHECK_EQ(texture_format(32u, 32u), 6u);
+  MPT_CHECK_EQ(fifo.stats().efb_copies_invalidated, 1u);
+  MPT_CHECK_EQ(texture_format(32u, 32u), 6u); // stays dropped
+}
+
 MPT_TEST(gx_fifo_gpu_efb_copy_mode_keeps_batches_and_records_copies) {
   mpt::gx::GxFifoProcessor fifo;
   fifo.set_decode_textures(true);

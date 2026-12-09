@@ -24,7 +24,7 @@
 | `gminustwo/primerecomp` | `c17c8c6` | MIT | Build/runtime layout reference |
 | `Azrapha3l/trirod` (`C:\Projects\EoW\EoW-Recomp`) | Local | MIT | F1 menu UX, `LOG_FIRST`, GPU UUID, `VkPipelineCache`, `ShaderPrep` reference |
 | `shiiion/dolphin` (PrimeHack) | `53f53e0` | GPL-2.0-or-later | Reuse allowed (GPL-3.0-or-later project); facts used so far: camera/control/motion puzzle addresses, launcher cursor location for IR pointer calibration |
-| `dolphin-emu/dolphin` | `d15875a` | GPL-2.0-or-later | Reuse allowed (GPL-3.0-or-later project); facts used so far: RVZ & HD texture naming specs, EFB copy behaviour |
+| `dolphin-emu/dolphin` | `d15875a` | GPL-2.0-or-later | Reuse allowed (GPL-3.0-or-later project); facts used so far: RVZ & HD texture naming specs, EFB copy behaviour; Stage 3T: EFB-copy reuse rules from `VideoCommon/TextureCacheBase.cpp` (size/format match, memory hash at copy time, overlap invalidation) reimplemented in `gx_fifo.cpp` |
 | `ExpansionPak/DolRecomp` | `02e27ac` | GPL-3.0 | Reuse allowed (GPL-3.0-or-later project) |
 | `OpenGP-dev/OpenGP` | `95417f5` | GPL-3.0 | Reuse allowed (GPL-3.0-or-later project) |
 | `BlackLineInteractive/NWiiRecomp` | `595f176` | Modified MIT (Non-Commercial) | **Study-only** (zero code copied) |

@@ -159,6 +159,8 @@ struct GxFifoStats {
   std::uint64_t texture_cache_hits = 0; // decodes avoided by the cross-frame cache
   std::uint64_t tlut_loads = 0;
   std::uint64_t efb_copies_rendered = 0;
+  std::uint64_t efb_copies_invalidated = 0; // copies dropped: memory rewritten or overlapped by a newer copy
+  std::uint64_t efb_copy_mismatches = 0;    // lookups of a copy address with another size/format (use RAM)
   std::uint64_t efb_rect_clears = 0; // clearing EFB copies applied as a rectangle draw
   std::uint64_t pe_finishes = 0;
   std::uint64_t pe_tokens = 0;
@@ -260,8 +262,18 @@ private:
   bool m_gpu_efb_copies = false;
   std::vector<GxEfbCopy> m_pending_efb_copies;
   std::uint32_t m_present_first_batch = 0;
-  // GPU EFB copies made so far: destination address -> copied texture size.
-  std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> m_gpu_copy_dims;
+  // EFB copies made so far (GPU and host), by destination address. As in Dolphin's texture cache
+  // (TextureCacheBase, GPL-2.0-or-later), a copy stands in for a texture at its address only
+  // while the texture has the copy's size and bits per texel and guest memory over the copy's
+  // range still hashes as it did when the copy was made; a newer copy over the range drops it.
+  struct CopyEntry {
+    std::uint32_t width = 0, height = 0, bpp = 0, size = 0;
+    std::uint64_t hash = 0;
+  };
+  std::map<std::uint32_t, CopyEntry> m_gpu_copy_dims;
+  std::uint64_t hash_guest_range(std::uint32_t addr, std::uint32_t size);
+  void record_copy(std::uint32_t dest, std::uint32_t width, std::uint32_t height, std::uint32_t copy_cmd);
+  bool copy_usable(std::uint32_t addr, std::uint32_t image0);
   std::vector<GxTexture> m_pending_textures;
   // Last decoded commands (logged once when an unknown opcode shows the stream lost sync).
   struct CmdTrace {

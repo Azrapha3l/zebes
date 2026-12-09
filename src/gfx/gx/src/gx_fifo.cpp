@@ -721,6 +721,112 @@ std::int32_t GxFifoProcessor::capture_tev() {
   return static_cast<std::int32_t>(m_pending_tev.size() - 1u);
 }
 
+namespace {
+
+// Bits per texel of an EFB copy's destination format (copy command bits 4-6 and 3).
+std::uint32_t copy_format_bpp(std::uint32_t copy_cmd) noexcept {
+  const std::uint32_t fmt = ((copy_cmd >> 4) & 7u) | (((copy_cmd >> 3) & 1u) << 3);
+  switch (fmt) {
+  case 0u: return 4u;                                        // R4 / I4 / Z4
+  case 3u: case 4u: case 5u: case 11u: case 12u: return 16u; // RA8, RGB565, RGB5A3, RG8, GB8
+  case 6u: return 32u;                                       // RGBA8 / Z24X8
+  default: return 8u;                                        // R8, RA4, A8, G8, B8
+  }
+}
+
+// Bits per texel of a texture format (0 for CMPR, which an EFB copy never matches).
+std::uint32_t texture_format_bpp(std::uint32_t fmt) noexcept {
+  switch (fmt) {
+  case 0u: case 8u: return 4u;
+  case 1u: case 2u: case 9u: return 8u;
+  case 3u: case 4u: case 5u: case 10u: return 16u;
+  case 6u: return 32u;
+  default: return 0u;
+  }
+}
+
+std::uint32_t bpp_size(std::uint32_t bpp, std::uint32_t w, std::uint32_t h) noexcept {
+  const std::uint32_t fmt = bpp == 4u ? 0u : (bpp == 8u ? 1u : (bpp == 16u ? 3u : 6u));
+  return gx_texture_size(fmt, w, h);
+}
+
+} // namespace
+
+std::uint64_t GxFifoProcessor::hash_guest_range(std::uint32_t addr, std::uint32_t size) {
+  // Sampled like Dolphin's safe texture cache: small ranges whole, large ones at 128 points.
+  constexpr std::uint32_t kChunk = 32u, kSamples = 128u;
+  std::array<std::uint8_t, kChunk> buf{};
+  std::uint64_t h = 0x9E3779B97F4A7C15ull ^ size;
+  if (!m_mem_read || size == 0u) {
+    return h;
+  }
+  if (size <= kChunk * kSamples) {
+    m_raw_scratch.resize(size);
+    return m_mem_read(addr, m_raw_scratch.data(), size) ? gx_hash_bytes(m_raw_scratch.data(), size, h) : h;
+  }
+  const std::uint32_t step = (size - kChunk) / (kSamples - 1u);
+  for (std::uint32_t i = 0; i < kSamples; ++i) {
+    if (m_mem_read(addr + i * step, buf.data(), kChunk)) {
+      h = gx_hash_bytes(buf.data(), kChunk, h * 397u);
+    }
+  }
+  return h;
+}
+
+void GxFifoProcessor::record_copy(std::uint32_t dest, std::uint32_t width, std::uint32_t height,
+                                  std::uint32_t copy_cmd) {
+  CopyEntry e{};
+  e.width = width;
+  e.height = height;
+  e.bpp = copy_format_bpp(copy_cmd);
+  e.size = bpp_size(e.bpp, width, height);
+  // A newer copy over any part of an older one's range makes the older one stale.
+  for (auto it = m_gpu_copy_dims.begin(); it != m_gpu_copy_dims.end();) {
+    if (it->first != dest && it->first < dest + e.size && dest < it->first + it->second.size) {
+      m_efb_copies.erase(it->first);
+      it = m_gpu_copy_dims.erase(it);
+      ++m_stats.efb_copies_invalidated;
+    } else {
+      ++it;
+    }
+  }
+  e.hash = hash_guest_range(dest, e.size);
+  m_gpu_copy_dims[dest] = e;
+  // Draws after the copy look the address up again (address 0 is never looked up).
+  for (TexKey& k : m_tex_keys) {
+    if (k.addr >= dest && k.addr < dest + e.size) {
+      k.addr = 0u;
+    }
+  }
+}
+
+bool GxFifoProcessor::copy_usable(std::uint32_t addr, std::uint32_t image0) {
+  const auto it = m_gpu_copy_dims.find(addr);
+  if (it == m_gpu_copy_dims.end()) {
+    return false;
+  }
+  const CopyEntry& e = it->second;
+  if (hash_guest_range(addr, e.size) != e.hash) {
+    // The game wrote something else (a loaded texture, reused heap) over the copy.
+    MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Info, "gx_efb_copy_stale", addr,
+                  "EFB copy at 0x{:08X} ({}x{}) dropped: guest memory was rewritten", addr, e.width, e.height);
+    m_efb_copies.erase(addr);
+    m_gpu_copy_dims.erase(it);
+    ++m_stats.efb_copies_invalidated;
+    return false;
+  }
+  const std::uint32_t width = (image0 & 0x3FFu) + 1u;
+  const std::uint32_t height = ((image0 >> 10) & 0x3FFu) + 1u;
+  if (width != e.width || height != e.height || texture_format_bpp((image0 >> 20) & 0xFu) != e.bpp) {
+    MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Info, "gx_efb_copy_mismatch", addr ^ image0,
+                  "EFB copy at 0x{:08X} ({}x{}, {} bpp) read as {}x{} format {}: using guest memory", addr, e.width,
+                  e.height, e.bpp, width, height, (image0 >> 20) & 0xFu);
+    ++m_stats.efb_copy_mismatches;
+    return false;
+  }
+  return true;
+}
+
 std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wrap_s, std::uint8_t& wrap_t) {
   const std::uint32_t n = map & 7u;
   const std::uint32_t image0 = m_bp_regs[n < 4u ? 0x88u + n : 0xA8u + n - 4u];
@@ -734,38 +840,31 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
     return -1;
   }
   const std::uint32_t format = (image0 >> 20) & 0xFu;
-  if (const auto gpu = m_gpu_copy_dims.find(addr); m_gpu_efb_copies && gpu != m_gpu_copy_dims.end()) {
-    for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
-      if (m_tex_keys[i].addr == addr && m_tex_keys[i].tlut_gen == 0xFFFFFFFEu) {
-        return static_cast<std::int32_t>(i);
-      }
+  const bool paletted = format == 8u || format == 9u || format == 10u;
+  const std::uint32_t gen = paletted ? m_tlut_gen : 0u;
+  // Already referenced this frame (as a copy or decoded): no second copy check.
+  for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
+    const TexKey& k = m_tex_keys[i];
+    if (k.addr == addr && k.image0 == image0 &&
+        (k.tlut_gen >= 0xFFFFFFFEu || (k.tlut == (paletted ? tlut : 0u) && k.tlut_gen == gen))) {
+      return static_cast<std::int32_t>(i);
     }
+  }
+  const bool use_copy = !m_gpu_copy_dims.empty() && copy_usable(addr, image0);
+  if (const auto gpu = m_gpu_copy_dims.find(addr); use_copy && m_gpu_efb_copies && gpu != m_gpu_copy_dims.end()) {
     GxTexture ref{};
-    ref.width = gpu->second.first;
-    ref.height = gpu->second.second;
+    ref.width = gpu->second.width;
+    ref.height = gpu->second.height;
     ref.format = kGxFormatGpuEfbCopy;
     ref.address = addr;
     m_pending_textures.push_back(std::move(ref));
     m_tex_keys.push_back({addr, image0, 0u, 0xFFFFFFFEu});
     return static_cast<std::int32_t>(m_pending_textures.size() - 1u);
   }
-  if (const auto copy = m_efb_copies.find(addr); copy != m_efb_copies.end()) {
-    for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
-      if (m_tex_keys[i].addr == addr && m_tex_keys[i].tlut_gen == 0xFFFFFFFFu) {
-        return static_cast<std::int32_t>(i);
-      }
-    }
+  if (const auto copy = m_efb_copies.find(addr); use_copy && copy != m_efb_copies.end()) {
     m_pending_textures.push_back(copy->second);
     m_tex_keys.push_back({addr, image0, 0u, 0xFFFFFFFFu});
     return static_cast<std::int32_t>(m_pending_textures.size() - 1u);
-  }
-  const bool paletted = format == 8u || format == 9u || format == 10u;
-  const std::uint32_t gen = paletted ? m_tlut_gen : 0u;
-  for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
-    const TexKey& k = m_tex_keys[i];
-    if (k.addr == addr && k.image0 == image0 && k.tlut == (paletted ? tlut : 0u) && k.tlut_gen == gen) {
-      return static_cast<std::int32_t>(i);
-    }
   }
   const std::uint32_t width = (image0 & 0x3FFu) + 1u;
   const std::uint32_t height = ((image0 >> 10) & 0x3FFu) + 1u;
@@ -870,6 +969,7 @@ void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
   }
   tex.hash = gx_hash_bytes(pixels->data(), pixels->size(), 0xEFB0000000000000ull ^ dest);
   tex.pixels = std::move(pixels);
+  record_copy(dest, tex.width, tex.height, copy_cmd);
   m_efb_copies[dest] = std::move(tex);
   ++m_stats.efb_copies_rendered;
 }
@@ -999,8 +1099,8 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
           c.clear = clear;
           c.clear_color = m_clear_color;
           c.dest = dest;
-          m_gpu_copy_dims[dest] = {c.half ? std::max(c.width / 2u, 1u) : c.width,
-                                   c.half ? std::max(c.height / 2u, 1u) : c.height};
+          record_copy(dest, c.half ? std::max(c.width / 2u, 1u) : c.width,
+                      c.half ? std::max(c.height / 2u, 1u) : c.height, val);
           // References to `dest` resolve to the GPU image at draw time, so draws after this copy
           // sample the new contents through the same texture entry.
           m_pending_efb_copies.push_back(c);
