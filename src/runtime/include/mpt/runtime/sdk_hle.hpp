@@ -5,6 +5,7 @@
 #include "mpt/runtime/os_hle.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,6 +45,7 @@ public:
     bool connected = false;
     std::uint32_t samples_delivered = 0;
     std::uint32_t reads = 0;
+    std::uint32_t extension_deliveries = 0; // Nunchuk attach callbacks delivered
   };
   static WpadEmulationStats wpad_stats() noexcept;
   static void reset_wpad_emulation() noexcept;
@@ -64,9 +66,22 @@ public:
     std::uint32_t save_start = 0;  // reset save region (OSSetSaveRegion), kept across the reboot
     std::uint32_t save_end = 0;
     std::vector<std::uint8_t> save_region;
+    std::uint32_t boot_offset = 0xFFFFFFFFu; // first boot argument (-1: boot the DOL named by argv[0])
+    std::uint32_t restart_code = 0;          // OSExecParams.restartCode
+    std::uint32_t args_use_default = 0;      // OSExecParams.argsUseDefault
   };
   static const ExecRequest& exec_request() noexcept;
   static void reset_exec_request() noexcept;
+  // The hand-off survives the reboot (a new process) in a small file next to the game data.
+  static bool save_exec_request(const ExecRequest& req, const std::filesystem::path& path, std::string* error_out);
+  static bool load_exec_request(const std::filesystem::path& path, ExecRequest& out, std::string* error_out);
+  // Game module id of an exec'd DOL ("rs5mp1_p.dol" -> "mp1"); empty if it is not one of the trilogy's.
+  static std::string module_for_dol(std::string_view dol_name);
+  // Leaves what the SDK's OSExec boot leaves for the next DOL: the save region restored, the packed
+  // argument block and OSExecParams below the MEM1 arena top, and __OSExecParams [0x800030F0] set.
+  // Lowers arena hi ([0x80000034], [0x80003110]) below them. Returns the OSExecParams address.
+  static std::uint32_t install_exec_params(mpt::mem::GuestMemory& mem, const ExecRequest& req);
+  static constexpr std::uint32_t kExecArgsBytes = 0x2000u;
 
   // Virtual IOS descriptor table for /dev/fs, /dev/es, /dev/di, /dev/stm/*, /dev/usb/*
   std::int32_t ios_open(std::string_view path);

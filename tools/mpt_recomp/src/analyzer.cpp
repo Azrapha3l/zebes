@@ -319,6 +319,10 @@ void analyze_core(AnalysisResult& res,
           }
         }
         hi_valid[insn.ra] = false;
+      } else if (insn.op == PpcOp::B && !insn.lk) {
+        // A branch inside the function (e.g. to a loop's condition) keeps the halves loaded before
+        // it: `lis r31, hi` ahead of a loop whose body does `addi rX, r31, lo`. Candidates still
+        // need an entry boundary before them, so a stale half cannot invent a function.
       } else if (is_unconditional_terminator(insn)) {
         hi_valid.fill(false);
       } else {
@@ -385,6 +389,49 @@ void analyze_core(AnalysisResult& res,
                                              : (addr + static_cast<std::uint32_t>(insn.li));
         if (func_starts.contains(target) && func_starts.insert(addr).second) {
           any_added = true;
+        }
+      }
+    }
+
+    // Pass 2d: Branches that leave their function. Every `b`/`bc` (no link) target outside the
+    // branching function's span is a tail call, so it must be a function entry: otherwise it is
+    // emitted as a dispatcher call to an address nothing registers (e.g. the second of two adjacent
+    // one-instruction `b` stubs, swallowed by the first stub's function, reached by a `beq`).
+    for (const auto& sec : res.text_sections) {
+      const std::uint32_t sec_end = sec.base_addr + sec.size;
+      std::vector<std::uint32_t> sec_starts;
+      for (std::uint32_t s : func_starts) {
+        if (s >= sec.base_addr && s < sec_end) {
+          sec_starts.push_back(s);
+        }
+      }
+      for (std::size_t fi = 0; fi < sec_starts.size(); ++fi) {
+        const std::uint32_t start = sec_starts[fi];
+        const std::uint32_t next_start = (fi + 1 < sec_starts.size()) ? sec_starts[fi + 1] : sec_end;
+        for (std::uint32_t addr = start; addr < next_start; addr += 4u) {
+          const auto w = res.read_word(addr);
+          if (!w) {
+            continue;
+          }
+          const PpcInsn insn = decode_ppc(*w);
+          if ((insn.op != PpcOp::Bc && insn.op != PpcOp::B) || insn.lk) {
+            continue;
+          }
+          const std::int32_t disp = insn.op == PpcOp::Bc ? insn.bd : insn.li;
+          const std::uint32_t target =
+              insn.aa ? static_cast<std::uint32_t>(disp) : (addr + static_cast<std::uint32_t>(disp));
+          if (!res.is_in_text(target) || (target >= start && target < next_start) ||
+              func_starts.contains(target) || switch_entries.contains(target)) {
+            continue;
+          }
+          // Only targets inside another function's body; gaps between functions are left to 2c.
+          const auto owner = std::upper_bound(sec_starts.begin(), sec_starts.end(), target);
+          if (owner == sec_starts.begin()) {
+            continue;
+          }
+          if (func_starts.insert(target).second) {
+            any_added = true;
+          }
         }
       }
     }

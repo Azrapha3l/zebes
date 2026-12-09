@@ -7,6 +7,8 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 
 namespace mpt::rt {
 namespace {
@@ -179,6 +181,109 @@ std::string WiiHardwareMmio::title_data_dir() const {
 
 // The directories a console's NAND has before the game runs: the system areas and the installed
 // title's data directory (created by the system when the title is first launched).
+std::filesystem::path WiiHardwareMmio::nand_host_path(const std::filesystem::path& root, const std::string& nand_path) {
+  std::filesystem::path out = root;
+  std::string comp;
+  const auto flush = [&]() {
+    if (!comp.empty() && comp != "." && comp != "..") {
+      out /= comp;
+    }
+    comp.clear();
+  };
+  for (const char ch : nand_path) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (ch == '/') {
+      flush();
+    } else if (c < 0x20u || c >= 0x7Fu || std::strchr("<>:\"\\|?*%", ch) != nullptr) {
+      char esc[4];
+      std::snprintf(esc, sizeof(esc), "%%%02X", c);
+      comp += esc;
+    } else {
+      comp.push_back(ch);
+    }
+  }
+  flush();
+  return out;
+}
+
+std::size_t WiiHardwareMmio::set_nand_root(const std::filesystem::path& root) {
+  m_nand_root = root;
+  std::error_code ec;
+  std::filesystem::create_directories(root, ec);
+  // IOS empties /tmp at every boot; it is scratch space, not saved data.
+  std::filesystem::remove_all(root / "tmp", ec);
+  std::erase_if(m_nand, [](const auto& kv) { return kv.first.rfind("/tmp/", 0) == 0; });
+  std::size_t loaded = 0;
+  for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
+       !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    // Back to the NAND path: components joined with '/', %XX escapes undone.
+    std::string nand;
+    for (const auto& part : std::filesystem::relative(it->path(), root, ec)) {
+      const std::string raw = part.string();
+      nand.push_back('/');
+      for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2u < raw.size()) {
+          nand.push_back(static_cast<char>(std::strtoul(raw.substr(i + 1u, 2u).c_str(), nullptr, 16)));
+          i += 2u;
+        } else {
+          nand.push_back(raw[i]);
+        }
+      }
+    }
+    if (nand.empty() || nand.ends_with(".tmp")) {
+      continue;
+    }
+    if (it->is_directory(ec)) {
+      m_nand_dirs.insert(nand);
+    } else if (it->is_regular_file(ec)) {
+      std::ifstream f(it->path(), std::ios::binary);
+      m_nand[nand] = std::vector<std::uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      ++loaded;
+    }
+  }
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS, "NAND: '{}' ({} files on disk)", root.string(), loaded);
+  return loaded;
+}
+
+void WiiHardwareMmio::nand_sync_file(const std::string& path) {
+  const auto it = m_nand.find(path);
+  if (m_nand_root.empty() || it == m_nand.end()) {
+    return;
+  }
+  const auto host = nand_host_path(m_nand_root, path);
+  std::error_code ec;
+  std::filesystem::create_directories(host.parent_path(), ec);
+  auto tmp = host;
+  tmp += ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(it->second.data()), static_cast<std::streamsize>(it->second.size()));
+    if (!f) {
+      MPT_LOG_WARN(mpt::diag::LogCategory::OS, "NAND: cannot write '{}'", host.string());
+      return;
+    }
+  }
+  std::filesystem::rename(tmp, host, ec);
+  if (ec) {
+    std::filesystem::remove(host, ec);
+    std::filesystem::rename(tmp, host, ec);
+  }
+}
+
+void WiiHardwareMmio::nand_sync_dir(const std::string& path) {
+  if (!m_nand_root.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(nand_host_path(m_nand_root, path), ec);
+  }
+}
+
+void WiiHardwareMmio::nand_sync_remove(const std::string& path) {
+  if (!m_nand_root.empty() && path != "/") {
+    std::error_code ec;
+    std::filesystem::remove_all(nand_host_path(m_nand_root, path), ec);
+  }
+}
+
 void WiiHardwareMmio::seed_nand_dirs() {
   const std::string data = title_data_dir();
   for (const std::string& d : {std::string("/"), std::string("/tmp"), std::string("/shared2"), std::string("/shared2/sys"),
@@ -591,6 +696,9 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     break;
   }
   case 2u: { // IOS_CLOSE
+    if (const auto cit = m_ios_fds.find(fd); cit != m_ios_fds.end() && cit->second.dirty) {
+      nand_sync_file(cit->second.path);
+    }
     m_ios_fds.erase(fd);
     result = 0;
     MPT_LOG_DEBUG(mpt::diag::LogCategory::OS, "IPC CLOSE fd={}", fd);
@@ -627,6 +735,7 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
       m_mem->read_bytes(arg0 | 0x80000000u, vf.data.data() + vf.pos, arg1);
       vf.pos += arg1;
       m_nand[vf.path] = vf.data;
+      vf.dirty = true;
       ++m_nand_writes;
     }
     result = static_cast<std::int32_t>(arg1);
@@ -817,8 +926,10 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
           result = -106; // parent directory missing
         } else if (arg0 == 0x3u) {
           m_nand_dirs.insert(p);
+          nand_sync_dir(p);
         } else {
           m_nand[p] = {};
+          nand_sync_file(p);
         }
         MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS {} '{}' -> {}", arg0 == 0x3u ? "CreateDir" : "CreateFile", p,
                      result);
@@ -847,10 +958,12 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
       } else if (arg0 == 0x7u) { // Delete: char path[64]
         const std::string p = path_at(0u);
         if (m_nand.erase(p) != 0u) {
+          nand_sync_remove(p);
           result = 0;
         } else if (p != "/" && m_nand_dirs.erase(p) != 0u) {
           std::erase_if(m_nand, [&](const auto& kv) { return nand_under(kv.first, p); });
           std::erase_if(m_nand_dirs, [&](const std::string& d) { return nand_under(d, p); });
+          nand_sync_remove(p);
           result = 0;
         } else {
           result = -106;
@@ -866,6 +979,8 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
           std::vector<std::uint8_t> data = std::move(src->second);
           m_nand.erase(src);
           m_nand[to] = std::move(data);
+          nand_sync_remove(from);
+          nand_sync_file(to);
         }
         MPT_LOG_INFO(mpt::diag::LogCategory::OS, "ISFS Rename '{}' -> '{}' -> {}", from, to, result);
       }

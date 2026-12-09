@@ -899,7 +899,12 @@ int main(int argc, char** argv) {
 
   for (int i = 2; i < argc; ++i) {
     if (std::strcmp(argv[i], "--data") == 0 && i + 1 < argc) {
-      data_dir = argv[++i];
+      // Absolute: child tools (compiler, linker) resolve paths from their own working directory.
+      std::error_code abs_ec;
+      data_dir = std::filesystem::absolute(argv[++i], abs_ec);
+      if (abs_ec) {
+        data_dir = argv[i];
+      }
     } else if (std::strcmp(argv[i], "--source") == 0 && i + 1 < argc) {
       source_path = argv[++i];
     } else if (std::strcmp(argv[i], "--target") == 0 && i + 1 < argc) {

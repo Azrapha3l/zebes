@@ -179,8 +179,10 @@ bool AxDspHle::run_command_list(mpt::mem::GuestMemory& mem, std::uint32_t addr) 
     }
   }
   if (format < 0) {
-    MPT_LOG_WARN(mpt::diag::LogCategory::Audio, "AX: unrecognized command list at 0x{:08X} (first word 0x{:04X})",
-                 va, mem.read_u16(va));
+    MPT_LOG_FIRST(mpt::diag::LogCategory::Audio, mpt::diag::LogLevel::Warn, "ax_unknown_list", va,
+                  "AX: unrecognized command list at 0x{:08X} (words {:04X} {:04X} {:04X} {:04X} {:04X} {:04X})", va,
+                  mem.read_u16(va), mem.read_u16(va + 2u), mem.read_u16(va + 4u), mem.read_u16(va + 6u),
+                  mem.read_u16(va + 8u), mem.read_u16(va + 10u));
     return false;
   }
   if (format != m_format) {

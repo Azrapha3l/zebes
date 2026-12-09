@@ -2475,3 +2475,129 @@ MPT_TEST(wii_mmio_gather_pipe_stores_bursts_and_skips_gp_when_unlinked) {
   MPT_CHECK_EQ(mmio.wgp_unlinked_bytes(), 32u);
   MPT_CHECK_EQ(mem.read_u32(0x80200020u), 0x98000000u);
 }
+
+MPT_TEST(sdk_hle_exec_handoff_round_trip_and_params_layout) {
+  mpt::rt::SdkHleManager::ExecRequest req;
+  req.requested = true;
+  req.dol_name = "rs5mp1_p.dol";
+  req.argv = {"2938000", "x"};
+  req.restart_code = 0x12345678u;
+  req.save_start = 0x81173820u;
+  req.save_end = 0x81173840u;
+  req.save_region.assign(0x20u, 0u);
+  req.save_region[0] = 0xABu;
+  req.save_region[0x1F] = 0xCDu;
+  const auto path = std::filesystem::temp_directory_path() / "mpt_test_exec_handoff.bin";
+  std::string err;
+  MPT_CHECK(mpt::rt::SdkHleManager::save_exec_request(req, path, &err));
+  mpt::rt::SdkHleManager::ExecRequest back;
+  MPT_CHECK(mpt::rt::SdkHleManager::load_exec_request(path, back, &err));
+  std::filesystem::remove(path);
+  MPT_CHECK(back.requested);
+  MPT_CHECK(back.dol_name == "rs5mp1_p.dol");
+  MPT_CHECK_EQ(back.argv.size(), 2u);
+  MPT_CHECK(back.argv[0] == "2938000");
+  MPT_CHECK_EQ(back.restart_code, 0x12345678u);
+  MPT_CHECK_EQ(back.save_region.size(), 0x20u);
+  MPT_CHECK(mpt::rt::SdkHleManager::module_for_dol(back.dol_name) == "mp1");
+  MPT_CHECK(mpt::rt::SdkHleManager::module_for_dol("opening.bnr").empty());
+
+  mpt::mem::GuestMemory mem;
+  mem.write_u32(0x80000034u, 0x817E0000u); // arena hi
+  const std::uint32_t params = mpt::rt::SdkHleManager::install_exec_params(mem, back);
+  MPT_CHECK_EQ(mem.read_u32(0x800030F0u), params);
+  MPT_CHECK_EQ(mem.read_u32(0x80000034u), params); // arena hi lowered below the hand-off
+  MPT_CHECK(params < 0x817E0000u);
+  MPT_CHECK_EQ(mem.read_u32(params + 0x00u), 1u);
+  MPT_CHECK_EQ(mem.read_u32(params + 0x04u), 0x12345678u);
+  MPT_CHECK_EQ(mem.read_u32(params + 0x0Cu), 0x81173820u);
+  MPT_CHECK_EQ(mem.read_u32(params + 0x10u), 0x81173840u);
+  MPT_CHECK_EQ(mem.read_u8(0x81173820u), 0xABu);
+  MPT_CHECK_EQ(mem.read_u8(0x8117383Fu), 0xCDu);
+  // Packed arguments: block+8 -> {argc, offsets..., 0}, offsets relative to the block.
+  const std::uint32_t args = mem.read_u32(params + 0x18u);
+  const std::uint32_t table = args + mem.read_u32(args + 8u);
+  MPT_CHECK_EQ(mem.read_u32(table), 2u);
+  MPT_CHECK(mpt::rt::WiiOsRuntime::read_guest_cstr(mem, args + mem.read_u32(table + 4u), 32) == "2938000");
+  MPT_CHECK(mpt::rt::WiiOsRuntime::read_guest_cstr(mem, args + mem.read_u32(table + 8u), 32) == "x");
+  MPT_CHECK_EQ(mem.read_u32(table + 12u), 0u);
+  MPT_CHECK_EQ((table + 4u + 4u * 3u) % 8u, 0u); // the offsets end 8-byte aligned below the strings
+}
+
+MPT_TEST(wii_mmio_nand_persists_to_host_directory) {
+  const auto root = std::filesystem::temp_directory_path() / "mpt_test_nand";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  MPT_CHECK(mpt::rt::WiiHardwareMmio::nand_host_path(root, "/title/0001/a:b") == root / "title" / "0001" / "a%3Ab");
+  MPT_CHECK(mpt::rt::WiiHardwareMmio::nand_host_path(root, "/../x") == root / "x");
+  {
+    std::filesystem::create_directories(root / "title" / "00010000" / "52334d45" / "data", ec);
+    std::ofstream f(root / "title" / "00010000" / "52334d45" / "data" / "save%3A1.bin", std::ios::binary);
+    f << "SAVE";
+    std::filesystem::create_directories(root / "tmp", ec);
+    std::ofstream t(root / "tmp" / "scratch.bin", std::ios::binary);
+    t << "TMP";
+  }
+  mpt::mem::GuestMemory mem;
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.attach(mem);
+  MPT_CHECK_EQ(mmio.set_nand_root(root), 1u);
+  const auto* loaded = mmio.nand_file("/title/00010000/52334d45/data/save:1.bin");
+  MPT_CHECK(loaded != nullptr && loaded->size() == 4u);
+  MPT_CHECK(mmio.nand_dir_exists("/title/00010000/52334d45/data"));
+  MPT_CHECK(mmio.nand_file("/tmp/scratch.bin") == nullptr); // /tmp is emptied at boot
+  MPT_CHECK(!std::filesystem::exists(root / "tmp" / "scratch.bin"));
+
+  // Write through IPC: open, write, close -> on disk.
+  const std::uint32_t req_va = 0x933E0020u, req_phys = 0x133E0020u;
+  const std::uint32_t path_va = 0x933E0100u, path_phys = 0x133E0100u;
+  const std::uint32_t buf_va = 0x933E1000u, buf_phys = 0x133E1000u;
+  const char p[] = "/title/00010000/52334d45/data/save:1.bin";
+  mem.write_bytes(path_va, p, sizeof(p));
+  mem.write_u32(req_va + 0u, 1u); // IOS_OPEN
+  mem.write_u32(req_va + 12u, path_phys);
+  mem.write_u32(0xCD000000u, req_phys);
+  mem.write_u32(0xCD000004u, 0x31u);
+  const std::uint32_t fd = mem.read_u32(req_va + 4u);
+  MPT_CHECK(fd >= 1u);
+  mem.write_bytes(buf_va, "NEWDATA!", 8u);
+  mem.write_u32(req_va + 0u, 4u); // IOS_WRITE
+  mem.write_u32(req_va + 8u, fd);
+  mem.write_u32(req_va + 12u, buf_phys);
+  mem.write_u32(req_va + 16u, 8u);
+  mem.write_u32(0xCD000004u, 0x37u);
+  mem.write_u32(req_va + 0u, 2u); // IOS_CLOSE
+  mem.write_u32(req_va + 8u, fd);
+  mem.write_u32(0xCD000004u, 0x37u);
+  {
+    std::ifstream f(root / "title" / "00010000" / "52334d45" / "data" / "save%3A1.bin", std::ios::binary);
+    const std::string on_disk((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    MPT_CHECK(on_disk == "NEWDATA!");
+  }
+  std::filesystem::remove_all(root, ec);
+}
+
+MPT_TEST(recomp_branch_into_another_function_body_becomes_entry) {
+  // 0x80003100: bl 0x80003114 ; cmpwi r0, 2 ; beq 0x80003118 ; blr ; blr
+  // 0x80003114: b 0x80003120                 (stub 1: a function, it is called)
+  // 0x80003118: b 0x80003120                 (stub 2: inside stub 1's span, reached by the beq)
+  // 0x8000311C: blr
+  // 0x80003120: li r3, 1 ; blr
+  const std::uint32_t words[] = {0x48000015u, 0x2C000002u, 0x41820010u, 0x4E800020u, 0x4E800020u, 0x4800000Cu,
+                                 0x48000008u, 0x4E800020u, 0x38600001u, 0x4E800020u};
+  std::vector<std::uint8_t> dol_bytes(0x100 + sizeof(words), 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, static_cast<std::uint32_t>(sizeof(words)));
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);
+  for (std::size_t i = 0; i < std::size(words); ++i) {
+    mpt::mem::write_be32(dol_bytes.data() + 0x100 + i * 4u, words[i]);
+  }
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  MPT_CHECK(analysis.find_function(0x80003114u) != nullptr);
+  MPT_CHECK(analysis.find_function(0x80003118u) != nullptr);
+  MPT_CHECK(analysis.find_function(0x80003120u) != nullptr);
+}

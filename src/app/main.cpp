@@ -86,6 +86,8 @@ struct CliOptions {
   std::filesystem::path dump_frames_dir; // --dump-frames <dir>: software-rasterized PPMs of XFB copies
   std::uint64_t dump_every = 60;         // --dump-every <n>: dump every n-th XFB copy
   std::uint64_t max_frames = 0;          // --max-frames <n>: end --boot-test after n XFB copies
+  std::filesystem::path exec_handoff;    // --exec-handoff <file>: boot as the DOL an OSExec asked for
+  bool follow_exec = false;              // --follow-exec: --boot-test reboots into an OSExec'd DOL
 };
 
 CliOptions parse_cli(int argc, char** argv) {
@@ -155,6 +157,10 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.rvz_path = argv[++i];
     } else if (std::strcmp(argv[i], "--game") == 0 && i + 1 < argc) {
       opts.game_module = argv[++i];
+    } else if (std::strcmp(argv[i], "--exec-handoff") == 0 && i + 1 < argc) {
+      opts.exec_handoff = argv[++i];
+    } else if (std::strcmp(argv[i], "--follow-exec") == 0) {
+      opts.follow_exec = true;
     }
   }
   return opts;
@@ -193,6 +199,26 @@ std::string game_module_filename(std::string_view mod) {
 #else
   return "libmpt_" + std::string(mod) + ".so";
 #endif
+}
+
+// The console reboot behind OSExec: the hand-off (save region, arguments) is written next to the game
+// data and this executable starts again as the requested game. Every other option carries over.
+std::vector<std::string> exec_relaunch_args(int argc, char** argv, const std::string& module,
+                                            const std::filesystem::path& handoff) {
+  std::vector<std::string> args;
+  args.push_back((mpt::platform::get_executable_dir() / std::filesystem::path(argv[0]).filename()).string());
+  for (int i = 1; i < argc; ++i) {
+    if ((std::strcmp(argv[i], "--game") == 0 || std::strcmp(argv[i], "--exec-handoff") == 0) && i + 1 < argc) {
+      ++i;
+      continue;
+    }
+    args.emplace_back(argv[i]);
+  }
+  args.emplace_back("--game");
+  args.push_back(module);
+  args.emplace_back("--exec-handoff");
+  args.push_back(handoff.string());
+  return args;
 }
 
 } // namespace
@@ -237,6 +263,26 @@ int main(int argc, char** argv) {
                "Metroid Prime Trilogy Native Runtime {} (gamebuild={}, gamelib={}) starting...",
                MPT_VERSION, MPT_GAMEBUILD_ID, MPT_GAMELIB_ID);
 
+  // Booted by an OSExec hand-off: the game to run comes from the request.
+  std::string game_module = cli.game_module;
+  mpt::rt::SdkHleManager::ExecRequest exec_handoff;
+  bool have_exec_handoff = false;
+  if (!cli.exec_handoff.empty()) {
+    std::string herr;
+    if (mpt::rt::SdkHleManager::load_exec_request(cli.exec_handoff, exec_handoff, &herr)) {
+      const std::string mod = mpt::rt::SdkHleManager::module_for_dol(exec_handoff.dol_name);
+      if (!mod.empty()) {
+        game_module = mod;
+      }
+      have_exec_handoff = true;
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Rebooting into '{}' (module '{}') from an OSExec hand-off",
+                   exec_handoff.dol_name, game_module);
+    } else {
+      MPT_LOG_ERROR(mpt::diag::LogCategory::OS, "Ignoring the OSExec hand-off: {}", herr);
+    }
+  }
+  const std::filesystem::path exec_handoff_path = data_dir / "cache" / "exec_handoff.bin";
+
   // Initialize guest memory, MMIO, dispatcher, and attempt to load the recompiled game module DLL.
   mpt::mem::GuestMemory mem;
   mpt::rt::RuntimeDispatcher dispatcher;
@@ -249,6 +295,8 @@ int main(int argc, char** argv) {
   mpt::rt::GuestClock guest_clock;
 
   mmio.attach(mem);
+  // The console's NAND (saves, SYSCONF) lives next to the game data and persists across runs.
+  mmio.set_nand_root(data_dir / "nand");
   mmio.set_wgp_callback([&gx_fifo](std::uint32_t size, std::uint32_t value) {
     gx_fifo.push_write(size, value);
   });
@@ -344,7 +392,7 @@ int main(int argc, char** argv) {
   std::uint32_t mem1_arena_lo = 0x80800000u;
   std::uint32_t loaded_dol_entry = 0;
   const std::filesystem::path dol_path =
-      data_dir / "extracted" / dol_filename_for_module(cli.game_module);
+      data_dir / "extracted" / dol_filename_for_module(game_module);
   if (std::filesystem::exists(dol_path)) {
     std::ifstream df(dol_path, std::ios::binary | std::ios::ate);
     if (df.is_open()) {
@@ -363,7 +411,7 @@ int main(int argc, char** argv) {
                      dol_path.filename().string(), loaded_dol_entry, mem1_arena_lo);
         // Static module symbol table shipped next to the RSOs (names of SDK functions they import).
         const std::filesystem::path sel_path =
-            data_dir / "extracted" / "rso" / cli.game_module / "selfile.sel";
+            data_dir / "extracted" / "rso" / game_module / "selfile.sel";
         if (std::filesystem::is_regular_file(sel_path)) {
           std::string sel_err;
           auto symbols = mpt::disc::load_static_module_text_symbols(sel_path, dol, &sel_err);
@@ -447,10 +495,13 @@ int main(int argc, char** argv) {
     }
     mmio.set_disc_backend(disc_header, disc_read);
   }
+  if (have_exec_handoff) {
+    mpt::rt::SdkHleManager::install_exec_params(mem, exec_handoff);
+  }
 
   mpt::app::LoadedGameModule game_mod;
   const std::filesystem::path module_path =
-      data_dir / "extracted" / game_module_filename(cli.game_module);
+      data_dir / "extracted" / game_module_filename(game_module);
   if (std::filesystem::exists(module_path)) {
     std::string mod_err;
     if (!game_mod.load(module_path, dispatcher, MPT_GAMELIB_ID, &mod_err)) {
@@ -628,9 +679,9 @@ int main(int argc, char** argv) {
     }
     {
       const auto ws = mpt::rt::SdkHleManager::wpad_stats();
-      std::printf("Wpad: ConnectCallbacks=%u ConnectDelivered=%u Connected=%d Samples=%u Reads=%u\n",
+      std::printf("Wpad: ConnectCallbacks=%u ConnectDelivered=%u Connected=%d Samples=%u Reads=%u ExtensionDelivered=%u\n",
                   ws.connect_registrations, ws.connect_deliveries, ws.connected ? 1 : 0, ws.samples_delivered,
-                  ws.reads);
+                  ws.reads, ws.extension_deliveries);
     }
     if (cli.profile_hi > cli.profile_lo) {
       std::vector<std::pair<std::uint32_t, std::uint64_t>> prof(dispatcher.profile_counts().begin(),
@@ -693,6 +744,25 @@ int main(int argc, char** argv) {
     }
     mem.set_unmapped_access_hook({});
     game_mod.unload();
+    if (const auto& exec = mpt::rt::SdkHleManager::exec_request(); exec.requested) {
+      std::string herr;
+      const std::string mod = mpt::rt::SdkHleManager::module_for_dol(exec.dol_name);
+      if (!mpt::rt::SdkHleManager::save_exec_request(exec, exec_handoff_path, &herr)) {
+        MPT_LOG_ERROR(mpt::diag::LogCategory::OS, "OSExec hand-off not saved: {}", herr);
+      } else if (cli.follow_exec && !mod.empty()) {
+        mpt::diag::shutdown_logging();
+        std::printf("=== OSExec: rebooting into %s ===\n", exec.dol_name.c_str());
+        std::fflush(stdout);
+        const auto out_line = [](std::string_view line) {
+          std::fwrite(line.data(), 1, line.size(), stdout);
+          std::fputc('\n', stdout);
+        };
+        const auto pr = mpt::platform::run_process(exec_relaunch_args(argc, argv, mod, exec_handoff_path), {},
+                                                   out_line, out_line);
+        std::fflush(stdout);
+        return pr.launched ? pr.exit_code : 1;
+      }
+    }
     mpt::diag::shutdown_logging();
     return 0;
   }
@@ -909,6 +979,9 @@ int main(int argc, char** argv) {
         guest_end_logged = true;
         MPT_LOG_WARN(mpt::diag::LogCategory::OS, "Guest halted: '{}' (calls={})",
                      dispatcher.halt_reason(), dispatcher.total_calls());
+        if (mpt::rt::SdkHleManager::exec_request().requested && !cli.smoke_test) {
+          running = false; // OSExec: reboot into the requested game below
+        }
       }
     }
 
@@ -967,6 +1040,15 @@ int main(int argc, char** argv) {
 
   if (cli.smoke_test && (rendered_frames < cli.smoke_frames || val_errors > 0)) {
     return 1;
+  }
+  if (const auto& exec = mpt::rt::SdkHleManager::exec_request(); exec.requested && !cli.smoke_test) {
+    const std::string mod = mpt::rt::SdkHleManager::module_for_dol(exec.dol_name);
+    std::string herr;
+    if (mod.empty() || !mpt::rt::SdkHleManager::save_exec_request(exec, exec_handoff_path, &herr) ||
+        !mpt::platform::launch_detached_process(exec_relaunch_args(argc, argv, mod, exec_handoff_path), {}, &herr)) {
+      std::fprintf(stderr, "OSExec reboot into '%s' failed: %s\n", exec.dol_name.c_str(), herr.c_str());
+      return 1;
+    }
   }
   return 0;
 }

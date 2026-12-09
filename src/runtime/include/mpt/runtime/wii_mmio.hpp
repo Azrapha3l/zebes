@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <span>
 #include <string>
@@ -84,6 +85,13 @@ public:
     return it != m_nand.end() ? &it->second : nullptr;
   }
   bool nand_dir_exists(const std::string& path) const { return m_nand_dirs.count(path) != 0u; }
+  // Persistent NAND: the guest's files and directories live under `root` (e.g. `<data>/nand`), one
+  // host file per NAND file. Loads what is there (over the seeded system files) and from then on
+  // mirrors every change to disk, so saves survive restarts and OSExec reboots. /tmp is emptied, as
+  // IOS does at boot. Returns files loaded.
+  std::size_t set_nand_root(const std::filesystem::path& root);
+  // Host path of a NAND path under the root (characters Windows forbids are escaped as %XX).
+  static std::filesystem::path nand_host_path(const std::filesystem::path& root, const std::string& nand_path);
   // Title id of the running game (0x00010000 << 32 | disc game id) and its NAND data directory.
   std::uint64_t title_id() const;
   std::string title_data_dir() const;
@@ -97,6 +105,7 @@ private:
     std::string path;
     std::vector<std::uint8_t> data;
     std::uint32_t pos = 0;
+    bool dirty = false;
   };
 
   std::uint32_t compute_word_read(std::uint32_t aligned_addr);
@@ -114,7 +123,11 @@ private:
   std::map<std::string, std::vector<std::uint8_t>> m_nand;
   std::set<std::string> m_nand_dirs;
   std::uint64_t m_nand_writes = 0;
+  std::filesystem::path m_nand_root; // empty: NAND kept in memory only
   void seed_nand_dirs();
+  void nand_sync_file(const std::string& path);
+  void nand_sync_dir(const std::string& path);
+  void nand_sync_remove(const std::string& path);
   std::int32_t m_next_ios_fd = 1;
   std::uint32_t m_pending_irqs = 0;
   WgpWriteCallback m_wgp_cb;

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <mutex>
 #include <cstring>
+#include <fstream>
 #include <iterator>
 
 namespace mpt::rt {
@@ -114,8 +115,11 @@ void os_exec_boot_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
       req.argv[0].find_first_not_of("0123456789") == std::string::npos) {
     req.dol_name = fst_file_at(mem, static_cast<std::uint32_t>(std::stoul(req.argv[0])));
   }
+  req.boot_offset = ctx.gpr[3];
+  req.restart_code = ctx.gpr[4];
   req.save_start = ctx.gpr[5];
   req.save_end = ctx.gpr[6];
+  req.args_use_default = ctx.gpr[7];
   if (req.save_start >= 0x80000000u && req.save_end > req.save_start && req.save_end - req.save_start <= 0x100000u) {
     req.save_region.resize(req.save_end - req.save_start);
     mem.read_bytes(req.save_start, req.save_region.data(), req.save_region.size());
@@ -145,6 +149,11 @@ struct WpadConnState {
   bool connected = false;
   std::uint32_t registrations = 0;
   std::uint32_t deliveries = 0;
+  // Extension (Nunchuk) attach: WPADSetExtensionCallback callbacks, told once the remote is connected.
+  GuestFn original_set_extension_cb = nullptr;
+  std::array<std::uint32_t, 4> extension_cbs{};
+  bool extension_pending = false;
+  std::uint32_t extension_deliveries = 0;
 };
 WpadConnState g_wpad;
 
@@ -299,6 +308,23 @@ void wpad_set_connect_callback_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) 
     ++g_wpad.registrations;
     if (chan == 0u && cb != 0u && !g_wpad.connected) {
       g_wpad.connect_pending = true;
+    }
+  }
+}
+
+// WPADSetExtensionCallback(s32 chan, WPADExtensionCallback cb): the BT stack calls it when an
+// extension is plugged in and identified. Channel 0 always has the Nunchuk, so once the remote is
+// connected the callback is told (chan 0, WPAD_DEV_FREESTYLE) from the deferred-event pump.
+void wpad_set_extension_callback_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const std::uint32_t chan = ctx.gpr[3];
+  const std::uint32_t cb = ctx.gpr[4];
+  if (g_wpad.original_set_extension_cb != nullptr) {
+    g_wpad.original_set_extension_cb(ctx, mem); // stores it in the control block; returns the old cb
+  }
+  if (chan < g_wpad.extension_cbs.size()) {
+    g_wpad.extension_cbs[chan] = cb;
+    if (chan == 0u && cb != 0u && g_wpad.connected) {
+      g_wpad.extension_pending = true;
     }
   }
 }
@@ -533,10 +559,25 @@ void SdkHleManager::deliver_deferred_events(const RuntimeDispatcher& disp,
   if (g_wpad.connect_pending) {
     g_wpad.connect_pending = false;
     g_wpad.connected = true;
+    // What the BT stack's attach handshake leaves in the channel's control block: the device type
+    // (+0x8BC; -1 = nothing connected, 0 = bare Wii Remote). Games that check for the Nunchuk read
+    // it directly (Metroid Prime: "Please connect a Nunchuk") rather than through WPADProbe.
+    wpad_mirror_field(mem, 0u, 0x8BCu, kWpadDevFreestyle);
     if (const std::uint32_t cb = g_wpad.connect_cbs[0]; cb != 0u) {
       ++g_wpad.deliveries;
       MPT_LOG_INFO(mpt::diag::LogCategory::OS, "WPAD: delivering channel 0 connect to callback 0x{:08X}", cb);
       run_callback(cb, 0u, kWpadErrNone);
+    }
+    g_wpad.extension_pending = g_wpad.extension_cbs[0] != 0u;
+    return;
+  }
+
+  if (g_wpad.extension_pending) {
+    g_wpad.extension_pending = false;
+    if (const std::uint32_t cb = g_wpad.extension_cbs[0]; cb != 0u) {
+      ++g_wpad.extension_deliveries;
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS, "WPAD: channel 0 Nunchuk attached -> extension callback 0x{:08X}", cb);
+      run_callback(cb, 0u, kWpadDevFreestyle);
     }
     return;
   }
@@ -575,7 +616,8 @@ void SdkHleManager::set_wpad_forced_buttons(std::uint16_t buttons, bool pulse) n
 
 SdkHleManager::WpadEmulationStats SdkHleManager::wpad_stats() noexcept {
   return {g_wpad.registrations, g_wpad.deliveries, g_wpad.connected,
-          g_wpad_sampling.samples_delivered, g_wpad_reads.load(std::memory_order_relaxed)};
+          g_wpad_sampling.samples_delivered, g_wpad_reads.load(std::memory_order_relaxed),
+          g_wpad.extension_deliveries};
 }
 
 void SdkHleManager::reset_wpad_emulation() noexcept {
@@ -758,6 +800,15 @@ void SdkHleManager::install_static_symbol_overrides(RuntimeDispatcher& disp) {
       m_summary.symbols["WPADSetConnectCallback"] = *set_cb;
       MPT_LOG_INFO(mpt::diag::LogCategory::OS,
                    "  SDK override: WPADSetConnectCallback @ 0x{:08X} (captures connect callbacks)", *set_cb);
+    }
+  }
+  if (const auto set_ext = static_symbol("WPADSetExtensionCallback")) {
+    g_wpad.original_set_extension_cb = disp.resolve(*set_ext);
+    if (g_wpad.original_set_extension_cb != nullptr) {
+      disp.register_hle_override(*set_ext, &wpad_set_extension_callback_hle);
+      m_summary.symbols["WPADSetExtensionCallback"] = *set_ext;
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+                   "  SDK override: WPADSetExtensionCallback @ 0x{:08X} (Nunchuk attach on connect)", *set_ext);
     }
   }
   if (const auto probe = static_symbol("WPADProbe")) {
@@ -1081,6 +1132,171 @@ const SdkHleManager::ExecRequest& SdkHleManager::exec_request() noexcept {
 
 void SdkHleManager::reset_exec_request() noexcept {
   g_exec_request = {};
+}
+
+namespace {
+
+constexpr std::uint32_t kExecFileMagic = 0x4D505458u; // "MPTX"
+constexpr std::uint32_t kExecFileVersion = 1u;
+
+void put_u32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+  for (int s = 24; s >= 0; s -= 8) {
+    out.push_back(static_cast<std::uint8_t>(v >> s));
+  }
+}
+
+void put_str(std::vector<std::uint8_t>& out, std::string_view str) {
+  put_u32(out, static_cast<std::uint32_t>(str.size()));
+  out.insert(out.end(), str.begin(), str.end());
+}
+
+struct ByteReader {
+  const std::vector<std::uint8_t>& in;
+  std::size_t pos = 0;
+  bool ok = true;
+  std::uint32_t u32() {
+    if (pos + 4u > in.size()) {
+      ok = false;
+      return 0;
+    }
+    const std::uint32_t v = mpt::mem::read_be32(in.data() + pos);
+    pos += 4u;
+    return v;
+  }
+  std::vector<std::uint8_t> bytes(std::uint32_t n) {
+    if (n > in.size() - std::min(pos, in.size())) {
+      ok = false;
+      return {};
+    }
+    std::vector<std::uint8_t> v(in.begin() + static_cast<std::ptrdiff_t>(pos),
+                                in.begin() + static_cast<std::ptrdiff_t>(pos + n));
+    pos += n;
+    return v;
+  }
+  std::string str() {
+    const auto b = bytes(u32());
+    return std::string(b.begin(), b.end());
+  }
+};
+
+} // namespace
+
+bool SdkHleManager::save_exec_request(const ExecRequest& req, const std::filesystem::path& path,
+                                      std::string* error_out) {
+  std::vector<std::uint8_t> out;
+  put_u32(out, kExecFileMagic);
+  put_u32(out, kExecFileVersion);
+  put_str(out, req.dol_name);
+  put_u32(out, static_cast<std::uint32_t>(req.argv.size()));
+  for (const auto& a : req.argv) {
+    put_str(out, a);
+  }
+  put_u32(out, req.boot_offset);
+  put_u32(out, req.restart_code);
+  put_u32(out, req.args_use_default);
+  put_u32(out, req.save_start);
+  put_u32(out, req.save_end);
+  put_u32(out, static_cast<std::uint32_t>(req.save_region.size()));
+  out.insert(out.end(), req.save_region.begin(), req.save_region.end());
+
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  if (!f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()))) {
+    if (error_out) *error_out = "cannot write " + path.string();
+    return false;
+  }
+  return true;
+}
+
+bool SdkHleManager::load_exec_request(const std::filesystem::path& path, ExecRequest& out, std::string* error_out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) {
+    if (error_out) *error_out = "cannot open " + path.string();
+    return false;
+  }
+  const std::vector<std::uint8_t> in((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  ByteReader r{in};
+  if (r.u32() != kExecFileMagic || r.u32() != kExecFileVersion) {
+    if (error_out) *error_out = "not an exec hand-off file: " + path.string();
+    return false;
+  }
+  ExecRequest req;
+  req.requested = true;
+  req.dol_name = r.str();
+  const std::uint32_t argc = r.u32();
+  for (std::uint32_t i = 0; i < argc && i < 64u && r.ok; ++i) {
+    req.argv.push_back(r.str());
+  }
+  req.boot_offset = r.u32();
+  req.restart_code = r.u32();
+  req.args_use_default = r.u32();
+  req.save_start = r.u32();
+  req.save_end = r.u32();
+  req.save_region = r.bytes(r.u32());
+  if (!r.ok || argc >= 64u) {
+    if (error_out) *error_out = "truncated exec hand-off file: " + path.string();
+    return false;
+  }
+  out = std::move(req);
+  return true;
+}
+
+std::string SdkHleManager::module_for_dol(std::string_view dol_name) {
+  for (const char* id : {"fe", "mp1", "mp2", "mp3"}) {
+    if (dol_name == "rs5" + std::string(id) + "_p.dol") {
+      return id;
+    }
+  }
+  return {};
+}
+
+std::uint32_t SdkHleManager::install_exec_params(mpt::mem::GuestMemory& mem, const ExecRequest& req) {
+  // Save region: preserved by the reboot (OSSetSaveRegion).
+  if (!req.save_region.empty() && req.save_start >= 0x80000000u) {
+    mem.write_bytes(req.save_start, req.save_region.data(), req.save_region.size());
+  }
+
+  // Argument block, as the SDK packs it for the next DOL: strings from the top of the block down,
+  // then {argc, argv offsets..., 0} 8-byte aligned below them; block+8 holds that table's offset.
+  // Offsets are relative to the block.
+  const std::uint32_t arena_hi = mem.read_u32(0x80000034u);
+  const std::uint32_t args = (arena_hi - kExecArgsBytes) & ~31u;
+  const std::uint32_t params = (args - 0x20u) & ~31u;
+  std::vector<std::uint8_t> zero(kExecArgsBytes, 0u);
+  mem.write_bytes(args, zero.data(), zero.size());
+  std::uint32_t top = args + kExecArgsBytes;
+  std::vector<std::uint32_t> offsets;
+  for (auto it = req.argv.rbegin(); it != req.argv.rend(); ++it) {
+    top -= static_cast<std::uint32_t>(it->size() + 1u);
+    mem.write_bytes(top, reinterpret_cast<const std::uint8_t*>(it->data()), it->size());
+    offsets.insert(offsets.begin(), top - args);
+  }
+  if (!req.argv.empty()) {
+    std::uint32_t table = args + ((top - args) & ~7u) - 4u * static_cast<std::uint32_t>(offsets.size() + 1u);
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      mem.write_u32(table + static_cast<std::uint32_t>(i) * 4u, offsets[i]);
+    }
+    mem.write_u32(table + static_cast<std::uint32_t>(offsets.size()) * 4u, 0u);
+    mem.write_u32(table - 4u, static_cast<std::uint32_t>(offsets.size()));
+    mem.write_u32(args + 8u, table - 4u - args);
+  }
+
+  // OSExecParams {valid, restartCode, bootDol, regionStart, regionEnd, argsUseDefault, argsAddr}.
+  mem.write_u32(params + 0x00u, 1u);
+  mem.write_u32(params + 0x04u, req.restart_code);
+  mem.write_u32(params + 0x08u, 0u);
+  mem.write_u32(params + 0x0Cu, req.save_start);
+  mem.write_u32(params + 0x10u, req.save_end);
+  mem.write_u32(params + 0x14u, req.args_use_default);
+  mem.write_u32(params + 0x18u, args);
+  mem.write_u32(0x800030F0u, params);
+  mem.write_u32(0x80000034u, params);
+  mem.write_u32(0x80003110u, params);
+  MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+               "OSExec hand-off: '{}' argc={} params=0x{:08X} args=0x{:08X} save region 0x{:08X}-0x{:08X} ({} bytes)",
+               req.dol_name, req.argv.size(), params, args, req.save_start, req.save_end, req.save_region.size());
+  return params;
 }
 
 std::int32_t SdkHleManager::ios_open(std::string_view path) {
