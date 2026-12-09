@@ -6,6 +6,8 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -45,6 +47,8 @@ public:
   // Takes the snapshot over; it is converted on the render thread in prepare(), keeping that
   // work off the thread that decodes GX commands.
   void submit_frame(mpt::gx::GxFrameSnapshot&& snap);
+  // Submitted frames replaced by a newer one before they were drawn.
+  std::uint64_t dropped_frames() const noexcept { return m_dropped.load(std::memory_order_relaxed); }
   // Render thread, outside any rendering: uploads textures and renders the latest submitted frame
   // into the EFB target. `slot` is the frame-in-flight slot whose fence has signalled.
   void prepare(VkCommandBuffer cmd, std::uint32_t slot);
@@ -182,12 +186,15 @@ private:
   std::uint64_t m_frame_counter = 0;
   bool m_capture_requested = false;
   bool m_capture_ready = false;
+  std::uint64_t m_capture_frame = 0; // m_frame_counter when the readback was recorded
   GpuBuffer m_readback;
   std::array<float, 4> m_capture_rect{};
 
   mutable std::mutex m_mutex;
   std::shared_ptr<Frame> m_pending;
   std::shared_ptr<mpt::gx::GxFrameSnapshot> m_pending_snap;
+  std::atomic<std::uint64_t> m_dropped{0};
+  std::condition_variable m_taken_cv; // signalled when prepare() takes the pending frame
   std::shared_ptr<Frame> build_frame(const mpt::gx::GxFrameSnapshot& snap) const;
 
   std::uint64_t m_submitted_frames = 0;

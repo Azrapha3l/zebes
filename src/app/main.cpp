@@ -75,6 +75,7 @@ struct CliOptions {
   bool realtime = false;      // --realtime: host-clock pacing in --boot-test
   bool deterministic = false; // --deterministic: call-count pacing in the windowed runtime
   int report_at = 0;          // --report-at N: save a problem report (as F12 does) at host frame N
+  int report_every = 0;       // --report-every N: and every N host frames after that
   bool gx_sync = false;       // --gx-sync: process GX commands on the guest thread in windowed runs
   std::filesystem::path profile_path; // --profile <file>: sample the guest thread's native stack (~1 kHz)
   int smoke_frames = 8;
@@ -204,6 +205,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.profile_path = argv[++i];
     } else if (std::strcmp(argv[i], "--gx-sync") == 0) {
       opts.gx_sync = true;
+    } else if (std::strcmp(argv[i], "--report-every") == 0 && i + 1 < argc) {
+      opts.report_every = std::max(8, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--report-at") == 0 && i + 1 < argc) {
       opts.report_at = std::max(1, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--deterministic") == 0) {
@@ -432,6 +435,12 @@ int main(int argc, char** argv) {
       for (const auto& t : snap.textures) {
         std::fprintf(f, "tex addr=%08X fmt=%u %ux%u hash=%016llX\n", t.address, t.format, t.width, t.height,
                      static_cast<unsigned long long>(t.hash));
+      }
+      std::fprintf(f, "present_first_batch=%u xfb_rect=%.0f,%.0f,%.0f,%.0f efb_space=%d\n", snap.present_first_batch,
+                   snap.xfb_rect[0], snap.xfb_rect[1], snap.xfb_rect[2], snap.xfb_rect[3], snap.efb_space ? 1 : 0);
+      for (const auto& c : snap.efb_copies) {
+        std::fprintf(f, "copy after_batch=%u dest=%08X rect=%u,%u %ux%u half=%d int=%d clear=%d\n", c.batch_end, c.dest,
+                     c.left, c.top, c.width, c.height, c.half ? 1 : 0, c.intensity ? 1 : 0, c.clear ? 1 : 0);
       }
       for (const auto& b : snap.batches) {
         std::fprintf(f, "prim=%02X n=%u tex=%d wrap=%u/%u z=%d/%u/%d", b.primitive, b.vertex_count, b.texture,
@@ -1040,9 +1049,9 @@ int main(int argc, char** argv) {
     last_ns = t;
     if (++n == 300u) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core,
-                   "Pacing: guest frame {} {:.1f} fps, max {:.1f} ms, >20 ms {}, >40 ms {}", snap_frame,
+                   "Pacing: guest frame {} {:.1f} fps, max {:.1f} ms, >20 ms {}, >40 ms {}, dropped {}", snap_frame,
                    300.0 * 1e9 / static_cast<double>(t - win_start), static_cast<double>(max_ns) / 1e6, slow,
-                   very_slow);
+                   very_slow, gx_renderer.dropped_frames());
       n = 0;
       slow = very_slow = 0;
       max_ns = 0;
@@ -1401,7 +1410,9 @@ int main(int argc, char** argv) {
     timer.record_frame(now - last_ns);
     last_ns = now;
     ++rendered_frames;
-    if (cli.report_at > 0 && rendered_frames == cli.report_at) {
+    if (cli.report_at > 0 && (rendered_frames == cli.report_at ||
+                              (cli.report_every > 0 && rendered_frames > cli.report_at &&
+                               (rendered_frames - cli.report_at) % cli.report_every == 0))) {
       start_report();
     }
     // The renderer captures the next guest frame it draws; wait for it (up to ~4 s of host frames).

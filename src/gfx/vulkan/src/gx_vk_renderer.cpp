@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 
@@ -795,7 +796,14 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
 
 void GxVulkanRenderer::submit_frame(mpt::gx::GxFrameSnapshot&& snap) {
   auto owned = std::make_shared<mpt::gx::GxFrameSnapshot>(std::move(snap));
-  std::lock_guard<std::mutex> lock(m_mutex);
+  std::unique_lock<std::mutex> lock(m_mutex);
+  // Back-pressure: a frame replaced before it is drawn loses its EFB copies (render-to-texture),
+  // which later frames sample. Wait (bounded, so a stalled render thread cannot block the guest)
+  // for the render thread to take the previous one.
+  m_taken_cv.wait_for(lock, std::chrono::milliseconds(100), [this]() { return !m_pending_snap && !m_pending; });
+  if (m_pending_snap || m_pending) {
+    m_dropped.fetch_add(1, std::memory_order_relaxed);
+  }
   m_pending_snap = std::move(owned);
   m_pending.reset();
   ++m_submitted_frames;
@@ -904,6 +912,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     frame = std::move(m_pending);
     snap = std::move(m_pending_snap);
   }
+  m_taken_cv.notify_all();
   if (snap) {
     frame = build_frame(*snap);
   }
@@ -1211,6 +1220,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     m_capture_requested = false;
     m_capture_ready = true;
+    m_capture_frame = m_frame_counter;
     m_capture_rect = m_present_rect;
   } else {
     image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1222,7 +1232,10 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
 }
 
 bool GxVulkanRenderer::take_capture(std::vector<std::uint8_t>& rgb, std::uint32_t& width, std::uint32_t& height) {
-  if (!m_capture_ready || m_readback.mapped == nullptr) {
+  // The readback is complete once the frame that recorded it has left flight: prepare() of a
+  // later frame waits on that slot's fence.
+  if (!m_capture_ready || m_readback.mapped == nullptr ||
+      m_frame_counter < m_capture_frame + VkContext::kFramesInFlight) {
     return false;
   }
   vmaInvalidateAllocation(m_vma, m_readback.alloc, 0, VK_WHOLE_SIZE);
