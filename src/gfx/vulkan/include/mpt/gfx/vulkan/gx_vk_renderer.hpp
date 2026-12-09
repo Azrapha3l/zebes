@@ -64,6 +64,7 @@ private:
     float pos[3];
     float color[4];
     float tc[16];
+    float color1[4];
   };
   // std430 layout of `Tev` in gx.frag.
   struct GpuTev {
@@ -93,6 +94,9 @@ private:
     bool z_enable = false;
     std::uint8_t z_func = 7;
     bool z_update = false;
+    std::array<std::uint32_t, 5> fog{};
+    float vp_z_range = 16777215.0f;
+    float vp_far_z = 16777215.0f;
   };
   struct CopyPass {
     std::uint32_t draw_end = 0;

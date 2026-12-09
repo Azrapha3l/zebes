@@ -684,7 +684,13 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
       MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> FS_ENOENT (-106)", path);
       break;
     }
-    const std::int32_t new_fd = m_next_ios_fd++;
+    // IOS hands out the lowest free descriptor (the SDK opens and closes some devices, such as
+    // /dev/net/kd/request, for every call).
+    std::int32_t new_fd = 1;
+    while (m_ios_fds.contains(new_fd)) {
+      ++new_fd;
+    }
+    m_next_ios_fd = std::max(m_next_ios_fd, new_fd + 1);
     VirtualFile vf{};
     vf.path = path;
     if (nand_it != m_nand.end()) {
@@ -701,7 +707,7 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     }
     m_ios_fds.erase(fd);
     result = 0;
-    MPT_LOG_DEBUG(mpt::diag::LogCategory::OS, "IPC CLOSE fd={}", fd);
+    MPT_LOG_DEBUG(mpt::diag::LogCategory::OS, "IPC CLOSE fd={} ({} open)", fd, m_ios_fds.size());
     break;
   }
   case 3u: { // IOS_READ: arg0=buf_phys, arg1=len

@@ -3,15 +3,15 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-09 (Stage 3P — MEM1 Arena Above the DOL Stack (MP3 Boots), MP1 and MP3 Reach Gameplay, GX Lighting, Lines/Points, RSO Jump Tables and Tail-Call Splits)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3P verified; next: Stage 3Q — playability: controls, audio by ear, fog/indirect textures, WiiConnect24 `/dev/net/kd` handles)
+**Last Updated**: 2026-12-09 (Stage 3Q — Fog, Color Channel 1, Scripted Nunchuk Stick (MP1 Movement Verified), IOS Descriptor Reuse, Audio Level Check)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3Q verified; next: Stage 3R — MP2 past its opening, indirect texturing, hands-on play check)
 
 ## 0. Claude / Developer Handoff Summary (Read First)
 
 - **Repository**: `C:\Projects\MPT\source` (clean MIT-compatible C++23 codebase; do NOT copy GPL code from `references/`, do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
 - **Toolchain & Shell**: Windows PowerShell 5.1 (never use `&&`/`||`), MSYS2 UCRT64 Clang (`C:\msys64\ucrt64\bin` MUST be prepended to `$env:Path` before running `cmake`, `ctest`, `clang++`, `mpt-build`, or `MetroidPrimeTrilogy.exe`).
 - **Build & Verify Commands**:
-  - Debug/Release unit tests (`71 passed, 0 failed`):
+  - Debug/Release unit tests (`72 passed, 0 failed`):
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-debug` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-debug --output-on-failure`
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-release` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-release --output-on-failure`
   - Game files (Stage 3L): `mpt-build files --data <dir> ...` now extracts the **whole game partition** next to the executable into `<dir>\game\` (`sys\boot.bin`, `bi2.bin`, `apploader.img`, `main.dol`, `fst.bin` + `files\<FST path>`, marker `game\extracted.ok`; resumable, `.part` files renamed when complete; 744 files / ~7.3 GB for R3ME01). The runtime serves all disc reads from those files (report line `Disc: Source=extracted Files=744`) and no longer needs `--rvz`; the image is only a fallback for installs that were not re-extracted (warns `run mpt-build files`). `C:\Projects\MPT\extracted\fe_boot\game\` is already extracted.
@@ -40,9 +40,18 @@
   - Stage 3O tools: `--screenshot <file.ppm>` (with `--smoke-test`) saves the GPU-rendered XFB rectangle near the end of the run; `--dump-audio <file.wav>` records the AI DMA output (stereo, 48/32 kHz as programmed); `--wpad-script "<frame>:<x>,<y>;..."` moves the pointer when the guest reaches the given XFB copy (`--boot-test`); log line `GxVulkan:` at shutdown; report `GxDetail:` adds `TextureCacheHits`. Keep all outputs under `C:\Projects\MPT\extracted\`.
   - Stage 3P (Release, guarded): all three games reach gameplay. Launcher walks that pick a game reliably (4/4 runs): MP2 `--realtime --wpad-ir 0,0.27 --wpad-pulse 0800 --wpad-script "t92E49EF29EEEC1E3:0,0"`, MP3 `--wpad-script "t92E49EF29EEEC1E3:0,-0.3;t022C4779A271DA93:0,0.3"` (add `--follow-exec` to continue into the game; the hashes are the game-list and difficulty screen textures). GPU runs from saved hand-offs (`--smoke-test --smoke-guest --smoke-frames 14400 --vk-validation --wpad-pulse 0800 --wpad-ir 0,0 --screenshot <dir> --screenshot-every 1800`): MP1 reaches the first room of the frigate with the visor HUD; MP3 plays its opening and reaches the gunship cockpit with the HUD (`GuestXfbCopies=12859 MissingTargets=0 VulkanValidationErrors=0`); MP2 plays its opening (`MissingTargets=0`).
   - Stage 3P tools: `--watch-u32 <hex addr>` logs every change of a guest word at call boundaries with the innermost function (or caller body) and the guest call stack (found the MP3 stall); `--screenshot-every N` with `--screenshot <dir>` writes `shot_<guestframe>.ppm` every N host frames; `--wpad-script` steps `p<N>:x,y` (after A press N is released) and `t<hash>:x,y` (first frame using a texture with that content hash, `--boot-test`); scripted pointers also work in the windowed runtime; frame summaries list texture hashes.
-  - **Next Immediate Work (Stage 3Q)**: playability (PrimeHack-style controls are Milestone 4, but basic movement/aim input in MP1's first room), audio by ear, fog and indirect texturing, the WiiConnect24 handle leak. See section 2.
+  - Stage 3Q (Release, guarded): MP1 from its hand-off with `--wpad-script "6800:0,1,s;8600:1,0,s"` walks forward and turns in the frigate's first room (the game shows its lock-on tutorial); MP1/MP2 GPU runs with fog and channel 1 `MissingTargets=0 VulkanValidationErrors=0`; MP1 audio over 150 s peaks at -8 to -11 dBFS with -24 to -28 dBFS RMS in gameplay, no clipping, balanced stereo.
+  - **Next Immediate Work (Stage 3R)**: MP2 past its opening (static green scene), indirect texturing, hands-on play check. See section 2.
 
 ## 1. Completed Work (Verified)
+
+### Stage 3Q — Fog, Color Channel 1, Gameplay Input, IOS Descriptors
+- **Fog**: each draw captures BP 0xEE..0xF2 and the XF viewport depth range; screen depth is rebuilt from the Vulkan depth (`far_z - z_range * (1 - depth)`), then perspective (`A / (B_mag - (z >> B_shift))`) or orthographic (`A * z`) eye depth, minus C, through the linear / exp / exp2 / backward functions, blended toward the fog color at 1/256 steps. Shared by `gx.frag` and the CPU rasterizer (`gx_fog_amount`); range adjustment (BP 0xE8..0xED) is not applied. Frame summaries list a batch's fog registers.
+- **Color channel 1**: vertex color 1 is decoded and both channels are lit (XF 0x100F/0x1011 controls, 0x100B ambient, 0x100D material); a channel whose vertex color is absent uses the other one. TEV stages that select COLOR1A1 now get it (Vulkan and CPU).
+- **IOS descriptors** are reused lowest-first like IOS: the launcher's 700+ `/dev/net/kd/request` opens were each closed, but the runtime handed out a new number every time (now all use one descriptor). Not a leak.
+- **Gameplay input**: `--wpad-script` steps with a `,s` suffix set the Nunchuk stick in windowed runs (`<frame>:x,y,s`); MP1 movement and turning verified with screenshots.
+- **MP3 opening text**: the scrambled characters are frames of the text's typing animation; finished lines read correctly.
+- **Tests**: `72/72` — new `gx_fog_amount_follows_bp_fog_registers`.
 
 ### Stage 3P — MP3 Boots, All Three Games Reach Gameplay, GX Lighting, RSO Analyzer Fixes
 - **MEM1 arena above the DOL stack (MP3 stall)**: the runtime started the MEM1 arena at the end of `.bss`, but SDK DOLs place the main stack after `.bss` (the linker's `__ArenaLo` follows `_stack_addr`). In MP3 the heap therefore began 90 KB below the stack top and the GX FIFO (`0x806764C0`–`0x806D64BC`) was allocated over the live stack: the write-gather pipe's 32-byte bursts overwrote a list head in `fn_802EACC4`'s frame, which then dereferenced address 0 (the disc ID). `WiiOsRuntime::find_dol_stack_top` reads the `lis r1`/`ori r1` pair of `__init_registers` (entry function or its first callees) and the arena now starts above it (MP3: stack top `0x8068C4A8`, arena `0x8068C4C0`; FE/MP1/MP2 unchanged at `0x80640000`). Found with the new `--watch-u32` call-boundary watchpoint.
@@ -334,25 +343,25 @@
 
 ## 2. Next Immediate Stage (Stage 3Q — Playable First Rooms)
 
-**Target**: walk around the first room of each game in the windowed runtime with keyboard/mouse, hearing correct audio.
+**Target**: MP2 past its opening, the remaining renderer gaps, and a hands-on play check.
 
-1. **Input in gameplay**: check the Nunchuk stick / IR aim mapping in MP1's first room (the launcher still shows its Nunchuk-required notice once); PrimeHack-style camera control stays Milestone 4.
-2. **Audio by ear**: MP1 (GameCube mixer approximation, quiet levels), MP2/MP3 dialects.
-3. **Renderer**: fog, indirect texturing (MP2/MP3 effects), color channel 1, destination alpha, mipmaps; compare `--screenshot` against `--dump-frames`.
-4. **WiiConnect24**: the launcher opens `/dev/net/kd/request` repeatedly without closing it (hundreds of handles) and shows its WiiConnect24 error; give the KD device a minimal working model.
-5. **MP3 opening text**: some frames of the opening log show scrambled characters and stray format markers; confirm whether that is the intended effect or a string/font bug.
+1. **MP2 after the opening**: once the mission text ends (guest frame ~2200 from the hand-off) the game draws the same 822 batches every frame and both renderers show a solid green screen (fog is not involved: its color there is grey-blue). Find what the scene waits for and what draws the green (the 320x180 EFB-copy textures are candidates).
+2. **Renderer**: indirect texturing (MP2/MP3 effects), destination alpha, mipmaps, fog range adjustment (BP 0xE8..0xED); compare `--screenshot` against `--dump-frames`.
+3. **Hands-on check**: play MP1's first room with keyboard/mouse and listen to the audio (numbers look sane, see Stage 3Q); PrimeHack-style camera control stays Milestone 4.
+4. **MP3 cockpit**: the game reaches the gunship cockpit and waits for the player; script the cockpit interaction to reach the first landing.
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.
 - **MSVC & Linux CI**: Presets `windows-msvc-*` and `linux-clang-*` are defined in `CMakePresets.json` but untested locally (`cl.exe` and Linux host are not present on this build machine).
 - **Guest threads on host threads**: `GuestThreadSwitcher` parks worker coroutines on detached host threads; parked threads stay blocked until process exit (by design, single-run boot/test process). Spawned coroutines use the EXE's default stack reserve, same as the main thread.
-- **DSP/AX**: both dialects are decoded (Wii and, since Stage 3O, GameCube-style for MP1). The GameCube path approximates the PB mixer control (a voice is mixed into a bus when its volume or ramp is non-zero), applies ramps per sample and uses a simple compressor; levels are quiet (RMS of a few hundred) and nothing has been checked by ear yet. Wii: unsupported commands (`UPL_AUX*_MIX_LRSC`, Wii Remote speaker output, `ADD/SUB_*_TO_LR`) are parsed and skipped.
-- **Vulkan renderer**: color channel 0 is lit (Stage 3P); no channel 1, fog, indirect texturing, mipmaps or destination alpha (EFB alpha stays 1); samplers are linear; z-texture and the EFB copy pixel formats other than RGBA/intensity are treated as RGBA. Only the latest guest frame is rendered (frames the host misses are dropped). EFB copies are matched to later draws by destination address.
+- **DSP/AX**: both dialects are decoded (Wii and, since Stage 3O, GameCube-style for MP1). The GameCube path approximates the PB mixer control (a voice is mixed into a bus when its volume or ramp is non-zero), applies ramps per sample and uses a simple compressor; MP1 gameplay levels measure -24 to -28 dBFS RMS (Stage 3Q) but nothing has been checked by ear yet. Wii: unsupported commands (`UPL_AUX*_MIX_LRSC`, Wii Remote speaker output, `ADD/SUB_*_TO_LR`) are parsed and skipped.
+- **Vulkan renderer**: both color channels are lit and fog is applied (Stage 3Q, without range adjustment); no indirect texturing, mipmaps or destination alpha (EFB alpha stays 1); samplers are linear; z-texture and the EFB copy pixel formats other than RGBA/intensity are treated as RGBA. Only the latest guest frame is rendered (frames the host misses are dropped). EFB copies are matched to later draws by destination address.
 - **Launcher menu timing**: real-time runs reach each menu screen at a different frame and A-press count; scripted walks key on screen textures (`t<hash>` steps). The headless host loop may run uncapped when the display is not being composited (the guest keeps real time; smoke-test `GuestXfbCopies` is then lower than `Frames`).
-- **WiiConnect24**: `/dev/net/kd/request` handles are opened repeatedly and never closed by the launcher (see section 2).
+- **WiiConnect24**: `/dev/net/kd` ioctls succeed without doing anything; the launcher polls `/dev/net/kd/request` (open, ioctl 2, close) several times a second.
+- **MP2**: stops on a static solid-green scene after its opening text (see section 2).
 - **MEM1 arena**: starts at max(`.bss` end, initial stack top, `0x80640000`); the SDK's debugger stack area above `_stack_addr` is not reserved.
 - **NAND**: persisted under `<data>\nand\` (Stage 3N); a write is flushed when its file is closed, so a process killed with a file open loses that write. There is no Mii database (`RFL_DB.dat` is absent, as on a console where the Mii Channel was never used); file attributes are simplified (owner 0, group = maker code, read/write for everyone).
-- **Frame dumps** (CPU reference): TEV is evaluated per pixel and channel 0 is lit (channel 1 is not), textures are sampled nearest without mipmaps, indirect texturing and fog are ignored, lines/points are skipped and destination alpha is not tracked.
+- **Frame dumps** (CPU reference): TEV is evaluated per pixel with both lit color channels and fog, textures are sampled nearest without mipmaps, indirect texturing is ignored, lines/points are skipped and destination alpha is not tracked.
 - **Extracted disc**: the runtime trusts `game\extracted.ok` plus per-file sizes; contents are not re-hashed at startup.
 - **Decrementer**: `DEC` counts down at the timebase rate and the exception is delivered at interrupt-check points (call boundaries / loop ticks while `MSR[EE]` is set), not at the exact tick.
 - **IPC timing**: replies are announced two interrupt-check rounds after submission; real IOS latency is not modelled beyond that ordering guarantee.

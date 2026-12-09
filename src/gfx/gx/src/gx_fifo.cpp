@@ -220,7 +220,8 @@ GxFifoProcessor::VtxLayout GxFifoProcessor::layout(std::uint8_t vat_idx) const n
 
   lay.clr0_type = (vat_a >> 14) & 7u;
   lay.direct[2] = color_bytes(lay.clr0_type);
-  lay.direct[3] = color_bytes((vat_a >> 18) & 7u);
+  lay.clr1_type = (vat_a >> 18) & 7u;
+  lay.direct[3] = color_bytes(lay.clr1_type);
 
   const std::uint32_t tex_cnt[8] = {
       (vat_a >> 21) & 1u, (vat_b >> 0) & 1u, (vat_b >> 9) & 1u, (vat_b >> 18) & 1u,
@@ -287,6 +288,8 @@ GxVertex GxFifoProcessor::decode_vertex(const VtxLayout& lay, const std::uint8_t
   std::array<float, 3> pos{};
   std::array<float, 3> nrm{};
   bool have_nrm = false;
+  bool have_clr0 = false;
+  bool have_clr1 = false;
   std::array<std::array<float, 2>, 8> tex{};
   for (std::uint32_t a = 0; a < 12u; ++a) {
     const std::uint32_t mode = lay.mode[a];
@@ -295,7 +298,7 @@ GxVertex GxFifoProcessor::decode_vertex(const VtxLayout& lay, const std::uint8_t
     }
     std::uint8_t tmp[40];
     const std::uint8_t* src = p;
-    const bool wanted = a <= 2u || a >= 4u;
+    constexpr bool wanted = true;
     if (mode == 1u) {
       p += lay.direct[a];
     } else {
@@ -321,6 +324,10 @@ GxVertex GxFifoProcessor::decode_vertex(const VtxLayout& lay, const std::uint8_t
       have_nrm = true;
     } else if (a == 2u) {
       v.color = decode_color(src, lay.clr0_type);
+      have_clr0 = true;
+    } else if (a == 3u) {
+      v.color1 = decode_color(src, lay.clr1_type);
+      have_clr1 = true;
     } else if (a >= 4u) {
       const std::uint32_t t = a - 4u;
       const float scale = lay.tex_type[t] == 4u ? 1.0f : 1.0f / static_cast<float>(1u << lay.tex_frac[t]);
@@ -405,91 +412,99 @@ GxVertex GxFifoProcessor::decode_vertex(const VtxLayout& lay, const std::uint8_t
       n = {n[0] / len, n[1] / len, n[2] / len};
     }
   }
-  apply_lighting(v, n, have_nrm);
+  apply_lighting(v, n, have_nrm, have_clr0, have_clr1);
   return v;
 }
 
-void GxFifoProcessor::apply_lighting(GxVertex& v, const std::array<float, 3>& n, bool have_normal) const noexcept {
+void GxFifoProcessor::apply_lighting(GxVertex& v, const std::array<float, 3>& n, bool have_normal, bool have_clr0,
+                                     bool have_clr1) const noexcept {
   auto unpack = [](std::uint32_t c) {
     return std::array<float, 4>{static_cast<float>((c >> 24) & 0xFFu) / 255.0f,
                                 static_cast<float>((c >> 16) & 0xFFu) / 255.0f,
                                 static_cast<float>((c >> 8) & 0xFFu) / 255.0f, static_cast<float>(c & 0xFFu) / 255.0f};
   };
-  const std::array<float, 4> vtx = v.color;
-  const std::array<float, 4> mat_reg = unpack(m_xf_regs[0x100Cu]);
-  const std::array<float, 4> amb_reg = unpack(m_xf_regs[0x100Au]);
-  // ctrl: bit 0 material from vertex, 1 lighting, 2-5 lights 0-3, 6 ambient from vertex,
-  // 7-8 diffuse (0 none, 1 sign, 2 clamp), 9-10 attenuation (0 none, 1 specular, 2 directional, 3 spot),
-  // 11-14 lights 4-7. Components 0-2 use the color control, 3 the alpha control.
-  for (std::uint32_t part = 0; part < 2u; ++part) {
-    const std::uint32_t ctrl = m_xf_regs[part == 0u ? 0x100Eu : 0x1010u];
-    const std::uint32_t c0 = part == 0u ? 0u : 3u;
-    const std::uint32_t c1 = part == 0u ? 3u : 4u;
-    std::array<float, 4> mat = (ctrl & 1u) != 0u ? vtx : mat_reg;
-    if ((ctrl & 2u) != 0u) {
-      const std::array<float, 4> amb = (ctrl & 0x40u) != 0u ? vtx : amb_reg;
-      std::array<float, 4> sum = amb;
-      const std::uint32_t mask = ((ctrl >> 2) & 0xFu) | (((ctrl >> 11) & 0xFu) << 4);
-      const std::uint32_t diffuse_fn = (ctrl >> 7) & 3u;
-      const std::uint32_t attn_fn = (ctrl >> 9) & 3u;
-      for (std::uint32_t i = 0; i < 8u; ++i) {
-        if ((mask & (1u << i)) == 0u) {
-          continue;
-        }
-        const std::uint16_t lb = static_cast<std::uint16_t>(0x600u + i * 16u);
-        const std::array<float, 4> col = unpack(m_xf_regs[lb + 3u]);
-        const float a0 = xf_float(static_cast<std::uint16_t>(lb + 4u)), a1 = xf_float(static_cast<std::uint16_t>(lb + 5u)),
-                    a2 = xf_float(static_cast<std::uint16_t>(lb + 6u));
-        const float k0 = xf_float(static_cast<std::uint16_t>(lb + 7u)), k1 = xf_float(static_cast<std::uint16_t>(lb + 8u)),
-                    k2 = xf_float(static_cast<std::uint16_t>(lb + 9u));
-        const std::array<float, 3> lpos{xf_float(static_cast<std::uint16_t>(lb + 10u)),
-                                        xf_float(static_cast<std::uint16_t>(lb + 11u)),
-                                        xf_float(static_cast<std::uint16_t>(lb + 12u))};
-        const std::array<float, 3> ldir{xf_float(static_cast<std::uint16_t>(lb + 13u)),
-                                        xf_float(static_cast<std::uint16_t>(lb + 14u)),
-                                        xf_float(static_cast<std::uint16_t>(lb + 15u))};
-        auto dot3 = [](const std::array<float, 3>& x, const std::array<float, 3>& y) {
-          return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-        };
-        std::array<float, 3> l{lpos[0] - v.pos[0], lpos[1] - v.pos[1], lpos[2] - v.pos[2]};
-        float attn = 1.0f;
-        if (attn_fn == 1u) { // specular: direction from the light position alone, half-angle in ldir
-          const float len = std::sqrt(dot3(lpos, lpos));
-          l = len > 1e-20f ? std::array<float, 3>{lpos[0] / len, lpos[1] / len, lpos[2] / len} : lpos;
-          const float cosv = have_normal && dot3(n, l) >= 0.0f ? std::max(0.0f, dot3(n, ldir)) : 0.0f;
-          const float num = std::max(0.0f, a0 + a1 * cosv + a2 * cosv * cosv);
-          const float den = k0 + k1 * cosv + k2 * cosv * cosv;
-          attn = den != 0.0f ? num / den : 0.0f;
-        } else {
-          const float dist2 = dot3(l, l);
-          const float dist = std::sqrt(dist2);
-          if (dist > 1e-20f) {
-            l = {l[0] / dist, l[1] / dist, l[2] / dist};
+  // A channel whose vertex color is absent uses the other one (or white when there is none).
+  const std::array<float, 4> white{1.0f, 1.0f, 1.0f, 1.0f};
+  const std::array<float, 4> vtx_colors[2] = {have_clr0 ? v.color : have_clr1 ? v.color1 : white,
+                                              have_clr1 ? v.color1 : have_clr0 ? v.color : white};
+  for (std::uint32_t ch = 0; ch < 2u; ++ch) {
+    const std::array<float, 4> vtx = vtx_colors[ch];
+    std::array<float, 4>& out = ch == 0u ? v.color : v.color1;
+    const std::array<float, 4> mat_reg = unpack(m_xf_regs[0x100Cu + ch]);
+    const std::array<float, 4> amb_reg = unpack(m_xf_regs[0x100Au + ch]);
+    // ctrl: bit 0 material from vertex, 1 lighting, 2-5 lights 0-3, 6 ambient from vertex,
+    // 7-8 diffuse (0 none, 1 sign, 2 clamp), 9-10 attenuation (0 none, 1 specular, 2 directional, 3 spot),
+    // 11-14 lights 4-7. Components 0-2 use the color control, 3 the alpha control.
+    for (std::uint32_t part = 0; part < 2u; ++part) {
+      const std::uint32_t ctrl = m_xf_regs[(part == 0u ? 0x100Eu : 0x1010u) + ch];
+      const std::uint32_t c0 = part == 0u ? 0u : 3u;
+      const std::uint32_t c1 = part == 0u ? 3u : 4u;
+      std::array<float, 4> mat = (ctrl & 1u) != 0u ? vtx : mat_reg;
+      if ((ctrl & 2u) != 0u) {
+        const std::array<float, 4> amb = (ctrl & 0x40u) != 0u ? vtx : amb_reg;
+        std::array<float, 4> sum = amb;
+        const std::uint32_t mask = ((ctrl >> 2) & 0xFu) | (((ctrl >> 11) & 0xFu) << 4);
+        const std::uint32_t diffuse_fn = (ctrl >> 7) & 3u;
+        const std::uint32_t attn_fn = (ctrl >> 9) & 3u;
+        for (std::uint32_t i = 0; i < 8u; ++i) {
+          if ((mask & (1u << i)) == 0u) {
+            continue;
           }
-          if (attn_fn == 3u) { // spot: angular (A) and distance (K) attenuation
-            const float cosv = std::max(0.0f, dot3(l, ldir));
+          const std::uint16_t lb = static_cast<std::uint16_t>(0x600u + i * 16u);
+          const std::array<float, 4> col = unpack(m_xf_regs[lb + 3u]);
+          const float a0 = xf_float(static_cast<std::uint16_t>(lb + 4u)), a1 = xf_float(static_cast<std::uint16_t>(lb + 5u)),
+                      a2 = xf_float(static_cast<std::uint16_t>(lb + 6u));
+          const float k0 = xf_float(static_cast<std::uint16_t>(lb + 7u)), k1 = xf_float(static_cast<std::uint16_t>(lb + 8u)),
+                      k2 = xf_float(static_cast<std::uint16_t>(lb + 9u));
+          const std::array<float, 3> lpos{xf_float(static_cast<std::uint16_t>(lb + 10u)),
+                                          xf_float(static_cast<std::uint16_t>(lb + 11u)),
+                                          xf_float(static_cast<std::uint16_t>(lb + 12u))};
+          const std::array<float, 3> ldir{xf_float(static_cast<std::uint16_t>(lb + 13u)),
+                                          xf_float(static_cast<std::uint16_t>(lb + 14u)),
+                                          xf_float(static_cast<std::uint16_t>(lb + 15u))};
+          auto dot3 = [](const std::array<float, 3>& x, const std::array<float, 3>& y) {
+            return x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+          };
+          std::array<float, 3> l{lpos[0] - v.pos[0], lpos[1] - v.pos[1], lpos[2] - v.pos[2]};
+          float attn = 1.0f;
+          if (attn_fn == 1u) { // specular: direction from the light position alone, half-angle in ldir
+            const float len = std::sqrt(dot3(lpos, lpos));
+            l = len > 1e-20f ? std::array<float, 3>{lpos[0] / len, lpos[1] / len, lpos[2] / len} : lpos;
+            const float cosv = have_normal && dot3(n, l) >= 0.0f ? std::max(0.0f, dot3(n, ldir)) : 0.0f;
             const float num = std::max(0.0f, a0 + a1 * cosv + a2 * cosv * cosv);
-            const float den = k0 + k1 * dist + k2 * dist2;
+            const float den = k0 + k1 * cosv + k2 * cosv * cosv;
             attn = den != 0.0f ? num / den : 0.0f;
+          } else {
+            const float dist2 = dot3(l, l);
+            const float dist = std::sqrt(dist2);
+            if (dist > 1e-20f) {
+              l = {l[0] / dist, l[1] / dist, l[2] / dist};
+            }
+            if (attn_fn == 3u) { // spot: angular (A) and distance (K) attenuation
+              const float cosv = std::max(0.0f, dot3(l, ldir));
+              const float num = std::max(0.0f, a0 + a1 * cosv + a2 * cosv * cosv);
+              const float den = k0 + k1 * dist + k2 * dist2;
+              attn = den != 0.0f ? num / den : 0.0f;
+            }
           }
-        }
-        float diffuse = 1.0f;
-        if (diffuse_fn != 0u) {
-          diffuse = have_normal ? dot3(n, l) : 1.0f;
-          if (diffuse_fn == 2u) {
-            diffuse = std::max(0.0f, diffuse);
+          float diffuse = 1.0f;
+          if (diffuse_fn != 0u) {
+            diffuse = have_normal ? dot3(n, l) : 1.0f;
+            if (diffuse_fn == 2u) {
+              diffuse = std::max(0.0f, diffuse);
+            }
+          }
+          for (std::uint32_t c = c0; c < c1; ++c) {
+            sum[c] += col[c] * attn * diffuse;
           }
         }
         for (std::uint32_t c = c0; c < c1; ++c) {
-          sum[c] += col[c] * attn * diffuse;
+          mat[c] *= std::clamp(sum[c], 0.0f, 1.0f);
         }
       }
       for (std::uint32_t c = c0; c < c1; ++c) {
-        mat[c] *= std::clamp(sum[c], 0.0f, 1.0f);
+        out[c] = mat[c];
       }
-    }
-    for (std::uint32_t c = c0; c < c1; ++c) {
-      v.color[c] = mat[c];
     }
   }
 }
@@ -558,6 +573,41 @@ void GxFifoProcessor::handle_indexed_load(std::uint8_t op, std::uint16_t index, 
       m_xf_regs[dst + i] = read_be32_buf(&buf[i * 4u]);
     }
   }
+}
+
+float gx_fog_amount(const GxDrawBatch& batch, float depth) noexcept {
+  const std::uint32_t p3 = batch.fog[3];
+  const std::uint32_t fsel = (p3 >> 21) & 7u;
+  if (fsel == 0u) {
+    return 0.0f;
+  }
+  // A and C are floats with an 11-bit mantissa, 8-bit exponent and a sign at bit 19.
+  auto fog_float = [](std::uint32_t v) {
+    return std::bit_cast<float>(((v >> 19) & 1u) << 31 | ((v >> 11) & 0xFFu) << 23 | (v & 0x7FFu) << 12);
+  };
+  const float a = fog_float(batch.fog[0]);
+  const float c = fog_float(p3);
+  const float zs_f = std::clamp(batch.vp_far_z - batch.vp_z_range * (1.0f - depth), 0.0f, 16777215.0f);
+  const std::int64_t zs = static_cast<std::int64_t>(zs_f);
+  float ze = 0.0f;
+  if (((p3 >> 20) & 1u) == 0u) { // perspective: ze = A / (B_mag - (zs >> B_shift)), A in units of 2^-24
+    const std::int64_t den = static_cast<std::int64_t>(batch.fog[1] & 0xFFFFFFu) - (zs >> (batch.fog[2] & 31u));
+    ze = den != 0 ? a * 16777216.0f / static_cast<float>(den) : 0.0f;
+  } else { // orthographic: ze = A * zs
+    ze = a * static_cast<float>(zs) / 16777216.0f;
+  }
+  if (!std::isfinite(ze - c)) {
+    return 0.0f;
+  }
+  float f = std::clamp(ze - c, 0.0f, 1.0f);
+  switch (fsel) {
+  case 4u: f = 1.0f - std::exp2(-8.0f * f); break;
+  case 5u: f = 1.0f - std::exp2(-8.0f * f * f); break;
+  case 6u: f = std::exp2(-8.0f * (1.0f - f)); break;
+  case 7u: f = std::exp2(-8.0f * (1.0f - f) * (1.0f - f)); break;
+  default: break; // 2 linear (1 and 3 are treated as linear)
+  }
+  return std::round(f * 256.0f) / 256.0f;
 }
 
 std::uint64_t gx_hash_bytes(const std::uint8_t* data, std::size_t size, std::uint64_t seed) noexcept {
@@ -1038,6 +1088,11 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       batch.blend = (cmode0 & 1u) != 0u;
       batch.blend_dst = static_cast<std::uint8_t>((cmode0 >> 5) & 7u);
       batch.blend_src = static_cast<std::uint8_t>((cmode0 >> 8) & 7u);
+      for (std::uint32_t k = 0; k < 5u; ++k) {
+        batch.fog[k] = m_bp_regs[0xEEu + k];
+      }
+      batch.vp_z_range = xf_float(0x101C);
+      batch.vp_far_z = xf_float(0x101F);
       if (m_decode_textures) {
         batch.texture = stage0_texture(batch.wrap_s, batch.wrap_t);
         batch.tev = capture_tev();

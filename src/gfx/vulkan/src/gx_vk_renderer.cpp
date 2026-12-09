@@ -44,7 +44,11 @@ struct GxPush {
   float mvp[16];
   std::uint32_t tev;
   std::uint32_t flags;
+  std::uint32_t fog[5]; // BP 0xEE..0xF2
+  float vp_z_range;
+  float vp_far_z;
 };
+static_assert(sizeof(GxPush) <= 128u, "push constants must fit the guaranteed 128 bytes");
 struct BlitPush {
   float rect[4];
   std::uint32_t mode;
@@ -425,18 +429,19 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   stages[1].pName = "main";
 
   VkVertexInputBindingDescription binding{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-  VkVertexInputAttributeDescription attrs[6]{};
+  VkVertexInputAttributeDescription attrs[7]{};
   attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, pos))};
   attrs[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, color))};
   for (std::uint32_t i = 0; i < 4u; ++i) {
     attrs[2 + i] = {2 + i, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
                     static_cast<std::uint32_t>(offsetof(GpuVertex, tc) + i * 4u * sizeof(float))};
   }
+  attrs[6] = {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, color1))};
   VkPipelineVertexInputStateCreateInfo vi{};
   vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
   vi.vertexBindingDescriptionCount = 1;
   vi.pVertexBindingDescriptions = &binding;
-  vi.vertexAttributeDescriptionCount = 6;
+  vi.vertexAttributeDescriptionCount = 7;
   vi.pVertexAttributeDescriptions = attrs;
   VkPipelineInputAssemblyStateCreateInfo ia{};
   ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -647,6 +652,7 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
     GpuVertex g{};
     std::copy(v.pos.begin(), v.pos.end(), g.pos);
     std::copy(v.color.begin(), v.color.end(), g.color);
+    std::copy(v.color1.begin(), v.color1.end(), g.color1);
     if (have_tc) {
       std::copy(snap.texcoords[i].begin(), snap.texcoords[i].end(), g.tc);
     } else {
@@ -743,6 +749,9 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
     d.z_enable = batch.z_enable;
     d.z_func = batch.z_func;
     d.z_update = batch.z_update;
+    d.fog = batch.fog;
+    d.vp_z_range = batch.vp_z_range;
+    d.vp_far_z = batch.vp_far_z;
     d.blend_key = batch.blend ? (1u | ((batch.blend_src & 7u) << 1) | ((batch.blend_dst & 7u) << 4)) : 0u;
     if (batch.primitive == 0xA8u || batch.primitive == 0xB0u) {
       d.blend_key |= 1u << 8;
@@ -1147,6 +1156,9 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     std::copy(d.mvp.begin(), d.mvp.end(), push.mvp);
     push.tev = d.tev;
     push.flags = d.flags;
+    std::copy(d.fog.begin(), d.fog.end(), push.fog);
+    push.vp_z_range = d.vp_z_range;
+    push.vp_far_z = d.vp_far_z;
     vkCmdPushConstants(cmd, m_gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                        &push);
     vkCmdDraw(cmd, d.count, 1, d.first, 0);

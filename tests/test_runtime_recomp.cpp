@@ -1354,6 +1354,27 @@ MPT_TEST(os_finds_dol_initial_stack_top_through_init_registers) {
   MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::find_dol_stack_top(mem, 0x80005000u), 0u);
 }
 
+MPT_TEST(gx_fog_amount_follows_bp_fog_registers) {
+  mpt::gx::GxDrawBatch b{};
+  MPT_CHECK_NEAR(mpt::gx::gx_fog_amount(b, 0.5f), 0.0f, 1e-6f); // fog off
+  // Orthographic linear fog, A = 1.0 (exponent 127), C = 0: amount = screen z / 2^24.
+  b.fog[0] = 127u << 11;
+  b.fog[3] = (2u << 21) | (1u << 20);
+  MPT_CHECK_NEAR(mpt::gx::gx_fog_amount(b, 0.5f), 0.5f, 0.005f);
+  MPT_CHECK_NEAR(mpt::gx::gx_fog_amount(b, 0.0f), 0.0f, 0.005f);
+  // C = 0.25 shifts the ramp; exp fog (fsel 4) is 1 - 2^(-8 x).
+  b.fog[3] = (4u << 21) | (1u << 20) | (125u << 11);
+  MPT_CHECK_NEAR(mpt::gx::gx_fog_amount(b, 0.5f), 1.0f - std::exp2(-2.0f), 0.005f);
+  // Perspective: ze = A * 2^24 / (B_mag - (zs >> B_shift)); A = 0.5, B_mag = 2^23 + 2^22, shift 1, depth 1:
+  // zs >> 1 = 2^23 - 1, so ze = 0.5 * 2^24 / (2^22 + 1) ~ 2 -> clamped to 1.
+  b.fog[0] = 126u << 11;
+  b.fog[1] = (1u << 23) + (1u << 22);
+  b.fog[2] = 1u;
+  b.fog[3] = 2u << 21;
+  MPT_CHECK_NEAR(mpt::gx::gx_fog_amount(b, 1.0f), 1.0f, 0.005f);
+  MPT_CHECK_NEAR(mpt::gx::gx_fog_amount(b, 0.0f), 0.5f * 16777216.0f / 12582912.0f, 0.005f);
+}
+
 MPT_TEST(gx_fifo_lights_channel0_with_normals) {
   mpt::gx::GxFifoProcessor fifo;
   mpt::gx::GxFrameSnapshot snap{};

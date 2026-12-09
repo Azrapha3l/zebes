@@ -26,7 +26,7 @@
 - [x] Execute verified recompiled functions (`0x80006210`, `0x803A4E90`, `0x80390248`) from `rs5fe_p.dol` natively in `mpt_runtime` (`POC_ALL_PASSED`, plus 20/20 `mpt_unit_tests`)
 - [x] Establish Revolution OS runtime foundation (`WiiOsRuntime` boot globals, MEM1/MEM2 dispatch, `PpcContext` / `PpcFpr`, GQR quantization helpers) — OS syscall/module HLE expansion continues in Milestone 3
 
-## Milestone 3 — Initial Game Boot *(Stage 3P Complete; In Progress)*
+## Milestone 3 — Initial Game Boot *(Stage 3Q Complete; In Progress)*
 - [x] **Stage 3A — Launcher / Preparer / Link-Kit Split**: `MPT-Launcher` (SDLRenderer3 UI, zero Vulkan), `mpt-build` (`check`/`files`/`code`), `mpt-shaderprep` (headless Vulkan), `mpt_app_runtime` + `link-kit/` + `mpt_gamelib_tables` ABI (CMake never builds the game EXE)
 - [x] **Stage 3B — Live Full-Binary Boot Bring-Up & Wii Hardware MMIO**: Full `rs5fe_p.dol` (`19,670` functions, 40 chunks) linked into `mpt_fe.dll` + `MetroidPrimeTrilogy.exe`; `WiiHardwareMmio` (`0xCC00xxxx` / `0xCD00xxxx`), `SdkHleManager`, and `RuntimeDispatcher::run()` verified through `__start` -> `OSInit` -> `__init_cpp` -> game init (`TotalCalls=6201`, 53 MMIO registers, 26/26 unit tests)
 - [x] **Stage 3C — Function/Switch Recovery & Hollywood IPC IRQ 27 (`DVDInit`/`SCInit`)**: Recovered `.ctors`/trampoline/`lis+addi` callbacks & `bctr` jump tables (`20,242` functions, 41 chunks), fixed `b .` UB, wired `mtmsr` IRQ 27 dispatch + `/dev/*` + `/shared2/sys/SYSCONF` (`TotalCalls=30001`, `MissingTargets=0`, `IpcRequests=30`, reached `VIGetRetraceCount`, 31/31 unit tests)
@@ -43,7 +43,8 @@
 - [x] **Stage 3N — Boot the Selected Game**: all four DOLs + 165 RSOs recompiled (`--target all`), OSExec reboots the executable into the requested game with a hand-off file (save region, `OSExecParams`, packed argv), NAND persisted under `<data>\nand\`, recompiler fixes (branches into another function's body, `lis` halves across loop branches), Nunchuk attach via `WPADSetExtensionCallback`: MP1 plays its opening crawl and space scene, `MissingTargets=0` (`66/66` unit tests)
 - [x] **Stage 3O — See and Hear Metroid Prime**: Vulkan renderer with decoded-texture cache, TEV fragment shader, blend/depth state and GPU EFB copies (MP1 at full frame rate, 0 validation errors), GameCube-style AX decodes MP1's audio, `--dump-audio`/`--screenshot`/`--wpad-script`, launcher hands off to MP2 (plays its opening) and MP3 (loads, stalls in early init) (`68/68` unit tests)
 - [x] **Stage 3P — Corruption Boots, Into the Game**: MEM1 arena placed above the DOL's stack (MP3's GX FIFO overlapped its stack), MP1 and MP3 reach gameplay with the HUD and MP2 plays its opening from the launcher, GX channel-0 lighting, lines/points, RSO jump tables resolved through relocations and functions split after imported tail calls (+212), `--watch-u32`, texture-triggered `--wpad-script`, periodic GPU screenshots (`71/71` unit tests)
-- [ ] **Stage 3Q — Playable First Rooms**: gameplay input check, audio by ear, fog/indirect textures/channel 1, WiiConnect24 KD device, MP3 opening text
+- [x] **Stage 3Q — Playable First Rooms**: GX fog and color channel 1 (Vulkan and CPU reference), scripted Nunchuk stick with MP1 movement verified, IOS descriptor reuse (the KD "leak" was ours), MP1 audio levels measured, MP3 opening text confirmed as an effect (`72/72` unit tests)
+- [ ] **Stage 3R — MP2 Past the Opening**: MP2's static green scene after the mission text, indirect texturing, hands-on play check, MP3 cockpit scripting
 
 ## Milestone 4 — First Playable Game (*Metroid Prime*)
 - [ ] Boot and play `rs5mp1_p.dol` in-game

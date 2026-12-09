@@ -14,8 +14,9 @@ namespace mpt::gx {
 // the batch's `mvp` maps it to clip space.
 struct GxVertex {
   std::array<float, 3> pos{};
-  std::array<float, 4> color{1.0f, 1.0f, 1.0f, 1.0f};
+  std::array<float, 4> color{1.0f, 1.0f, 1.0f, 1.0f};  // color channel 0 (COLOR0A0) after lighting
   std::array<float, 2> uv{};
+  std::array<float, 4> color1{1.0f, 1.0f, 1.0f, 1.0f}; // color channel 1 (COLOR1A1) after lighting
 };
 
 // Texture decoded to RGBA8 for a frame snapshot (only when texture decoding is enabled). The pixels
@@ -80,7 +81,16 @@ struct GxDrawBatch {
   std::int32_t tev = -1; // index into GxFrameSnapshot::tev_states (texture decoding only)
   std::uint8_t wrap_s = 0;
   std::uint8_t wrap_t = 0;
+  // Fog (BP 0xEE A, 0xEF B magnitude, 0xF0 B shift, 0xF1 C/projection/function, 0xF2 color) and
+  // the XF viewport depth mapping (screen z = far_z - z_range * (1 - depth)).
+  std::array<std::uint32_t, 5> fog{};
+  float vp_z_range = 16777215.0f;
+  float vp_far_z = 16777215.0f;
 };
+
+// Fog amount (0 = none, 1 = fog color) of a fragment of `batch` at Vulkan depth `depth` (0 near,
+// 1 far); 0 when the batch has fog off.
+float gx_fog_amount(const GxDrawBatch& batch, float depth) noexcept;
 
 // EFB -> texture copy recorded for a GPU renderer (GPU EFB copy mode): after drawing batches
 // [0, batch_end), copy the EFB rectangle to the texture at `dest`, then clear the EFB if `clear`.
@@ -185,6 +195,7 @@ private:
     std::uint32_t nrm_indices = 1;          // NBT3 normals carry three indices
     std::uint32_t pos_cnt = 3, pos_type = 4, pos_frac = 0;
     std::uint32_t clr0_type = 5;
+    std::uint32_t clr1_type = 5;
     std::array<std::uint32_t, 8> tex_cnt{};
     std::array<std::uint32_t, 8> tex_type{};
     std::array<std::uint32_t, 8> tex_frac{};
@@ -201,7 +212,8 @@ private:
   GxVertex decode_vertex(const VtxLayout& lay, const std::uint8_t* ptr, GxTexCoords* texcoords);
   // Color channel 0 (XF 0x100E color / 0x1010 alpha): material, ambient and the enabled hardware
   // lights (XF 0x600 + 16 * i) at the view-space vertex with its view-space normal.
-  void apply_lighting(GxVertex& v, const std::array<float, 3>& normal, bool have_normal) const noexcept;
+  void apply_lighting(GxVertex& v, const std::array<float, 3>& normal, bool have_normal, bool have_clr0,
+                      bool have_clr1) const noexcept;
   std::int32_t texmap_texture(std::uint32_t map, std::uint8_t& wrap_s, std::uint8_t& wrap_t);
   std::int32_t capture_tev();
   bool fetch_attr(std::uint32_t array, std::uint32_t index, std::uint8_t* dst, std::uint32_t size);

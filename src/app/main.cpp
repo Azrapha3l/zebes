@@ -89,6 +89,7 @@ struct CliOptions {
     float x, y;
     bool by_press = false;
     bool by_texture = false; // fires on the first frame that uses a texture with that hash
+    bool stick = false;      // ",s" suffix: sets the Nunchuk stick instead of the pointer (windowed runs)
   };
   std::vector<PointerStep> wpad_script;
   std::uint32_t profile_hi = 0;
@@ -150,6 +151,10 @@ CliOptions parse_cli(int argc, char** argv) {
         }
         step.x = std::strtof(e + 1, &e);
         step.y = (e != nullptr && *e == ',') ? std::strtof(e + 1, &e) : 0.0f;
+        if (e != nullptr && e[0] == ',' && e[1] == 's') {
+          step.stick = true;
+          e += 2;
+        }
         opts.wpad_script.push_back(step);
         p = (e != nullptr && *e == ';') ? e + 1 : nullptr;
       }
@@ -405,6 +410,10 @@ int main(int argc, char** argv) {
           std::fprintf(f, " v0=(%.2f,%.2f,%.2f) rgba=(%.2f,%.2f,%.2f,%.2f) uv=(%.3f,%.3f)", v.pos[0], v.pos[1],
                        v.pos[2], v.color[0], v.color[1], v.color[2], v.color[3], v.uv[0], v.uv[1]);
         }
+        if (((b.fog[3] >> 21) & 7u) != 0u) {
+          std::fprintf(f, " fog=%06X/%06X/%02X/%06X/%06X zr=%.0f far=%.0f", b.fog[0] & 0xFFFFFFu, b.fog[1] & 0xFFFFFFu,
+                       b.fog[2] & 0xFFu, b.fog[3] & 0xFFFFFFu, b.fog[4] & 0xFFFFFFu, b.vp_z_range, b.vp_far_z);
+        }
         std::fprintf(f, "\n");
       }
       std::fclose(f);
@@ -618,7 +627,7 @@ int main(int argc, char** argv) {
             due = std::any_of(snap.textures.begin(), snap.textures.end(),
                               [&](const mpt::gx::GxTexture& t) { return t.hash == step.frame; });
           }
-          if (due && !applied[si]) {
+          if (due && !applied[si] && !step.stick) {
             applied[si] = true;
             mpt::rt::WpadHle pointer;
             mpt::rt::WpadKeyboardMouse km{};
@@ -1066,13 +1075,19 @@ int main(int argc, char** argv) {
           // Scripted pointer (headless smoke runs): --wpad-ir, then --wpad-script steps by guest frame.
           float px = cli.wpad_ir_x;
           float py = cli.wpad_ir_y;
+          float sx = 0.0f;
+          float sy = 0.0f;
           const std::uint64_t guest_frame = guest_xfb_copies.load(std::memory_order_relaxed);
           const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
           for (const auto& step : cli.wpad_script) {
             if (!step.by_texture && (step.by_press ? presses > step.frame : step.frame <= guest_frame)) {
-              px = step.x;
-              py = step.y;
+              (step.stick ? sx : px) = step.x;
+              (step.stick ? sy : py) = step.y;
             }
+          }
+          if (sx != 0.0f || sy != 0.0f) {
+            km.stick_x = sx;
+            km.stick_y = sy;
           }
           km.pointer_valid = true;
           km.pointer_x = px;

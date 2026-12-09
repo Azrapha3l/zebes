@@ -12,6 +12,7 @@ using Vec4 = std::array<float, 4>;
 struct ClipVtx {
   float x, y, z, w;
   Vec4 color;
+  Vec4 color1;
   GxTexCoords tc;
 };
 
@@ -23,6 +24,7 @@ ClipVtx to_clip(const GxVertex& v, const GxTexCoords* tc, const std::array<float
   c.z = m[2] * px + m[6] * py + m[10] * pz + m[14];
   c.w = m[3] * px + m[7] * py + m[11] * pz + m[15];
   c.color = {v.color[0], v.color[1], v.color[2], v.color[3]};
+  c.color1 = {v.color1[0], v.color1[1], v.color1[2], v.color1[3]};
   if (tc != nullptr) {
     c.tc = *tc;
   } else {
@@ -40,6 +42,7 @@ ClipVtx lerp(const ClipVtx& a, const ClipVtx& b, float t) {
   r.w = a.w + (b.w - a.w) * t;
   for (int k = 0; k < 4; ++k) {
     r.color[k] = a.color[k] + (b.color[k] - a.color[k]) * t;
+    r.color1[k] = a.color1[k] + (b.color1[k] - a.color1[k]) * t;
   }
   for (std::size_t k = 0; k < r.tc.size(); ++k) {
     r.tc[k] = a.tc[k] + (b.tc[k] - a.tc[k]) * t;
@@ -140,7 +143,7 @@ Vec4 swizzle(const GxTevState& st, std::uint32_t t, const Vec4& in) {
 
 // Evaluates all TEV stages for one pixel; returns the final color (output of the last stage).
 Vec4 run_tev(const GxTevState& st, const std::vector<GxTexture>& textures, const Vec4& ras_color,
-             const GxTexCoords& tc) {
+             const Vec4& ras_color1, const GxTexCoords& tc) {
   std::array<Vec4, 4> reg = st.regs; // PREV, C0, C1, C2
   Vec4 out = reg[0];
   const std::uint32_t stages = std::clamp<std::uint32_t>(st.num_stages, 1u, 16u);
@@ -162,8 +165,8 @@ Vec4 run_tev(const GxTevState& st, const std::vector<GxTexture>& textures, const
       tex = swizzle(st, (aenv >> 2) & 3u, tex);
     }
     Vec4 ras{0.0f, 0.0f, 0.0f, 0.0f};
-    if (chan <= 1u) { // COLOR0A0 / COLOR1A1 (lighting not evaluated: both use the vertex color)
-      ras = swizzle(st, aenv & 3u, ras_color);
+    if (chan <= 1u) { // COLOR0A0 / COLOR1A1
+      ras = swizzle(st, aenv & 3u, chan == 0u ? ras_color : ras_color1);
     }
 
     // Konst selection (KSEL register s/2: stage 2k at bits 4..13, stage 2k+1 at bits 14..23).
@@ -413,8 +416,10 @@ private:
           p2 = w2;
         }
         Vec4 ras{};
+        Vec4 ras1{};
         for (int k = 0; k < 4; ++k) {
           ras[k] = clamp01(p0 * c0.color[k] + p1 * c1.color[k] + p2 * c2.color[k]);
+          ras1[k] = clamp01(p0 * c0.color1[k] + p1 * c1.color1[k] + p2 * c2.color1[k]);
         }
         GxTexCoords tc{};
         for (std::uint32_t g = 0; g < 8u; ++g) {
@@ -426,7 +431,7 @@ private:
 
         Vec4 src;
         if (m_tev != nullptr) {
-          src = run_tev(*m_tev, m_textures, ras, tc);
+          src = run_tev(*m_tev, m_textures, ras, ras1, tc);
           if (!alpha_test(m_tev->alpha_compare, src[3])) {
             continue;
           }
@@ -444,6 +449,14 @@ private:
         }
         if (batch.z_enable && batch.z_update) {
           m_depth[idx] = z;
+        }
+        if (const float fog = gx_fog_amount(batch, z); fog > 0.0f) {
+          const std::uint32_t fc = batch.fog[4];
+          const float fcol[3] = {static_cast<float>((fc >> 16) & 0xFFu) / 255.0f,
+                                 static_cast<float>((fc >> 8) & 0xFFu) / 255.0f, static_cast<float>(fc & 0xFFu) / 255.0f};
+          for (int k = 0; k < 3; ++k) {
+            src[k] = src[k] * (1.0f - fog) + fcol[k] * fog;
+          }
         }
         const float a = src[3];
         float* dst = &m_color[idx * 3u];

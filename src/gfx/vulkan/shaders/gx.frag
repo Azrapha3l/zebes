@@ -1,10 +1,11 @@
 #version 450
 // GX texture environment (TEV) evaluated per fragment from the draw's captured register state,
 // followed by the alpha test. Mirrors the CPU rasterizer (gx_soft_raster.cpp), which is the
-// reference: lighting is not evaluated (the rasterized color is the vertex color).
+// reference: both color channels arrive lit per vertex (GxFifoProcessor::apply_lighting).
 
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec4 v_tc[4];
+layout(location = 5) in vec4 v_color1;
 layout(location = 0) out vec4 o_color;
 
 struct Tev {
@@ -26,7 +27,52 @@ layout(push_constant) uniform Push {
   mat4 mvp;
   uint tev;
   uint flags;
+  uint fog[5]; // BP 0xEE A, 0xEF B magnitude, 0xF0 B shift, 0xF1 C/projection/function, 0xF2 color
+  float vp_z_range;
+  float vp_far_z;
 } pc;
+
+float fog_float(uint v) {
+  return uintBitsToFloat(((v >> 19) & 1u) << 31 | ((v >> 11) & 0xFFu) << 23 | (v & 0x7FFu) << 12);
+}
+
+// Mirrors gx_fog_amount (gx_fifo.cpp).
+vec3 apply_fog(vec3 rgb) {
+  uint p3 = pc.fog[3];
+  uint fsel = (p3 >> 21) & 7u;
+  if (fsel == 0u) {
+    return rgb;
+  }
+  float a = fog_float(pc.fog[0]);
+  float c = fog_float(p3);
+  float zs_f = clamp(pc.vp_far_z - pc.vp_z_range * (1.0 - gl_FragCoord.z), 0.0, 16777215.0);
+  int zs = int(zs_f);
+  float ze;
+  if (((p3 >> 20) & 1u) == 0u) {
+    int den = int(pc.fog[1] & 0xFFFFFFu) - (zs >> int(pc.fog[2] & 31u));
+    ze = den != 0 ? a * 16777216.0 / float(den) : 0.0;
+  } else {
+    ze = a * float(zs) / 16777216.0;
+  }
+  float d = ze - c;
+  if (isnan(d) || isinf(d)) {
+    return rgb;
+  }
+  float f = clamp(d, 0.0, 1.0);
+  if (fsel == 4u) {
+    f = 1.0 - exp2(-8.0 * f);
+  } else if (fsel == 5u) {
+    f = 1.0 - exp2(-8.0 * f * f);
+  } else if (fsel == 6u) {
+    f = exp2(-8.0 * (1.0 - f));
+  } else if (fsel == 7u) {
+    f = exp2(-8.0 * (1.0 - f) * (1.0 - f));
+  }
+  f = round(f * 256.0) / 256.0;
+  uint fc = pc.fog[4];
+  vec3 col = vec3(float((fc >> 16) & 0xFFu), float((fc >> 8) & 0xFFu), float(fc & 0xFFu)) / 255.0;
+  return mix(rgb, col, f);
+}
 
 uint w16(uvec4 v[4], uint i) { return v[i >> 2][i & 3u]; }
 
@@ -89,7 +135,8 @@ void main() {
     if ((pc.flags & 1u) != 0u) {
       c *= texture(tex[0], v_tc[0].xy);
     }
-    o_color = clamp(c, 0.0, 1.0);
+    c = clamp(c, 0.0, 1.0);
+    o_color = vec4(apply_fog(c.rgb), c.a);
     return;
   }
 
@@ -132,7 +179,8 @@ void main() {
       uint sw = ae & 3u;
       uint lo = ksel2[(sw * 2u) >> 2][(sw * 2u) & 3u];
       uint hi = ksel2[(sw * 2u + 1u) >> 2][(sw * 2u + 1u) & 3u];
-      ras = vec4(v_color[lo & 3u], v_color[(lo >> 2) & 3u], v_color[hi & 3u], v_color[(hi >> 2) & 3u]);
+      vec4 rc = chan == 0u ? v_color : v_color1;
+      ras = vec4(rc[lo & 3u], rc[(lo >> 2) & 3u], rc[hi & 3u], rc[(hi >> 2) & 3u]);
     }
 
     // Konst selection: stage 2k at bits 4..13 of KSEL k, stage 2k+1 at bits 14..23.
@@ -256,5 +304,6 @@ void main() {
   if (!pass) {
     discard;
   }
-  o_color = clamp(res, 0.0, 1.0);
+  res = clamp(res, 0.0, 1.0);
+  o_color = vec4(apply_fog(res.rgb), res.a);
 }
