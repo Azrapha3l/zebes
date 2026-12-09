@@ -14,7 +14,12 @@ layout(push_constant) uniform Push {
   mat4 mvp;
   uint tev;   // index into the TEV state buffer, 0xFFFFFFFF = none
   uint flags; // bit 0: map 0 has a texture (used without TEV state)
+  uint fog[5];
+  uint pad;
+  vec4 clip_z; // projection row giving GX clip z
 } pc;
+
+out float gl_ClipDistance[2];
 
 layout(location = 0) out vec4 v_color;
 layout(location = 1) out vec4 v_tc[4];
@@ -22,6 +27,12 @@ layout(location = 5) out vec4 v_color1;
 
 void main() {
   gl_Position = pc.mvp * vec4(in_pos, 1.0);
+  // GX clips to -w <= z <= 0 and clamps screen depth to 24 bits; the depth buffer value comes from
+  // the viewport depth range (efb_mvp) and is clamped by depth clamping, so clip here.
+  // Based on Dolphin Source/Core/VideoCommon/VertexShaderGen.cpp (GPL-2.0-or-later).
+  float clip_depth = dot(pc.clip_z, vec4(in_pos, 1.0)) * (1.0 - 1e-7);
+  gl_ClipDistance[0] = clip_depth + gl_Position.w; // near
+  gl_ClipDistance[1] = -clip_depth;                // far
   gl_PointSize = 2.0; // points draw at the EFB scale; ignored for other topologies
   v_color = in_color;
   v_color1 = in_color1;

@@ -518,6 +518,35 @@ void GxFifoProcessor::apply_lighting(GxVertex& v, const std::array<float, 3>& n,
   }
 }
 
+std::array<std::uint16_t, 4> GxFifoProcessor::efb_scissor() const noexcept {
+  // Based on Dolphin Source/Core/VideoCommon/BPFunctions.cpp ComputeScissorRects (GPL-2.0-or-later).
+  // The corners and the offset (in units of two pixels) all carry GX's +342 bias, which cancels.
+  const std::uint32_t tl = m_bp_regs[0x20u], br = m_bp_regs[0x21u], off = m_bp_regs[0x59u];
+  if (tl == 0u && br == 0u) {
+    return {0, 0, 640, 528}; // never set
+  }
+  const int left = static_cast<int>((tl >> 12) & 0x7FFu), top = static_cast<int>(tl & 0x7FFu);
+  const int right = static_cast<int>((br >> 12) & 0x7FFu), bottom = static_cast<int>(br & 0x7FFu);
+  const int xoff = static_cast<int>(off & 0x1FFu) << 1, yoff = static_cast<int>((off >> 10) & 0x1FFu) << 1;
+  const int x0 = std::clamp(left - xoff, 0, 640), x1 = std::clamp(right - xoff + 1, 0, 640);
+  const int y0 = std::clamp(top - yoff, 0, 528), y1 = std::clamp(bottom - yoff + 1, 0, 528);
+  if (left > right || top > bottom || x1 <= x0 || y1 <= y0) {
+    return {0, 0, 0, 0};
+  }
+  return {static_cast<std::uint16_t>(x0), static_cast<std::uint16_t>(y0), static_cast<std::uint16_t>(x1 - x0),
+          static_cast<std::uint16_t>(y1 - y0)};
+}
+
+std::array<float, 4> GxFifoProcessor::efb_clip_z() const noexcept {
+  const float p4 = xf_float(0x1024), p5 = xf_float(0x1025);
+  for (std::uint32_t r = 0x1020u; r <= 0x1025u; ++r) {
+    if (xf_float(r) != 0.0f) {
+      return {0.0f, 0.0f, p4, p5};
+    }
+  }
+  return {0.0f, 0.0f, 1.0f, 0.0f};
+}
+
 std::array<float, 16> GxFifoProcessor::efb_mvp() const noexcept {
   // Row-major working matrices.
   float proj[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
@@ -543,8 +572,19 @@ std::array<float, 16> GxFifoProcessor::efb_mvp() const noexcept {
     std::memcpy(proj, m, sizeof(m));
   }
 
-  // GX clip z runs from -w (near) to 0 (far); Vulkan expects 0..w, so z' = z + w.
-  float vp[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
+  // GX clip z runs from -w (near) to 0 (far). The viewport maps it to 24-bit screen depth
+  // zs = far_z + z_range * z / w (XF 0x101F, 0x101C); the depth buffer stores zs / (2^24 - 1), so
+  // clip z' = (far_z * w + z_range * z) / (2^24 - 1), as Dolphin's vertex shader does (games use
+  // depth ranges to draw skies at the far end of the depth buffer). Values past 2^24 - 1 are
+  // clamped by depth clamping; GX's own -w..0 clipping uses clip distances (see clip_z).
+  //
+  // Based on Dolphin Source/Core/VideoCommon/VertexShaderGen.cpp (GPL-2.0-or-later).
+  float vp[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 1}, {0, 0, 0, 1}};
+  const float z_range = xf_float(0x101C), far_z = xf_float(0x101F);
+  if (z_range != 0.0f || far_z != 0.0f) {
+    vp[2][2] = z_range / 16777215.0f;
+    vp[2][3] = far_z / 16777215.0f;
+  }
   const float sx = xf_float(0x101A), sy = xf_float(0x101B);
   const float ox = xf_float(0x101D), oy = xf_float(0x101E);
   if (sx != 0.0f || sy != 0.0f) {
@@ -552,7 +592,6 @@ std::array<float, 16> GxFifoProcessor::efb_mvp() const noexcept {
     vp[0][3] = 2.0f * (ox - kViewportOffset) / kEfbWidth - 1.0f;
     vp[1][1] = 2.0f * sy / kEfbHeight;
     vp[1][3] = 2.0f * (oy - kViewportOffset) / kEfbHeight - 1.0f;
-    vp[2][3] = 1.0f;
   }
 
   std::array<float, 16> out{};
@@ -596,7 +635,8 @@ float gx_fog_amount(const GxDrawBatch& batch, float depth) noexcept {
   };
   const float a = fog_float(batch.fog[0]);
   const float c = fog_float(p3);
-  const float zs_f = std::clamp(batch.vp_far_z - batch.vp_z_range * (1.0f - depth), 0.0f, 16777215.0f);
+  // The depth buffer holds the 24-bit screen depth / (2^24 - 1) (see efb_mvp).
+  const float zs_f = std::clamp(depth * 16777215.0f, 0.0f, 16777215.0f);
   const std::int64_t zs = static_cast<std::int64_t>(zs_f);
   float ze = 0.0f;
   if (((p3 >> 20) & 1u) == 0u) { // perspective: ze = A / (B_mag - (zs >> B_shift)), A in units of 2^-24
@@ -1274,6 +1314,8 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       batch.first_vertex = static_cast<std::uint32_t>(m_pending_vertices.size());
       batch.vertex_count = vtx_cnt;
       batch.mvp = efb_mvp();
+      batch.clip_z = efb_clip_z();
+      batch.scissor = efb_scissor();
       const std::uint32_t zmode = m_bp_regs[0x40u];
       batch.z_enable = (zmode & 1u) != 0u;
       batch.z_func = static_cast<std::uint8_t>((zmode >> 1) & 7u);

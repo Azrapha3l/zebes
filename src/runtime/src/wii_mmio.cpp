@@ -83,7 +83,10 @@ constexpr std::uint32_t kCpCrGpLinkEnable = 0x0010u;
 constexpr std::uint32_t kPiFifoBase = 0xCC00300Cu;
 constexpr std::uint32_t kPiFifoEnd = 0xCC003010u;
 constexpr std::uint32_t kPiFifoWp = 0xCC003014u;
-constexpr std::uint32_t kFifoAddrMask = 0x03FFFFE0u;
+// Wii PI/CP FIFO pointers are physical addresses in MEM1 or MEM2 (Dolphin: GetPhysicalAddressMask);
+// bit 29 of the PI write pointer is the wrap flag.
+constexpr std::uint32_t kFifoAddrMask = 0x1FFFFFE0u;
+constexpr std::uint32_t kPiFifoWrapBit = 0x20000000u;
 
 } // namespace
 
@@ -567,11 +570,15 @@ void WiiHardwareMmio::trigger_pe_token_irq(std::uint16_t token, bool raise_irq) 
 void WiiHardwareMmio::advance_cpu_fifo(std::uint32_t bytes) {
   const std::uint32_t base = m_regs[kPiFifoBase] & kFifoAddrMask;
   const std::uint32_t end = m_regs[kPiFifoEnd] & kFifoAddrMask;
-  std::uint32_t wp = (m_regs[kPiFifoWp] & kFifoAddrMask) + bytes;
-  std::uint32_t wrap = m_regs[kPiFifoWp] & ~kFifoAddrMask;
-  if (end > base && wp >= end) {
+  // Based on Dolphin Source/Core/Core/HW/GPFifo.cpp UpdateGatherPipe (GPL-2.0-or-later): the burst
+  // just written sat at the write pointer; at the end (the FIFO's last burst) it returns to the base.
+  std::uint32_t wp = m_regs[kPiFifoWp] & kFifoAddrMask;
+  std::uint32_t wrap = m_regs[kPiFifoWp] & kPiFifoWrapBit;
+  if (wp == end && end > base) {
     wp = base;
-    wrap ^= 0x04000000u; // WRAP toggles each time the pointer returns to the base
+    wrap ^= kPiFifoWrapBit; // WRAP toggles each time the pointer returns to the base
+  } else {
+    wp += bytes;
   }
   m_regs[kPiFifoWp] = wrap | wp;
   check_cp_breakpoint();
@@ -1143,10 +1150,11 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
       m_wgp_buf[m_wgp_burst++] = static_cast<std::uint8_t>(value >> (8u * (size - 1u - k)));
       if (m_wgp_burst == 32u) {
         m_wgp_burst = 0u;
-        const std::uint32_t base = m_regs[kPiFifoBase] & kFifoAddrMask;
-        const std::uint32_t end = m_regs[kPiFifoEnd] & kFifoAddrMask;
+        // Every burst lands at the write pointer, wherever it points: GXRedirectWriteGatherPipe
+        // points it (base 0, end 0x04000000) at a RAM buffer that the CPU then fills through the
+        // pipe, e.g. skinned vertices.
         const std::uint32_t wp = m_regs[kPiFifoWp] & kFifoAddrMask;
-        if (m_mem != nullptr && base != 0u && end > base && wp >= base && wp + 32u <= end + 32u) {
+        if (m_mem != nullptr && wp != 0u) {
           m_mem->write_bytes(wp | 0x80000000u, m_wgp_buf.data(), m_wgp_buf.size());
         }
         advance_cpu_fifo(32u);
@@ -1161,6 +1169,12 @@ void WiiHardwareMmio::write_register(std::uint32_t addr, std::uint32_t size, std
                 "First MMIO write at 0x{:08X} = 0x{:X} (size={})", addr, value, size);
 
   std::uint32_t updated = insert_be_lane(m_regs[aligned], addr, size, value);
+  if (aligned == kPiFifoWp) {
+    // The SDK moves the write pointer only right after resetting the gather pipe through WPAR
+    // (SPR 921: GXRedirectWriteGatherPipe, GXRestoreWriteGatherPipe, GXSetCPUFifo), which drops a
+    // partial burst; bursts then start at the new pointer.
+    m_wgp_burst = 0u;
+  }
   if (aligned == 0xCC005020u) {
     // Writing ARDMA length starts DSP boot microcode -> DSP replies in DSP->CPU mailbox (0xCC005004).
     m_regs[0xCC005004u] = 0x8071FEEDu;

@@ -8,8 +8,6 @@ layout(set = 0, binding = 0) uniform sampler2D src;
 layout(push_constant) uniform Push {
   vec4 rect;
   uint mode; // bit 0 intensity, bit 1 EFB copy, bits 4-7 copy format, bit 8 EFB has alpha, bit 9 depth
-  uint pad;
-  vec2 zparams; // viewport far z, z range: GX depth = far - range * (1 - fragment depth)
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -24,7 +22,7 @@ void main() {
   uvec4 c = uvec4(clamp(round(s * 255.0), 0.0, 255.0));
   if ((pc.mode & 0x200u) != 0u) {
     // Depth copy: the 24-bit GX depth split high/middle/low byte into R/G/B.
-    uint z = uint(clamp(pc.zparams.x - pc.zparams.y * (1.0 - s.r), 0.0, 16777215.0));
+    uint z = uint(clamp(s.r * 16777215.0 + 0.5, 0.0, 16777215.0)); // depth = 24-bit screen z / (2^24 - 1)
     c = uvec4((z >> 16u) & 255u, (z >> 8u) & 255u, z & 255u, 255u);
   } else if ((pc.mode & 0x100u) == 0u) {
     c.a = 255u; // RGB8 / RGB565 EFB: no alpha channel

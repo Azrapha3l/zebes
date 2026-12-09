@@ -46,7 +46,7 @@
 - [x] **Stage 3Q — Playable First Rooms**: GX fog and color channel 1 (Vulkan and CPU reference), scripted Nunchuk stick with MP1 movement verified, IOS descriptor reuse (the KD "leak" was ours), MP1 audio levels measured, MP3 opening text confirmed as an effect (`72/72` unit tests)
 - [x] **Stage 3R — MP2 Past the Opening**: locked-cache DMA (SPR 922/923) so the THP decoder's output reaches RAM (MP2's intro movie plays; the "green screen" was empty YUV planes), EFB copy clears limited to the copied rectangle, indirect texturing in the Vulkan renderer, `--dump-batches` partial renders, MP3 cockpit pointer scripting (`73/73` unit tests)
 - [x] **Stage 3S — Frame Pacing**: 60 fps in MP1/MP2/MP3 gameplay — GX command processing on its own thread with queued PE interrupts, frame conversion on the render thread, inline guest memory fast path, exact quantize scales, flat MMIO registers, present per guest frame; `--profile` sampling profiler, pacing log, F12 problem reports, right-stick pointer (`76/76` unit tests)
-- [ ] **Stage 3T — Playtest Fixes**: graphics issues from hands-on F12 reports, save-slot thumbnails, MP3 cockpit console to the first landing
+- [ ] **Stage 3T — Playtest Fixes**: graphics issues from hands-on F12 reports, save-slot thumbnails, MP3 cockpit console to the first landing (done so far: EFB copy validity/formats, PE blend state, GX depth range and clipping, scissor, gather-pipe redirect so skinned models such as the gunship render; `77/77` unit tests)
 
 ## Milestone 4 — First Playable Game (*Metroid Prime*)
 - [ ] Boot and play `rs5mp1_p.dol` in-game

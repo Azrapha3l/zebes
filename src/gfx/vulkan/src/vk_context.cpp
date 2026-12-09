@@ -445,6 +445,16 @@ bool VkContext::create_logical_device(bool headless, std::string* error_out) {
   features2.pNext = &vk13;
   features2.features.logicOp = supported.logicOp;
   m_logic_op = supported.logicOp == VK_TRUE;
+  // gx.vert writes gl_ClipDistance; every desktop Vulkan GPU has both features.
+  if (supported.shaderClipDistance != VK_TRUE) {
+    if (error_out) {
+      *error_out = "Vulkan device lacks shaderClipDistance";
+    }
+    return false;
+  }
+  features2.features.shaderClipDistance = VK_TRUE;
+  features2.features.depthClamp = supported.depthClamp;
+  m_depth_clamp = supported.depthClamp == VK_TRUE;
 
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;

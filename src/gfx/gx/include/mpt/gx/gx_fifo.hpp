@@ -97,6 +97,10 @@ struct GxDrawBatch {
   std::uint32_t cmode0 = 0;
   std::uint32_t cmode1 = 0;
   std::uint8_t pixel_format = 0; // BP 0x43 bits 0-2: 0 RGB8_Z24, 1 RGBA6_Z24 (EFB has alpha), 2 RGB565_Z16
+  // GX clip z = dot(clip_z, view position); zero for batches that GX never clips (EFB clears).
+  std::array<float, 4> clip_z{};
+  // GX scissor (BP 0x20, 0x21, 0x59) in EFB pixels: x, y, width, height. EFB clears ignore it.
+  std::array<std::uint16_t, 4> scissor{0, 0, 640, 528};
   float vp_z_range = 16777215.0f;
   float vp_far_z = 16777215.0f;
 };
@@ -239,6 +243,9 @@ private:
   std::int32_t capture_tev();
   bool fetch_attr(std::uint32_t array, std::uint32_t index, std::uint8_t* dst, std::uint32_t size);
   std::array<float, 16> efb_mvp() const noexcept;
+  // Row of the projection giving GX clip z (clipped to -w..0) from the view-space position.
+  std::array<float, 4> efb_clip_z() const noexcept;
+  std::array<std::uint16_t, 4> efb_scissor() const noexcept;
   float xf_float(std::uint16_t addr) const noexcept;
   std::int32_t stage0_texture(std::uint8_t& wrap_s, std::uint8_t& wrap_t);
   void capture_efb_copy(std::uint32_t copy_cmd);

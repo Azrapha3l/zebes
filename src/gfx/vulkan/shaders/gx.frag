@@ -31,8 +31,6 @@ layout(push_constant) uniform Push {
   uint tev;
   uint flags;
   uint fog[5]; // BP 0xEE A, 0xEF B magnitude, 0xF0 B shift, 0xF1 C/projection/function, 0xF2 color
-  float vp_z_range;
-  float vp_far_z;
 } pc;
 
 float fog_float(uint v) {
@@ -48,7 +46,7 @@ vec3 apply_fog(vec3 rgb) {
   }
   float a = fog_float(pc.fog[0]);
   float c = fog_float(p3);
-  float zs_f = clamp(pc.vp_far_z - pc.vp_z_range * (1.0 - gl_FragCoord.z), 0.0, 16777215.0);
+  float zs_f = clamp(gl_FragCoord.z * 16777215.0, 0.0, 16777215.0); // depth = 24-bit screen z / (2^24 - 1)
   int zs = int(zs_f);
   float ze;
   if (((p3 >> 20) & 1u) == 0u) {

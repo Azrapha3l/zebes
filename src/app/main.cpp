@@ -449,8 +449,47 @@ int main(int argc, char** argv) {
           const auto& v = snap.vertices[b.first_vertex];
           std::fprintf(f, " v0=(%.2f,%.2f,%.2f) rgba=(%.2f,%.2f,%.2f,%.2f) uv=(%.3f,%.3f)", v.pos[0], v.pos[1],
                        v.pos[2], v.color[0], v.color[1], v.color[2], v.color[3], v.uv[0], v.uv[1]);
+          // View-space extent of the batch: a model collapsed to a point has a zero extent.
+          float ext = 0.0f;
+          for (std::uint32_t k = 1; k < b.vertex_count && b.first_vertex + k < snap.vertices.size(); ++k) {
+            const auto& w = snap.vertices[b.first_vertex + k];
+            for (int c = 0; c < 3; ++c) {
+              ext = std::max(ext, w.pos[c] > v.pos[c] ? w.pos[c] - v.pos[c] : v.pos[c] - w.pos[c]);
+            }
+          }
+          std::fprintf(f, " ext=%.3f", ext);
+          // Clip-space depth of v0: host depth (z/w) and GX clip z/w (-1..0 is inside).
+          float cz = b.mvp[14], cw = b.mvp[15], gz = b.clip_z[3];
+          for (int c = 0; c < 3; ++c) {
+            cz += b.mvp[static_cast<std::size_t>(c * 4 + 2)] * v.pos[c];
+            cw += b.mvp[static_cast<std::size_t>(c * 4 + 3)] * v.pos[c];
+            gz += b.clip_z[static_cast<std::size_t>(c)] * v.pos[c];
+          }
+          if (cw != 0.0f) {
+            std::fprintf(f, " d=%.7f gz=%.5f w=%.3f", cz / cw, gz / cw, cw);
+          }
+          // Screen bounds (EFB pixels) of the batch's vertices in front of the camera.
+          float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
+          for (std::uint32_t k = 0; k < b.vertex_count && b.first_vertex + k < snap.vertices.size(); ++k) {
+            const auto& w = snap.vertices[b.first_vertex + k];
+            float c4[4];
+            for (int r = 0; r < 4; ++r) {
+              c4[r] = b.mvp[static_cast<std::size_t>(12 + r)];
+              for (int c = 0; c < 3; ++c) {
+                c4[r] += b.mvp[static_cast<std::size_t>(c * 4 + r)] * w.pos[c];
+              }
+            }
+            if (c4[3] > 1e-6f) {
+              const float sx = (c4[0] / c4[3] * 0.5f + 0.5f) * 640.0f, sy = (c4[1] / c4[3] * 0.5f + 0.5f) * 528.0f;
+              bx0 = std::min(bx0, sx); by0 = std::min(by0, sy); bx1 = std::max(bx1, sx); by1 = std::max(by1, sy);
+            }
+          }
+          if (bx1 >= bx0) {
+            std::fprintf(f, " bb=%.0f,%.0f,%.0f,%.0f", bx0, by0, bx1, by1);
+          }
         }
         std::fprintf(f, " cm=%04X/%03X", b.cmode0 & 0xFFFFu, b.cmode1 & 0x1FFu);
+        std::fprintf(f, " sc=%u,%u,%u,%u", b.scissor[0], b.scissor[1], b.scissor[2], b.scissor[3]);
         if (b.tev >= 0 && static_cast<std::size_t>(b.tev) < snap.tev_states.size()) {
           const auto& t = snap.tev_states[static_cast<std::size_t>(b.tev)];
           std::fprintf(f, " tev=%u", t.num_stages);
@@ -458,17 +497,19 @@ int main(int argc, char** argv) {
             std::fprintf(f, " [%06X %06X %03X]", t.color_env[s] & 0xFFFFFFu, t.alpha_env[s] & 0xFFFFFFu,
                          (t.order[s / 2u] >> ((s & 1u) ? 12u : 0u)) & 0xFFFu);
           }
-          std::fprintf(f, " maps=%d,%d,%d,%d c0=(%.2f,%.2f,%.2f) k=", t.texture[0], t.texture[1], t.texture[2],
-                       t.texture[3], t.regs[1][0], t.regs[1][1], t.regs[1][2]);
+          std::fprintf(f, " maps=%d,%d,%d,%d c0=(%.2f,%.2f,%.2f) c1=(%.2f,%.2f,%.2f) c2=(%.2f,%.2f,%.2f) k=", t.texture[0],
+                       t.texture[1], t.texture[2], t.texture[3], t.regs[1][0], t.regs[1][1], t.regs[1][2], t.regs[2][0],
+                       t.regs[2][1], t.regs[2][2], t.regs[3][0], t.regs[3][1], t.regs[3][2]);
           for (const auto& k : t.konst) {
             std::fprintf(f, "(%.2f,%.2f,%.2f,%.2f)", k[0], k[1], k[2], k[3]);
           }
           std::fprintf(f, " ksel=%06X,%06X", t.ksel[0] & 0xFFFFFFu, t.ksel[1] & 0xFFFFFFu);
         }
         if (((b.fog[3] >> 21) & 7u) != 0u) {
-          std::fprintf(f, " fog=%06X/%06X/%02X/%06X/%06X zr=%.0f far=%.0f", b.fog[0] & 0xFFFFFFu, b.fog[1] & 0xFFFFFFu,
-                       b.fog[2] & 0xFFu, b.fog[3] & 0xFFFFFFu, b.fog[4] & 0xFFFFFFu, b.vp_z_range, b.vp_far_z);
+          std::fprintf(f, " fog=%06X/%06X/%02X/%06X/%06X", b.fog[0] & 0xFFFFFFu, b.fog[1] & 0xFFFFFFu,
+                       b.fog[2] & 0xFFu, b.fog[3] & 0xFFFFFFu, b.fog[4] & 0xFFFFFFu);
         }
+        std::fprintf(f, " zr=%.0f far=%.0f", b.vp_z_range, b.vp_far_z);
         std::fprintf(f, "\n");
       }
       std::fclose(f);

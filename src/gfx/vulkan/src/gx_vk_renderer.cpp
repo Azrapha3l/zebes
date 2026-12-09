@@ -46,15 +46,13 @@ struct GxPush {
   std::uint32_t tev;
   std::uint32_t flags;
   std::uint32_t fog[5]; // BP 0xEE..0xF2
-  float vp_z_range;
-  float vp_far_z;
+  std::uint32_t pad = 0;
+  float clip_z[4]; // GX clip z row (gx.vert clip distances)
 };
 static_assert(sizeof(GxPush) <= 128u, "push constants must fit the guaranteed 128 bytes");
 struct BlitPush {
   float rect[4];
   std::uint32_t mode;
-  std::uint32_t pad = 0;
-  float zparams[2] = {16777215.0f, 16777215.0f}; // viewport far z, z range (depth copies)
 };
 
 template <std::size_t N>
@@ -212,6 +210,7 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   m_pipeline_cache = vk.pipeline_cache();
   m_swapchain_format = vk.swapchain_format();
   m_logic_op = vk.logic_op_enabled();
+  m_depth_clamp = vk.depth_clamp_enabled();
   if (m_device == VK_NULL_HANDLE || !m_vma) {
     if (error_out) *error_out = "VkContext not initialized for GxVulkanRenderer.";
     return false;
@@ -557,6 +556,8 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   rs.cullMode = VK_CULL_MODE_NONE;
   rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
   rs.lineWidth = 1.0f;
+  // GX clamps screen depth to 24 bits instead of clipping at the far plane (gx.vert).
+  rs.depthClampEnable = m_depth_clamp ? VK_TRUE : VK_FALSE;
   VkPipelineMultisampleStateCreateInfo ms{};
   ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
   ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -868,8 +869,8 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     d.z_func = batch.z_func;
     d.z_update = batch.z_update;
     d.fog = batch.fog;
-    d.vp_z_range = batch.vp_z_range;
-    d.vp_far_z = batch.vp_far_z;
+    d.clip_z = batch.clip_z;
+    d.scissor = batch.scissor;
     d.blend_key = pe_pipeline_key(batch, m_logic_op);
     if ((batch.cmode1 & (1u << 8)) != 0u && batch.pixel_format == 1u && (batch.cmode0 & (1u << 4)) != 0u) {
       MPT_LOG_FIRST(mpt::diag::LogCategory::Vulkan, mpt::diag::LogLevel::Info, "gx_const_dst_alpha", 0u,
@@ -953,8 +954,7 @@ void GxVulkanRenderer::begin_efb(VkCommandBuffer cmd, bool clear, const std::arr
   vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
-void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy, float vp_far_z,
-                                float vp_z_range) {
+void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy) {
   const auto it = m_copy_images.find(copy.dest);
   if (it == m_copy_images.end()) {
     return;
@@ -995,8 +995,6 @@ void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& c
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1,
                           depth ? &m_efb_depth_set : &m_efb_set, 0, nullptr);
   BlitPush push{};
-  push.zparams[0] = vp_far_z;
-  push.zparams[1] = vp_z_range;
   push.rect[0] = static_cast<float>(copy.left) / 640.0f;
   push.rect[1] = static_cast<float>(copy.top) / 528.0f;
   push.rect[2] = static_cast<float>(copy.left + copy.width) / 640.0f;
@@ -1287,12 +1285,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
       const auto& pass = frame->copies[next_copy++];
       const auto& cp = pass.copy;
       vkCmdEndRendering(cmd);
-      float vp_far = 16777215.0f, vp_range = 16777215.0f;
-      if (pass.draw_end > 0u && pass.draw_end <= frame->draws.size()) {
-        vp_far = frame->draws[pass.draw_end - 1u].vp_far_z;
-        vp_range = frame->draws[pass.draw_end - 1u].vp_z_range;
-      }
-      run_copy(cmd, cp, vp_far, vp_range);
+      run_copy(cmd, cp);
       // Depth written before the copy is read/written after it.
       image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepthStages, kDepthAccess, kDepthStages, kDepthAccess);
@@ -1319,6 +1312,13 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
       vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gx_layout, 1, 1, &draw_sets[di], 0, nullptr);
       bound_set = draw_sets[di];
     }
+    if (d.scissor[2] == 0u || d.scissor[3] == 0u) {
+      continue; // an empty GX scissor draws nothing
+    }
+    // GX scissor is in EFB pixels; the EFB target is kEfbScale times larger.
+    const VkRect2D dsc{{static_cast<std::int32_t>(d.scissor[0] * kEfbScale), static_cast<std::int32_t>(d.scissor[1] * kEfbScale)},
+                       {d.scissor[2] * kEfbScale, d.scissor[3] * kEfbScale}};
+    vkCmdSetScissor(cmd, 0, 1, &dsc);
     vkCmdSetDepthTestEnable(cmd, d.z_enable ? VK_TRUE : VK_FALSE);
     vkCmdSetDepthWriteEnable(cmd, d.z_enable && d.z_update ? VK_TRUE : VK_FALSE);
     // GX compare functions use the same order as VkCompareOp (NEVER .. ALWAYS).
@@ -1328,8 +1328,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     push.tev = d.tev;
     push.flags = d.flags;
     std::copy(d.fog.begin(), d.fog.end(), push.fog);
-    push.vp_z_range = d.vp_z_range;
-    push.vp_far_z = d.vp_far_z;
+    std::memcpy(push.clip_z, d.clip_z.data(), sizeof(push.clip_z));
     vkCmdPushConstants(cmd, m_gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                        &push);
     vkCmdDraw(cmd, d.count, 1, d.first, 0);

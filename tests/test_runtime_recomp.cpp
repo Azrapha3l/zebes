@@ -2285,7 +2285,7 @@ MPT_TEST(mmio_cp_fifo_breakpoint_raises_cp_interrupt) {
   mpt::rt::WiiHardwareMmio mmio;
   mmio.attach(mem);
   mem.write_u32(0xCC00300Cu, 0x00400000u); // PI FIFO base
-  mem.write_u32(0xCC003010u, 0x00400100u); // end (256 bytes)
+  mem.write_u32(0xCC003010u, 0x004000E0u); // end: the last burst (GXInitFifoBase: base + size - 4)
   mem.write_u32(0xCC003014u, 0x00400000u); // write pointer
 
   // GXEnableBreakPt: BP_LO/BP_HI = 0x00400040, CP_CR |= BP enable | BP interrupt | read enable.
@@ -2312,12 +2312,29 @@ MPT_TEST(mmio_cp_fifo_breakpoint_raises_cp_interrupt) {
   mem.write_u16(0xCC000002u, 0x0023u);
   MPT_CHECK_EQ(mmio.cp_breakpoints(), 2u);
 
-  // The write pointer wraps at the FIFO end and toggles WRAP.
+  // The burst stored at the FIFO end returns the write pointer to the base and toggles WRAP (bit 29).
   mem.write_u16(0xCC000002u, 0x0001u);
-  for (int i = 0; i < 48; ++i) {
+  for (int i = 0; i < 40; ++i) {
     mem.write_u32(0xCC008000u, 0u);
   }
-  MPT_CHECK_EQ(mem.read_u32(0xCC003014u), 0x04400000u);
+  MPT_CHECK_EQ(mem.read_u32(0xCC003014u), 0x004000E0u);
+  for (int i = 0; i < 8; ++i) {
+    mem.write_u32(0xCC008000u, 0u);
+  }
+  MPT_CHECK_EQ(mem.read_u32(0xCC003014u), 0x20400000u);
+
+  // GXRedirectWriteGatherPipe: base 0, end 0x04000000, the write pointer at a RAM buffer. Bursts
+  // are stored there, and moving the pointer drops a partial burst.
+  mem.write_u32(0xCC00300Cu, 0u);
+  mem.write_u32(0xCC003010u, 0x04000000u);
+  mem.write_u32(0xCC008000u, 0xDEADBEEFu);
+  mem.write_u32(0xCC003014u, 0x00500000u);
+  for (std::uint32_t i = 0; i < 8; ++i) {
+    mem.write_u32(0xCC008000u, 0x11110000u + i);
+  }
+  MPT_CHECK_EQ(mem.read_u32(0x80500000u), 0x11110000u);
+  MPT_CHECK_EQ(mem.read_u32(0x8050001Cu), 0x11110007u);
+  MPT_CHECK_EQ(mem.read_u32(0xCC003014u), 0x00500020u);
 }
 
 MPT_TEST(sdk_hle_wpad_pulsed_forced_buttons) {

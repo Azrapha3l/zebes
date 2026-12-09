@@ -3,15 +3,15 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-09 (Stage 3S — 60 fps: GX Commands on Their Own Thread, Faster Memory/Quantize/MMIO Paths, Present per Guest Frame, Guest Profiler, F12 Problem Reports)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3S verified; next: Stage 3T — fixes from hands-on play reports, save-slot thumbnails, MP3 landing)
+**Last Updated**: 2026-12-09 (Stage 3T, in progress — GX Depth Range and Clipping, Scissor, Gather-Pipe Redirect: MP1's Space Scene, Planet and Gunship Render)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3S verified; Stage 3T in progress — fixes from hands-on play reports, save-slot thumbnails, MP3 landing)
 
 ## 0. Claude / Developer Handoff Summary (Read First)
 
 - **Repository**: `C:\Projects\MPT\source` (GPL-3.0-or-later C++23 codebase; code from GPL-3.0-compatible `references/` may be adapted with credit (never NWiiRecomp), do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
 - **Toolchain & Shell**: Windows PowerShell 5.1 (never use `&&`/`||`), MSYS2 UCRT64 Clang (`C:\msys64\ucrt64\bin` MUST be prepended to `$env:Path` before running `cmake`, `ctest`, `clang++`, `mpt-build`, or `MetroidPrimeTrilogy.exe`).
 - **Build & Verify Commands**:
-  - Debug/Release unit tests (`76 passed, 0 failed`):
+  - Debug/Release unit tests (`77 passed, 0 failed`):
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-debug` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-debug --output-on-failure`
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-release` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-release --output-on-failure`
   - Game files (Stage 3L): `mpt-build files --data <dir> ...` now extracts the **whole game partition** next to the executable into `<dir>\game\` (`sys\boot.bin`, `bi2.bin`, `apploader.img`, `main.dol`, `fst.bin` + `files\<FST path>`, marker `game\extracted.ok`; resumable, `.part` files renamed when complete; 744 files / ~7.3 GB for R3ME01). The runtime serves all disc reads from those files (report line `Disc: Source=extracted Files=744`) and no longer needs `--rvz`; the image is only a fallback for installs that were not re-extracted (warns `run mpt-build files`). `C:\Projects\MPT\extracted\fe_boot\game\` is already extracted.
@@ -46,6 +46,15 @@
   - **Next Immediate Work (Stage 3T)**: hands-on play reports, save-slot thumbnails, MP3 landing. See section 2.
 
 ## 1. Completed Work (Verified)
+
+### Stage 3T (in progress) — Playtest Fixes: Depth, Clipping, Scissor, Skinned Models
+- **GX depth range**: the viewport's depth mapping (XF 0x101C/0x101F, `zs = far_z + z_range * z / w`) now drives the depth buffer, which stores `zs / 16777215` as on hardware (based on Dolphin `VertexShaderGen`/`VertexShaderManager`). Before, every draw used the full 0..1 range, so MP1's sky band (z range 16777 near the far plane) fought the world: the planet and stars turned black. Depth copies and the CPU reference use the same 24-bit value.
+- **GX clipping**: vertices are clipped at `-w <= z <= 0` with `gl_ClipDistance` and depth clamping (Dolphin's approach), instead of Vulkan's `0 <= z <= w`. The device now requires `shaderClipDistance` and enables `depthClamp` when present.
+- **Scissor**: BP 0x20/0x21 with the BP 0x59 offset set a per-draw scissor, scaled to the 2x EFB (based on Dolphin `BPFunctions.cpp`); render-to-texture passes no longer draw over the whole frame.
+- **Gather-pipe redirect (skinned models)**: `GXRedirectWriteGatherPipe` points the PI FIFO write pointer (base 0, end 0x04000000) at a RAM buffer; MP1's skinning writes its transformed positions and normals through the gather pipe into it. Bursts were stored only inside a FIFO with a non-zero base and the address mask dropped MEM2, so the buffers stayed zero and the gunship and Samus collapsed to nothing. Bursts now always land at the write pointer (Wii physical mask 0x1FFFFFFF, wrap flag bit 29, wrap at the end burst as in Dolphin `GPFifo.cpp`), and moving the write pointer drops a partial burst (the SDK resets the pipe through WPAR first). The gunship now renders in the intro.
+- **Report captures**: `prim` lines add extents, depth, bounding box, scissor and the depth band.
+- **Tests**: `77/77`; `mmio_cp_fifo_breakpoint_raises_cp_interrupt` now checks the end-burst wrap, the bit-29 WRAP flag and redirected bursts.
+- **Still open**: constant destination alpha, a leftover render-to-texture box at the lower left, mipmaps, the MP3 cockpit console, save-slot thumbnails.
 
 ### Stage 3S — Frame Pacing: 60 fps in All Three Games
 - **Measured first**: a pacing log (`Pacing: guest frame N fps, max ms, >20 ms, >40 ms` every 300 guest frames) showed openings at 59.9 fps but MP1 gameplay at 22-30 fps. A new sampling profiler (`--profile <file>`, ~1 kHz native stacks of the guest and GX threads, walked with StackWalk64 on a copy of the stack; `tools/profile_report.py` resolves them with `nm`) found the time.

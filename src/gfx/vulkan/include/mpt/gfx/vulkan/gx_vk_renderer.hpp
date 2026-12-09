@@ -105,8 +105,8 @@ private:
     std::uint8_t z_func = 7;
     bool z_update = false;
     std::array<std::uint32_t, 5> fog{};
-    float vp_z_range = 16777215.0f;
-    float vp_far_z = 16777215.0f;
+    std::array<float, 4> clip_z{};
+    std::array<std::uint16_t, 4> scissor{0, 0, 640, 528};
   };
   struct CopyPass {
     std::uint32_t draw_end = 0;
@@ -150,8 +150,7 @@ private:
   VkPipeline gx_pipeline(std::uint32_t blend_key);
   VkPipeline create_blit_pipeline(VkFormat color_format);
   void begin_efb(VkCommandBuffer cmd, bool clear, const std::array<float, 4>& color);
-  // `vp_far_z` / `vp_z_range`: the viewport depth mapping of the last draw before the copy (depth copies).
-  void run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy, float vp_far_z, float vp_z_range);
+  void run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy);
 
   VkDevice m_device = VK_NULL_HANDLE;
   VmaAllocator m_vma = nullptr;
@@ -174,6 +173,7 @@ private:
   VkSampler m_linear_clamp = VK_NULL_HANDLE;
   VkSampler m_nearest_clamp = VK_NULL_HANDLE; // EFB depth for depth copies
   bool m_logic_op = false;                    // VkContext::logic_op_enabled()
+  bool m_depth_clamp = false;                 // VkContext::depth_clamp_enabled()
   VkDescriptorPool m_static_pool = VK_NULL_HANDLE;
   VkDescriptorSet m_efb_set = VK_NULL_HANDLE;       // EFB color for present and copies
   VkDescriptorSet m_efb_depth_set = VK_NULL_HANDLE; // EFB depth for depth copies
