@@ -512,9 +512,9 @@ void WiiHardwareMmio::trigger_vi_retrace_irq() {
   constexpr std::uint32_t kViDiAddrs[4] = {0xCC002030u, 0xCC002034u, 0xCC002038u, 0xCC00203Cu};
   bool fired = false;
   for (std::uint32_t reg_addr : kViDiAddrs) {
-    auto it = m_regs.find(reg_addr);
-    if (it != m_regs.end() && (it->second & 0x10000000u) != 0u) {
-      it->second |= 0x80000000u; // VI_DI active interrupt bit (15 in big-endian u16)
+    std::uint32_t& di = m_regs[reg_addr];
+    if ((di & 0x10000000u) != 0u) {
+      di |= 0x80000000u; // VI_DI active interrupt bit (15 in big-endian u16)
       fired = true;
     }
   }

@@ -96,7 +96,7 @@ std::vector<LogEntry> get_recent_logs(std::size_t max_entries = 128);
 
 #define MPT_LOG_FIRST(cat, level, site_id, key, ...)                       \
   do {                                                                     \
-    if (::mpt::diag::should_log_first((site_id), static_cast<std::uint32_t>(key))) { \
+    if (static_cast<std::uint8_t>(level) >= static_cast<std::uint8_t>(::mpt::diag::get_log_level()) &&         ::mpt::diag::should_log_first((site_id), static_cast<std::uint32_t>(key))) { \
       ::mpt::diag::log_fmt((cat), (level), __VA_ARGS__);                   \
     }                                                                      \
   } while (0)

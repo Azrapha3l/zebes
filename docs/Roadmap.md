@@ -26,7 +26,7 @@
 - [x] Execute verified recompiled functions (`0x80006210`, `0x803A4E90`, `0x80390248`) from `rs5fe_p.dol` natively in `mpt_runtime` (`POC_ALL_PASSED`, plus 20/20 `mpt_unit_tests`)
 - [x] Establish Revolution OS runtime foundation (`WiiOsRuntime` boot globals, MEM1/MEM2 dispatch, `PpcContext` / `PpcFpr`, GQR quantization helpers) — OS syscall/module HLE expansion continues in Milestone 3
 
-## Milestone 3 — Initial Game Boot *(Stage 3R Complete; In Progress)*
+## Milestone 3 — Initial Game Boot *(Stage 3S Complete; In Progress)*
 - [x] **Stage 3A — Launcher / Preparer / Link-Kit Split**: `MPT-Launcher` (SDLRenderer3 UI, zero Vulkan), `mpt-build` (`check`/`files`/`code`), `mpt-shaderprep` (headless Vulkan), `mpt_app_runtime` + `link-kit/` + `mpt_gamelib_tables` ABI (CMake never builds the game EXE)
 - [x] **Stage 3B — Live Full-Binary Boot Bring-Up & Wii Hardware MMIO**: Full `rs5fe_p.dol` (`19,670` functions, 40 chunks) linked into `mpt_fe.dll` + `MetroidPrimeTrilogy.exe`; `WiiHardwareMmio` (`0xCC00xxxx` / `0xCD00xxxx`), `SdkHleManager`, and `RuntimeDispatcher::run()` verified through `__start` -> `OSInit` -> `__init_cpp` -> game init (`TotalCalls=6201`, 53 MMIO registers, 26/26 unit tests)
 - [x] **Stage 3C — Function/Switch Recovery & Hollywood IPC IRQ 27 (`DVDInit`/`SCInit`)**: Recovered `.ctors`/trampoline/`lis+addi` callbacks & `bctr` jump tables (`20,242` functions, 41 chunks), fixed `b .` UB, wired `mtmsr` IRQ 27 dispatch + `/dev/*` + `/shared2/sys/SYSCONF` (`TotalCalls=30001`, `MissingTargets=0`, `IpcRequests=30`, reached `VIGetRetraceCount`, 31/31 unit tests)
@@ -45,7 +45,8 @@
 - [x] **Stage 3P — Corruption Boots, Into the Game**: MEM1 arena placed above the DOL's stack (MP3's GX FIFO overlapped its stack), MP1 and MP3 reach gameplay with the HUD and MP2 plays its opening from the launcher, GX channel-0 lighting, lines/points, RSO jump tables resolved through relocations and functions split after imported tail calls (+212), `--watch-u32`, texture-triggered `--wpad-script`, periodic GPU screenshots (`71/71` unit tests)
 - [x] **Stage 3Q — Playable First Rooms**: GX fog and color channel 1 (Vulkan and CPU reference), scripted Nunchuk stick with MP1 movement verified, IOS descriptor reuse (the KD "leak" was ours), MP1 audio levels measured, MP3 opening text confirmed as an effect (`72/72` unit tests)
 - [x] **Stage 3R — MP2 Past the Opening**: locked-cache DMA (SPR 922/923) so the THP decoder's output reaches RAM (MP2's intro movie plays; the "green screen" was empty YUV planes), EFB copy clears limited to the copied rectangle, indirect texturing in the Vulkan renderer, `--dump-batches` partial renders, MP3 cockpit pointer scripting (`73/73` unit tests)
-- [ ] **Stage 3S — Landings**: MP3 cockpit console to the first landing, MP2 pacing past the intro, hands-on play check
+- [x] **Stage 3S — Frame Pacing**: 60 fps in MP1/MP2/MP3 gameplay — GX command processing on its own thread with queued PE interrupts, frame conversion on the render thread, inline guest memory fast path, exact quantize scales, flat MMIO registers, present per guest frame; `--profile` sampling profiler, pacing log, F12 problem reports, right-stick pointer (`76/76` unit tests)
+- [ ] **Stage 3T — Playtest Fixes**: graphics issues from hands-on F12 reports, save-slot thumbnails, MP3 cockpit console to the first landing
 
 ## Milestone 4 — First Playable Game (*Metroid Prime*)
 - [ ] Boot and play `rs5mp1_p.dol` in-game

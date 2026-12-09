@@ -9,7 +9,9 @@ namespace mpt::mem {
 GuestMemory::GuestMemory()
     : m_mem1(kMem1Size, 0),
       m_mem2(kMem2Size, 0),
-      m_locked_cache(kLockedCacheSize, 0) {}
+      m_locked_cache(kLockedCacheSize, 0),
+      m_mem1_data(m_mem1.data()),
+      m_mem2_data(m_mem2.data()) {}
 
 GuestMemory::~GuestMemory() = default;
 
@@ -106,7 +108,7 @@ bool GuestMemory::write_bytes(std::uint32_t addr, const void* src, std::size_t s
   return true;
 }
 
-std::uint8_t GuestMemory::read_u8(std::uint32_t addr) const noexcept {
+std::uint8_t GuestMemory::read_u8_slow(std::uint32_t addr) const noexcept {
   if (const auto* p = translate_ram(addr, 1)) {
     return *p;
   }
@@ -121,7 +123,7 @@ std::uint8_t GuestMemory::read_u8(std::uint32_t addr) const noexcept {
   return 0;
 }
 
-std::uint16_t GuestMemory::read_u16(std::uint32_t addr) const noexcept {
+std::uint16_t GuestMemory::read_u16_slow(std::uint32_t addr) const noexcept {
   if (const auto* p = translate_ram(addr, 2)) {
     return read_be16(p);
   }
@@ -136,7 +138,7 @@ std::uint16_t GuestMemory::read_u16(std::uint32_t addr) const noexcept {
   return 0;
 }
 
-std::uint32_t GuestMemory::read_u32(std::uint32_t addr) const noexcept {
+std::uint32_t GuestMemory::read_u32_slow(std::uint32_t addr) const noexcept {
   if (const auto* p = translate_ram(addr, 4)) {
     return read_be32(p);
   }
@@ -151,7 +153,7 @@ std::uint32_t GuestMemory::read_u32(std::uint32_t addr) const noexcept {
   return 0;
 }
 
-std::uint64_t GuestMemory::read_u64(std::uint32_t addr) const noexcept {
+std::uint64_t GuestMemory::read_u64_slow(std::uint32_t addr) const noexcept {
   if (const auto* p = translate_ram(addr, 8)) {
     return read_be64(p);
   }
@@ -161,15 +163,7 @@ std::uint64_t GuestMemory::read_u64(std::uint32_t addr) const noexcept {
   return 0;
 }
 
-float GuestMemory::read_f32(std::uint32_t addr) const noexcept {
-  return std::bit_cast<float>(read_u32(addr));
-}
-
-double GuestMemory::read_f64(std::uint32_t addr) const noexcept {
-  return std::bit_cast<double>(read_u64(addr));
-}
-
-void GuestMemory::write_u8(std::uint32_t addr, std::uint8_t value) noexcept {
+void GuestMemory::write_u8_slow(std::uint32_t addr, std::uint8_t value) noexcept {
   if (auto* p = translate_ram(addr, 1)) {
     *p = value;
     return;
@@ -185,7 +179,7 @@ void GuestMemory::write_u8(std::uint32_t addr, std::uint8_t value) noexcept {
                 "write_u8_unmapped", addr, "Unmapped write_u8 at 0x{:08X} = 0x{:02X}", addr, value);
 }
 
-void GuestMemory::write_u16(std::uint32_t addr, std::uint16_t value) noexcept {
+void GuestMemory::write_u16_slow(std::uint32_t addr, std::uint16_t value) noexcept {
   if (auto* p = translate_ram(addr, 2)) {
     write_be16(p, value);
     return;
@@ -201,7 +195,7 @@ void GuestMemory::write_u16(std::uint32_t addr, std::uint16_t value) noexcept {
                 "write_u16_unmapped", addr, "Unmapped write_u16 at 0x{:08X} = 0x{:04X}", addr, value);
 }
 
-void GuestMemory::write_u32(std::uint32_t addr, std::uint32_t value) noexcept {
+void GuestMemory::write_u32_slow(std::uint32_t addr, std::uint32_t value) noexcept {
   if (auto* p = translate_ram(addr, 4)) {
     write_be32(p, value);
     return;
@@ -217,7 +211,7 @@ void GuestMemory::write_u32(std::uint32_t addr, std::uint32_t value) noexcept {
                 "write_u32_unmapped", addr, "Unmapped write_u32 at 0x{:08X} = 0x{:08X}", addr, value);
 }
 
-void GuestMemory::write_u64(std::uint32_t addr, std::uint64_t value) noexcept {
+void GuestMemory::write_u64_slow(std::uint32_t addr, std::uint64_t value) noexcept {
   if (auto* p = translate_ram(addr, 8)) {
     write_be64(p, value);
     return;
@@ -232,14 +226,6 @@ void GuestMemory::write_u64(std::uint32_t addr, std::uint64_t value) noexcept {
   notify_unmapped(addr, true);
   MPT_LOG_FIRST(mpt::diag::LogCategory::Memory, mpt::diag::LogLevel::Warn,
                 "write_u64_unmapped", addr, "Unmapped write_u64 at 0x{:08X}", addr);
-}
-
-void GuestMemory::write_f32(std::uint32_t addr, float value) noexcept {
-  write_u32(addr, std::bit_cast<std::uint32_t>(value));
-}
-
-void GuestMemory::write_f64(std::uint32_t addr, double value) noexcept {
-  write_u64(addr, std::bit_cast<std::uint64_t>(value));
 }
 
 } // namespace mpt::mem

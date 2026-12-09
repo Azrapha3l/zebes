@@ -1,6 +1,7 @@
 add_library(mpt_gx STATIC
   src/gx_types.cpp
   src/gx_fifo.cpp
+  src/gx_async.cpp
   src/gx_soft_raster.cpp
   src/gx_texture.cpp
 )

@@ -3,15 +3,15 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-09 (Stage 3R — Locked-Cache DMA (MP2 THP Movies Play), Rectangle-Only EFB Copy Clears, Indirect Texturing, MP3 Cockpit Pointer)
-**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3R verified; next: Stage 3S — MP3 landing, MP2 pacing past the intro, hands-on play check)
+**Last Updated**: 2026-12-09 (Stage 3S — 60 fps: GX Commands on Their Own Thread, Faster Memory/Quantize/MMIO Paths, Present per Guest Frame, Guest Profiler, F12 Problem Reports)
+**Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3S verified; next: Stage 3T — fixes from hands-on play reports, save-slot thumbnails, MP3 landing)
 
 ## 0. Claude / Developer Handoff Summary (Read First)
 
 - **Repository**: `C:\Projects\MPT\source` (clean MIT-compatible C++23 codebase; do NOT copy GPL code from `references/`, do NOT modify `C:\Projects\EoW\EoW-Recomp` or `C:\Projects\MPT\rom\Metroid Prime Trilogy (USA).rvz`, and NEVER let CMake build `MetroidPrimeTrilogy.exe` — only `mpt-build` / `MPT-Launcher` builds it from `link-kit/`).
 - **Toolchain & Shell**: Windows PowerShell 5.1 (never use `&&`/`||`), MSYS2 UCRT64 Clang (`C:\msys64\ucrt64\bin` MUST be prepended to `$env:Path` before running `cmake`, `ctest`, `clang++`, `mpt-build`, or `MetroidPrimeTrilogy.exe`).
 - **Build & Verify Commands**:
-  - Debug/Release unit tests (`73 passed, 0 failed`):
+  - Debug/Release unit tests (`76 passed, 0 failed`):
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-debug` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-debug --output-on-failure`
     - `cmake --build C:\Projects\MPT\source\build\windows-ucrt64-clang-release` then `ctest --test-dir C:\Projects\MPT\source\build\windows-ucrt64-clang-release --output-on-failure`
   - Game files (Stage 3L): `mpt-build files --data <dir> ...` now extracts the **whole game partition** next to the executable into `<dir>\game\` (`sys\boot.bin`, `bi2.bin`, `apploader.img`, `main.dol`, `fst.bin` + `files\<FST path>`, marker `game\extracted.ok`; resumable, `.part` files renamed when complete; 744 files / ~7.3 GB for R3ME01). The runtime serves all disc reads from those files (report line `Disc: Source=extracted Files=744`) and no longer needs `--rvz`; the image is only a fallback for installs that were not re-extracted (warns `run mpt-build files`). `C:\Projects\MPT\extracted\fe_boot\game\` is already extracted.
@@ -42,9 +42,20 @@
   - Stage 3P tools: `--watch-u32 <hex addr>` logs every change of a guest word at call boundaries with the innermost function (or caller body) and the guest call stack (found the MP3 stall); `--screenshot-every N` with `--screenshot <dir>` writes `shot_<guestframe>.ppm` every N host frames; `--wpad-script` steps `p<N>:x,y` (after A press N is released) and `t<hash>:x,y` (first frame using a texture with that content hash, `--boot-test`); scripted pointers also work in the windowed runtime; frame summaries list texture hashes.
   - Stage 3Q (Release, guarded): MP1 from its hand-off with `--wpad-script "6800:0,1,s;8600:1,0,s"` walks forward and turns in the frigate's first room (the game shows its lock-on tutorial); MP1/MP2 GPU runs with fog and channel 1 `MissingTargets=0 VulkanValidationErrors=0`; MP1 audio over 150 s peaks at -8 to -11 dBFS with -24 to -28 dBFS RMS in gameplay, no clipping, balanced stereo.
   - Stage 3R (Release, guarded): MP2 from its hand-off plays its THP intro (loading / scanning / target found / analyzing / flight path set) and reaches the orbit shot of Aether on the GPU path (`Frames=21600 GuestXfbCopies=4034 MissingTargets=0 VulkanValidationErrors=0`); MP3 with `--wpad-script "4300:0,-0.8;6000:0.5,-0.8;7500:-0.5,-0.8"` pans the cockpit view (`GuestXfbCopies=11780 MissingTargets=0 VulkanValidationErrors=0`); MP1 unchanged (`MissingTargets=0 VulkanValidationErrors=0`).
-  - **Next Immediate Work (Stage 3S)**: MP3 landing, MP2 pacing past the intro, hands-on play check. See section 2.
+  - Stage 3S (Release, guarded, `--vk-validation`): MP1, MP2 and MP3 hold 59.8-60.1 guest fps in every 300-frame window after loading (MP1 frigate gameplay, MP2 past its intro into the landing, MP3 cockpit), `MissingTargets=0 VulkanValidationErrors=0`.
+  - **Next Immediate Work (Stage 3T)**: hands-on play reports, save-slot thumbnails, MP3 landing. See section 2.
 
 ## 1. Completed Work (Verified)
+
+### Stage 3S — Frame Pacing: 60 fps in All Three Games
+- **Measured first**: a pacing log (`Pacing: guest frame N fps, max ms, >20 ms, >40 ms` every 300 guest frames) showed openings at 59.9 fps but MP1 gameplay at 22-30 fps. A new sampling profiler (`--profile <file>`, ~1 kHz native stacks of the guest and GX threads, walked with StackWalk64 on a copy of the stack; `tools/profile_report.py` resolves them with `nm`) found the time.
+- **GX commands on their own thread** (`GxAsyncFeeder`): gather-pipe writes go to a lock-free ring in 32-byte bursts and a worker runs `GxFifoProcessor`, as the GPU consumes the FIFO beside the CPU; the backlog is bounded (1 MiB) like the real FIFO; PE finish/token interrupts are queued and raised on the guest thread at its interrupt checks. Windowed runs use it (`--gx-sync` turns it off; boot tests stay synchronous).
+- **Frame conversion on the render thread**: the snapshot is moved to the renderer and converted to GPU buffers in `prepare()`; the processor keeps last frame's buffer capacity instead of regrowing from empty.
+- **Faster guest paths**: inline guest memory accessors for cached MEM1/MEM2 (`GuestMemory::fast_ptr`); paired-single quantize scales built from exponent bits instead of `ldexp`; MMIO registers in flat arrays instead of a hash map; `MPT_LOG_FIRST` checks the log level before hashing; no 64-bit division per dispatched call. The game-library ID now re-configures when its ABI inputs change.
+- **Presentation**: the window presents once per new guest frame (even pacing on variable-refresh displays, no duplicate redraws), with a 50 ms timeout for the UI.
+- **Playtesting**: F12 / controller touchpad saves a problem report folder; the right stick places the pointer (the mouse only takes over when it moves); the welcome card no longer covers the game; `--vk-validation` / `--verbose` are no longer saved into `mpt.ini`.
+- **Result**: 59.8-60.1 fps in every window after loading in MP1 (frigate gameplay), MP2 (past the intro into the landing) and MP3 (cockpit); MP1 reaches first-person play on the frigate and MP2 the gunship's descent in the same host-frame budget.
+- **Tests**: `76/76` — new `gx_async_feeder_processes_commands_and_queues_pe_events`, `gqr_scale_factor_matches_ldexp_for_every_scale`, `wpad_hle_right_stick_places_and_recentres_pointer`.
 
 ### Stage 3R — MP2 Movies, EFB Copy Clears, Indirect Texturing
 - **MP2's green screen was an empty THP movie**: after the mission text MP2 plays a streamed THP movie (`RSO_ScriptStreamedMovie`); its Y (640x368) and U/V (320x184) I8 planes stayed zero, which the YUV->RGB TEV pass turns into flat green. The SDK's THP decoder works in the locked L1 cache and moves results with the cache DMA engine, and `mtspr DMA_U/DMA_L` (SPR 922/923) compiled to nothing. The recompiler now emits `ppc_cache_dma` (lines between physical memory and the locked cache at `0xE0000000`, length from DMA_U/DMA_L, completed at once; HID2 DMAQL reads 0). `PpcContext` gained `dma_u`/`dma_l`, so every module was regenerated. Found with the new `--dump-batches` partial renders and per-batch TEV/PE details in the frame summaries.
@@ -355,12 +366,13 @@
 
 ## 2. Next Immediate Stage (Stage 3Q — Playable First Rooms)
 
-**Target**: MP3 lands on its first planet, MP2 reaches its first room, and a hands-on play check.
+**Target**: graphics correctness from hands-on play (F12 reports), MP3's landing.
 
-1. **MP3 cockpit**: the pointer turns the view (pointing low pans down to the console and Samus's hands), but the landing needs the console activated; find the expected pointer target / button sequence and script it (`--wpad-script` with press or texture triggers).
-2. **MP2 pacing**: after the THP intro the orbit shot of Aether renders, but the guest ran ~4000 XFB copies in 21600 host frames; measure whether THP decoding or the movie's disc streaming holds the guest back, then continue to the landing.
-3. **Hands-on check**: play MP1's first room with keyboard/mouse and listen to the audio.
-4. **Renderer**: verify indirect texturing on MP2/MP3 effects against expectations, destination alpha, mipmaps, fog range adjustment; CPU frame dumps still ignore indirect texturing.
+1. **Playtest reports**: the user plays with F12 reports; fix what they show (reported earlier, before the 60 fps work: disappearing textures, Samus not visible). Compare EFB copy handling against Dolphin's behaviour (facts only).
+2. **Save-slot thumbnails**: the Trilogy menu's save slots draw black boxes where save images belong.
+3. **MP3 cockpit**: activate the console (the panel lights when pointed at; the confirm gesture is still unknown) to reach the first landing.
+4. **Renderer**: indirect texturing check on MP2/MP3 effects, destination alpha, mipmaps, fog range adjustment; occasional black GPU captures at transition frames.
+5. **Camera**: PrimeHack-style direct pitch/yaw control (Milestone 4).
 
 ## 3. Open Blockers / Notes
 - **Generated Game Code Kept External**: All extracted binaries (`C:\Projects\MPT\extracted\R3ME01\`) and generated C++ (`C:\Projects\MPT\extracted\recomp_fe\`, `poc_recomp\`) remain strictly outside `C:\Projects\MPT\source\`.
@@ -370,7 +382,7 @@
 - **Vulkan renderer**: both color channels are lit and fog is applied (Stage 3Q, without range adjustment); indirect texturing is evaluated (Stage 3R); no mipmaps or destination alpha (EFB alpha stays 1); samplers are linear; z-texture and the EFB copy pixel formats other than RGBA/intensity are treated as RGBA. Only the latest guest frame is rendered (frames the host misses are dropped). EFB copies are matched to later draws by destination address.
 - **Launcher menu timing**: real-time runs reach each menu screen at a different frame and A-press count; scripted walks key on screen textures (`t<hash>` steps). The headless host loop may run uncapped when the display is not being composited (the guest keeps real time; smoke-test `GuestXfbCopies` is then lower than `Frames`).
 - **WiiConnect24**: `/dev/net/kd` ioctls succeed without doing anything; the launcher polls `/dev/net/kd/request` (open, ioctl 2, close) several times a second.
-- **MP2**: runs slowly during and after its THP intro (see section 2).
+- **GX threading**: the worker reads display lists, vertex arrays and textures from guest memory up to 1 MiB of commands behind the guest, as real hardware can; `--gx-sync` restores in-line processing for comparison.
 - **Locked cache DMA**: transfers complete instantly; the DMA queue length in HID2 always reads 0.
 - **MEM1 arena**: starts at max(`.bss` end, initial stack top, `0x80640000`); the SDK's debugger stack area above `_stack_addr` is not reserved.
 - **NAND**: persisted under `<data>\nand\` (Stage 3N); a write is flushed when its file is closed, so a process killed with a file open loses that write. There is no Mii database (`RFL_DB.dat` is absent, as on a console where the Mii Channel was never used); file attributes are simplified (owner 0, group = maker code, read/write for everyone).

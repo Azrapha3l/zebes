@@ -185,6 +185,15 @@ void GxFifoProcessor::push_write(std::uint32_t size, std::uint32_t value) {
   try_consume();
 }
 
+void GxFifoProcessor::push_bytes(const std::uint8_t* data, std::size_t size) {
+  if (size == 0u) {
+    return;
+  }
+  m_buffer.insert(m_buffer.end(), data, data + size);
+  m_stats.bytes_received += size;
+  try_consume();
+}
+
 GxFifoProcessor::VtxLayout GxFifoProcessor::layout(std::uint8_t vat_idx) const noexcept {
   const std::uint8_t vat = vat_idx & 7u;
   // VCD_LO/HI are single registers shared by all eight vertex formats.
@@ -1047,6 +1056,10 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
         gx_remap_to_rect(m_pending_batches, left, top, static_cast<float>(width), static_cast<float>(height));
       }
       snap.clear_color = m_clear_color;
+      // The snapshot takes the pending buffers; give the next frame room for as much as this one
+      // so it does not regrow them from empty.
+      const std::size_t cap_v = m_pending_vertices.size(), cap_b = m_pending_batches.size(),
+                        cap_t = m_pending_texcoords.size(), cap_s = m_pending_tev.size();
       snap.vertices = std::move(m_pending_vertices);
       snap.batches = std::move(m_pending_batches);
       snap.textures = std::move(m_pending_textures);
@@ -1064,6 +1077,10 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       m_tex_keys.clear();
       m_pending_efb_copies.clear();
       m_present_first_batch = 0;
+      m_pending_vertices.reserve(cap_v + cap_v / 8u);
+      m_pending_batches.reserve(cap_b + cap_b / 8u);
+      m_pending_texcoords.reserve(cap_t + cap_t / 8u);
+      m_pending_tev.reserve(cap_s + cap_s / 8u);
       m_xfb_copy_cb(snap);
     } else {
       m_pending_vertices.clear();

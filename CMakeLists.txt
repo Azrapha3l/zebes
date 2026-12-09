@@ -59,6 +59,8 @@ set(_mpt_gamelib_inputs
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/mpt_recomp/src/ppc_decode.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/tools/mpt_recomp/src/emitter.cpp"
 )
+# Re-run configure when an ABI input changes, so the ID never goes stale.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_mpt_gamelib_inputs})
 set(_mpt_gamelib_hash_concat "")
 foreach(_f IN LISTS _mpt_gamelib_inputs)
   file(SHA256 "${_f}" _fhash)

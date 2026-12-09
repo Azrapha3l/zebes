@@ -383,4 +383,18 @@ void close_dynamic_library(void* handle) {
   }
 }
 
+void* open_current_thread() {
+  return nullptr;
+}
+
+void close_thread_handle(void*) {}
+
+int sample_thread_stack(void*, std::uintptr_t*, int) {
+  return 0;
+}
+
+bool module_from_address(std::uintptr_t, std::filesystem::path&, std::uintptr_t&) {
+  return false;
+}
+
 } // namespace mpt::platform

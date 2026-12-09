@@ -9,6 +9,7 @@
 #include "mpt/disc/static_module.hpp"
 #include "mpt/disc/extracted_disc.hpp"
 #include "mpt/disc/rvz_reader.hpp"
+#include "mpt/gx/gx_async.hpp"
 #include "mpt/gx/gx_fifo.hpp"
 #include "mpt/gx/gx_soft_raster.hpp"
 #include "mpt/gfx/vulkan/gx_vk_renderer.hpp"
@@ -38,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <mutex>
 #include <filesystem>
 #include <fstream>
@@ -73,6 +75,8 @@ struct CliOptions {
   bool realtime = false;      // --realtime: host-clock pacing in --boot-test
   bool deterministic = false; // --deterministic: call-count pacing in the windowed runtime
   int report_at = 0;          // --report-at N: save a problem report (as F12 does) at host frame N
+  bool gx_sync = false;       // --gx-sync: process GX commands on the guest thread in windowed runs
+  std::filesystem::path profile_path; // --profile <file>: sample the guest thread's native stack (~1 kHz)
   int smoke_frames = 8;
   std::uint64_t max_calls = 50000;
   std::uint64_t timeout_ms = 15000;
@@ -196,6 +200,10 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.smoke_frames = std::max(2, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--realtime") == 0) {
       opts.realtime = true;
+    } else if (std::strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
+      opts.profile_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--gx-sync") == 0) {
+      opts.gx_sync = true;
     } else if (std::strcmp(argv[i], "--report-at") == 0 && i + 1 < argc) {
       opts.report_at = std::max(1, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--deterministic") == 0) {
@@ -350,6 +358,9 @@ int main(int argc, char** argv) {
   mpt::rt::WiiOsRuntime os_runtime;
   mpt::rt::WiiHardwareMmio mmio;
   mpt::gx::GxFifoProcessor gx_fifo;
+  // Windowed runs process GX commands on their own thread (see GxAsyncFeeder); until it is
+  // started, writes go straight to gx_fifo on the guest thread.
+  mpt::gx::GxAsyncFeeder gx_feeder(gx_fifo);
   mpt::audio::AudioOutput audio;
   mpt::rt::SdkHleManager sdk_hle;
   mpt::rt::PpcContext ppc_ctx;
@@ -358,8 +369,8 @@ int main(int argc, char** argv) {
   mmio.attach(mem);
   // The console's NAND (saves, SYSCONF) lives next to the game data and persists across runs.
   mmio.set_nand_root(data_dir / "nand");
-  mmio.set_wgp_callback([&gx_fifo](std::uint32_t size, std::uint32_t value) {
-    gx_fifo.push_write(size, value);
+  mmio.set_wgp_callback([&gx_feeder](std::uint32_t size, std::uint32_t value) {
+    gx_feeder.push_write(size, value);
   });
   mpt::audio::WavWriter wav;
   if (!cli.dump_audio.empty() && !wav.open(cli.dump_audio, 32000u)) {
@@ -463,14 +474,35 @@ int main(int argc, char** argv) {
       frames_dumped.fetch_add(1, std::memory_order_relaxed);
     }
   };
-  gx_fifo.set_pe_finish_callback([&mmio]() { mmio.trigger_pe_finish_irq(); });
-  gx_fifo.set_pe_token_callback([&mmio](std::uint16_t tok, bool irq) {
-    mmio.trigger_pe_token_irq(tok, irq);
+  // PE interrupts: raised directly when GX runs on the guest thread, queued for the guest thread
+  // when it runs on the feeder's worker.
+  gx_fifo.set_pe_finish_callback([&mmio, &gx_feeder]() {
+    if (gx_feeder.running()) {
+      gx_feeder.queue_pe_finish();
+    } else {
+      mmio.trigger_pe_finish_irq();
+    }
   });
+  gx_fifo.set_pe_token_callback([&mmio, &gx_feeder](std::uint16_t tok, bool irq) {
+    if (gx_feeder.running()) {
+      gx_feeder.queue_pe_token(tok, irq);
+    } else {
+      mmio.trigger_pe_token_irq(tok, irq);
+    }
+  });
+  const std::function<void()> on_pe_finish = [&mmio]() { mmio.trigger_pe_finish_irq(); };
+  const std::function<void(std::uint16_t, bool)> on_pe_token = [&mmio](std::uint16_t tok, bool irq) {
+    mmio.trigger_pe_token_irq(tok, irq);
+  };
   dispatcher.set_irq_check_callback(
-      [&mmio, &guest_clock](const mpt::rt::RuntimeDispatcher& disp, mpt::rt::PpcContext& ctx,
-                            mpt::mem::GuestMemory& m) {
+      [&mmio, &guest_clock, &gx_feeder, &on_pe_finish, &on_pe_token](const mpt::rt::RuntimeDispatcher& disp,
+                                                                    mpt::rt::PpcContext& ctx,
+                                                                    mpt::mem::GuestMemory& m) {
         guest_clock.sync(ctx, mpt::platform::now_ns());
+        if (gx_feeder.running()) {
+          gx_feeder.flush();
+          gx_feeder.drain_events(on_pe_finish, on_pe_token);
+        }
         const std::uint32_t bus_hz = m.read_u32(0x800000F8u);
         mmio.advance_audio((static_cast<std::uint64_t>(ctx.tbu) << 32) | ctx.tbl,
                            bus_hz != 0u ? bus_hz / 4u : 60750000u);
@@ -656,7 +688,7 @@ int main(int argc, char** argv) {
     if (!cli.dump_frames_dir.empty() || cli.max_frames > 0u || !cli.wpad_script.empty()) {
       gx_fifo.set_xfb_copy_callback([&cli, &dispatcher, &dump_frame,
                                      applied = std::vector<bool>(cli.wpad_script.size(), false),
-                                     last_press = std::uint64_t{0}](const mpt::gx::GxFrameSnapshot& snap) mutable {
+                                     last_press = std::uint64_t{0}](mpt::gx::GxFrameSnapshot& snap) mutable {
         dump_frame(snap);
         const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
         if (!cli.wpad_script.empty() && presses != last_press) {
@@ -976,7 +1008,7 @@ int main(int argc, char** argv) {
   std::filesystem::path report_cpu_dir;
   std::atomic<bool> report_cpu_pending{false};
   gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame, &write_snapshot, &report_mutex,
-                                 &report_cpu_dir, &report_cpu_pending](const mpt::gx::GxFrameSnapshot& snap) {
+                                 &report_cpu_dir, &report_cpu_pending](mpt::gx::GxFrameSnapshot& snap) {
     dump_frame(snap);
     if (report_cpu_pending.exchange(false, std::memory_order_acq_rel)) {
       std::filesystem::path dir;
@@ -988,8 +1020,34 @@ int main(int argc, char** argv) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report: guest frame {} ({} draws) -> '{}'", snap.frame_index,
                    snap.batches.size(), dir.string());
     }
-    gx_renderer.submit_frame(snap);
+    const std::uint64_t snap_frame = snap.frame_index;
+    gx_renderer.submit_frame(std::move(snap)); // converted on the render thread
     guest_xfb_copies.fetch_add(1, std::memory_order_relaxed);
+    // Pacing: guest frame intervals (host clock), summarized every 300 guest frames.
+    static std::uint64_t last_ns = 0;
+    static std::uint64_t win_start = 0;
+    static std::uint32_t n = 0, slow = 0, very_slow = 0;
+    static std::uint64_t max_ns = 0;
+    const std::uint64_t t = mpt::platform::now_ns();
+    if (last_ns != 0u) {
+      const std::uint64_t d = t - last_ns;
+      max_ns = std::max(max_ns, d);
+      slow += d > 20'000'000u ? 1u : 0u;
+      very_slow += d > 40'000'000u ? 1u : 0u;
+    } else {
+      win_start = t;
+    }
+    last_ns = t;
+    if (++n == 300u) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Core,
+                   "Pacing: guest frame {} {:.1f} fps, max {:.1f} ms, >20 ms {}, >40 ms {}", snap_frame,
+                   300.0 * 1e9 / static_cast<double>(t - win_start), static_cast<double>(max_ns) / 1e6, slow,
+                   very_slow);
+      n = 0;
+      slow = very_slow = 0;
+      max_ns = 0;
+      win_start = t;
+    }
   });
 
   mpt::ui::ConfigMenu menu;
@@ -1017,6 +1075,10 @@ int main(int argc, char** argv) {
   menu.set_guest_running(run_guest);
   std::atomic<bool> guest_finished{false};
   std::thread guest_thread;
+  std::atomic<void*> profile_target{nullptr};
+  std::atomic<void*> profile_target_gx{nullptr};
+  std::atomic<bool> profile_stop{false};
+  std::thread profile_thread;
   mpt::rt::WpadHle wpad_input;
   if (run_guest) {
     sdk_hle.scan_and_install(mem, dispatcher, os_runtime);
@@ -1025,9 +1087,78 @@ int main(int argc, char** argv) {
     dispatcher.set_trace_enabled(cli.trace_calls);
     mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold, cli.wpad_pulse);
     start_guest_clock(!cli.deterministic);
-    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Starting guest at 0x{:08X} on the guest thread.",
-                 loaded_dol_entry);
+    if (!cli.gx_sync && !cli.deterministic) {
+      if (!cli.profile_path.empty()) {
+        gx_feeder.set_worker_start_hook([&profile_target_gx]() {
+          profile_target_gx.store(mpt::platform::open_current_thread(), std::memory_order_release);
+        });
+      }
+      gx_feeder.start();
+    }
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Starting guest at 0x{:08X} on the guest thread (GX on {}).",
+                 loaded_dol_entry, gx_feeder.running() ? "its own thread" : "the guest thread");
+    if (!cli.profile_path.empty()) {
+      profile_thread = std::thread([&]() {
+        // Raw samples: guest frame + up to 6 native return addresses (leaf first). Written as
+        // module+rva on exit; tools/profile_report.py resolves them to functions.
+        constexpr int kDepth = 6;
+        std::vector<std::array<std::uintptr_t, kDepth + 1>> samples;
+        std::vector<std::array<std::uintptr_t, kDepth + 1>> samples_gx;
+        samples.reserve(1u << 20);
+        while (!profile_stop.load(std::memory_order_acquire)) {
+          mpt::platform::sleep_until_ns(mpt::platform::now_ns() + 1'000'000u);
+          const auto take = [&](void* h, auto& out) {
+            if (h == nullptr) {
+              return;
+            }
+            std::array<std::uintptr_t, kDepth + 1> rec{};
+            rec[0] = static_cast<std::uintptr_t>(guest_xfb_copies.load(std::memory_order_relaxed));
+            if (mpt::platform::sample_thread_stack(h, rec.data() + 1, kDepth) > 0 && out.size() < (1u << 22)) {
+              out.push_back(rec);
+            }
+          };
+          take(profile_target.load(std::memory_order_acquire), samples);
+          take(profile_target_gx.load(std::memory_order_acquire), samples_gx);
+        }
+        std::map<std::uintptr_t, std::pair<std::string, std::uintptr_t>> mod_cache;
+        auto name_of = [&](std::uintptr_t pc) -> std::string {
+          std::filesystem::path mod;
+          std::uintptr_t base = 0;
+          if (pc == 0u || !mpt::platform::module_from_address(pc, mod, base)) {
+            return "?";
+          }
+          char buf[32];
+          std::snprintf(buf, sizeof(buf), "+%llx", static_cast<unsigned long long>(pc - base));
+          return mod.filename().string() + buf;
+        };
+        const auto write_samples = [&](const std::filesystem::path& path, const auto& recs) {
+          std::FILE* f = std::fopen(path.string().c_str(), "w");
+          if (f == nullptr) {
+            return;
+          }
+          for (const auto& rec : recs) {
+            std::fprintf(f, "%llu", static_cast<unsigned long long>(rec[0]));
+            for (int k = 1; k <= kDepth && rec[static_cast<std::size_t>(k)] != 0u; ++k) {
+              std::fprintf(f, " %s", name_of(rec[static_cast<std::size_t>(k)]).c_str());
+            }
+            std::fprintf(f, "\n");
+          }
+          std::fclose(f);
+        };
+        write_samples(cli.profile_path, samples);
+        if (!samples_gx.empty()) {
+          write_samples(std::filesystem::path(cli.profile_path.string() + ".gx"), samples_gx);
+        }
+        MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Profile: {} guest / {} GX samples -> '{}'", samples.size(),
+                     samples_gx.size(), cli.profile_path.string());
+        mpt::platform::close_thread_handle(profile_target.exchange(nullptr));
+        mpt::platform::close_thread_handle(profile_target_gx.exchange(nullptr));
+      });
+    }
     guest_thread = std::thread([&]() {
+      if (!cli.profile_path.empty()) {
+        profile_target.store(mpt::platform::open_current_thread(), std::memory_order_release);
+      }
       try {
         dispatcher.run(loaded_dol_entry, ppc_ctx, mem);
       } catch (const std::exception& e) {
@@ -1037,9 +1168,14 @@ int main(int argc, char** argv) {
     });
   }
   const auto stop_guest = [&]() {
+    profile_stop.store(true, std::memory_order_release);
+    if (profile_thread.joinable()) {
+      profile_thread.join();
+    }
     if (guest_thread.joinable()) {
       dispatcher.request_halt("Host shutdown");
       guest_thread.join();
+      gx_feeder.stop();
       MPT_LOG_INFO(mpt::diag::LogCategory::OS,
                    "Guest stopped: calls={} halt='{}' xfb_copies={} missing_targets={}",
                    dispatcher.total_calls(), dispatcher.halt_reason(),
@@ -1052,6 +1188,7 @@ int main(int argc, char** argv) {
   std::uint64_t last_ns = mpt::platform::now_ns();
   bool running = true;
   int rendered_frames = 0;
+  std::uint64_t last_presented_copies = 0;
   // The mouse drives the pointer only after it moves (or a button is held), so a cursor resting
   // over the window does not pin the pointer the right stick is moving.
   float last_mouse_x = -1.0f;
@@ -1236,6 +1373,17 @@ int main(int argc, char** argv) {
       }
     }
 
+    // Present once per new guest frame (even pacing on variable-refresh displays, no duplicate
+    // redraws). Time out so the UI keeps running while the guest is idle; smoke tests keep a
+    // fixed host-frame count.
+    if (run_guest && !cli.smoke_test && !menu.is_open()) {
+      const std::uint64_t deadline = mpt::platform::now_ns() + 50'000'000u;
+      while (guest_xfb_copies.load(std::memory_order_relaxed) == last_presented_copies &&
+             !guest_finished.load(std::memory_order_acquire) && mpt::platform::now_ns() < deadline) {
+        mpt::platform::sleep_until_ns(mpt::platform::now_ns() + 250'000u);
+      }
+      last_presented_copies = guest_xfb_copies.load(std::memory_order_relaxed);
+    }
     const mpt::diag::FrameStats stats = timer.stats();
     const bool frame_ok = vk.render_frame(
         [&](VkCommandBuffer cmd, std::uint32_t slot) { gx_renderer.prepare(cmd, slot); },

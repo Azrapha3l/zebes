@@ -19,11 +19,13 @@
 #include "mpt/runtime/os_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 #include "mpt/runtime/ppc_helpers.hpp"
+#include "mpt/gx/gx_async.hpp"
 #include "mpt/runtime/rso_modules.hpp"
 #include "mpt/runtime/sdk_hle.hpp"
 #include "mpt/runtime/wii_mmio.hpp"
 #include "mpt/runtime/wpad_hle.hpp"
 
+#include <cmath>
 #include <bit>
 #include <cstdint>
 #include <cstring>
@@ -2435,6 +2437,48 @@ MPT_TEST(wpad_hle_keyboard_mouse_fallback) {
   wpad.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, 0u, false);
   wpad.apply_keyboard_mouse(km);
   MPT_CHECK_EQ(wpad.state().buttons, 0u);
+}
+
+MPT_TEST(gx_async_feeder_processes_commands_and_queues_pe_events) {
+  mpt::gx::GxFifoProcessor fifo;
+  mpt::gx::GxAsyncFeeder feeder(fifo, 4096u);
+  fifo.set_pe_token_callback([&feeder](std::uint16_t tok, bool irq) { feeder.queue_pe_token(tok, irq); });
+  fifo.set_pe_finish_callback([&feeder]() { feeder.queue_pe_finish(); });
+  feeder.start();
+  // Enough LOAD_CP_REG commands to wrap the 8 KiB ring several times and hit the backlog bound.
+  for (int i = 0; i < 6000; ++i) {
+    feeder.push_write(1u, 0x08u);
+    feeder.push_write(1u, 0x50u);
+    feeder.push_write(4u, static_cast<std::uint32_t>(i));
+  }
+  feeder.push_write(1u, 0x61u);
+  feeder.push_write(4u, 0x4800002Au); // PE_TOKEN_INT 0x2A
+  feeder.push_write(1u, 0x61u);
+  feeder.push_write(4u, 0x45000002u); // PE_DONE (finish)
+  feeder.sync();
+  MPT_CHECK_EQ(fifo.stats().cp_writes, 6000u);
+  std::vector<int> order;
+  std::uint16_t token = 0;
+  feeder.drain_events([&]() { order.push_back(1); },
+                      [&](std::uint16_t t, bool irq) {
+                        token = t;
+                        order.push_back(irq ? 2 : 3);
+                      });
+  MPT_CHECK_EQ(token, 0x2Au);
+  MPT_CHECK(order == std::vector<int>({2, 1}));
+  feeder.stop();
+  // Stopped: writes go straight to the processor again.
+  feeder.push_write(1u, 0x08u);
+  feeder.push_write(1u, 0x50u);
+  feeder.push_write(4u, 1u);
+  MPT_CHECK_EQ(fifo.stats().cp_writes, 6001u);
+}
+
+MPT_TEST(gqr_scale_factor_matches_ldexp_for_every_scale) {
+  for (std::uint32_t sc = 0; sc < 64u; ++sc) {
+    const int exp = (sc & 0x20u) ? static_cast<int>(sc | ~0x3Fu) : static_cast<int>(sc & 0x1Fu);
+    MPT_CHECK(mpt::rt::gqr_scale_factor(sc) == std::ldexp(1.0f, exp));
+  }
 }
 
 MPT_TEST(wpad_hle_right_stick_places_and_recentres_pointer) {

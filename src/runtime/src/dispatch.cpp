@@ -312,7 +312,11 @@ bool RuntimeDispatcher::call(std::uint32_t guest_address,
                   m_total_calls, guest_address, ctx.lr, ctx.gpr[3], ctx.gpr[4]);
   }
 
-  if (m_vi_tick_interval > 0u && (m_total_calls % m_vi_tick_interval) == 0u &&
+  // Interval check without a 64-bit division per call when the interval is a power of two.
+  const std::uint64_t vi_iv = m_vi_tick_interval;
+  const bool vi_due = vi_iv != 0u && ((vi_iv & (vi_iv - 1u)) == 0u ? (m_total_calls & (vi_iv - 1u)) == 0u
+                                                                    : (m_total_calls % vi_iv) == 0u);
+  if (vi_due &&
       (ctx.msr & 0x8000u) != 0u && !m_in_irq && !m_halted) {
     if (m_vi_tick_cb) {
       m_vi_tick_cb();

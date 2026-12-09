@@ -167,7 +167,8 @@ struct GxFifoStats {
 
 using PeFinishCallback = std::function<void()>;
 using PeTokenCallback = std::function<void(std::uint16_t token, bool raise_irq)>;
-using XfbCopyCallback = std::function<void(const GxFrameSnapshot& frame)>;
+// The callback may move from the snapshot (the processor does not use it afterwards).
+using XfbCopyCallback = std::function<void(GxFrameSnapshot& frame)>;
 // Copies `size` bytes of guest memory at physical/effective `addr` into `dst`; false if unmapped.
 using MemoryReadFn = std::function<bool(std::uint32_t addr, std::uint8_t* dst, std::uint32_t size)>;
 
@@ -191,6 +192,8 @@ public:
   // being rasterized on the CPU (texture decoding only).
   void set_gpu_efb_copies(bool on) { m_gpu_efb_copies = on; }
   void push_write(std::uint32_t size, std::uint32_t value);
+  // Appends raw gather-pipe bytes and processes every complete command.
+  void push_bytes(const std::uint8_t* data, std::size_t size);
 
   const GxFifoStats& stats() const noexcept { return m_stats; }
   std::uint32_t cp_reg(std::uint8_t reg) const noexcept { return m_cp_regs[reg]; }

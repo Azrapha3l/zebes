@@ -4,6 +4,7 @@
 #include "mpt/runtime/ax_hle.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <deque>
@@ -117,7 +118,44 @@ private:
   std::int32_t handle_es_ioctlv(std::uint32_t ioctl, std::uint32_t va, std::uint32_t num_in);
 
   mpt::mem::GuestMemory* m_mem = nullptr;
-  std::unordered_map<std::uint32_t, std::uint32_t> m_regs;
+  // Register file: flat arrays for the hardware blocks at 0xCC00xxxx and 0xCD00xxxx (hit on every
+  // gather-pipe write and register poll), a map for anything else. Unwritten registers read 0.
+  class RegFile {
+  public:
+    std::uint32_t& operator[](std::uint32_t addr) {
+      if ((addr & 3u) == 0u) {
+        const std::uint32_t blk = addr >> 16;
+        const std::uint32_t idx = (addr & 0xFFFFu) >> 2;
+        if (blk == 0xCC00u || blk == 0xCD00u) {
+          const std::uint32_t slot = (blk == 0xCD00u ? 0x4000u : 0u) + idx;
+          if (m_touched[slot] == 0u) {
+            m_touched[slot] = 1u;
+            ++m_count;
+          }
+          return m_words[slot];
+        }
+      }
+      auto [it, inserted] = m_other.try_emplace(addr, 0u);
+      if (inserted) {
+        ++m_count;
+      }
+      return it->second;
+    }
+    void clear() {
+      std::fill(m_words.begin(), m_words.end(), 0u);
+      std::fill(m_touched.begin(), m_touched.end(), std::uint8_t{0});
+      m_other.clear();
+      m_count = 0;
+    }
+    std::size_t size() const noexcept { return m_count; }
+
+  private:
+    std::vector<std::uint32_t> m_words = std::vector<std::uint32_t>(0x8000u, 0u);
+    std::vector<std::uint8_t> m_touched = std::vector<std::uint8_t>(0x8000u, 0u);
+    std::unordered_map<std::uint32_t, std::uint32_t> m_other;
+    std::size_t m_count = 0;
+  };
+  RegFile m_regs;
   std::unordered_map<std::int32_t, VirtualFile> m_ios_fds;
   // In-memory NAND: files written or created by the guest during this session (path -> contents).
   std::map<std::string, std::vector<std::uint8_t>> m_nand;

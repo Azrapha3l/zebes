@@ -42,6 +42,9 @@ public:
 
   // Guest thread: converts a snapshot into GPU-ready draw data; the latest one is rendered.
   void submit_frame(const mpt::gx::GxFrameSnapshot& snap);
+  // Takes the snapshot over; it is converted on the render thread in prepare(), keeping that
+  // work off the thread that decodes GX commands.
+  void submit_frame(mpt::gx::GxFrameSnapshot&& snap);
   // Render thread, outside any rendering: uploads textures and renders the latest submitted frame
   // into the EFB target. `slot` is the frame-in-flight slot whose fence has signalled.
   void prepare(VkCommandBuffer cmd, std::uint32_t slot);
@@ -184,6 +187,8 @@ private:
 
   mutable std::mutex m_mutex;
   std::shared_ptr<Frame> m_pending;
+  std::shared_ptr<mpt::gx::GxFrameSnapshot> m_pending_snap;
+  std::shared_ptr<Frame> build_frame(const mpt::gx::GxFrameSnapshot& snap) const;
 
   std::uint64_t m_submitted_frames = 0;
   std::uint64_t m_rendered_frames = 0;

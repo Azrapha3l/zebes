@@ -81,4 +81,13 @@ void* open_dynamic_library(const std::filesystem::path& path, std::string* error
 void* get_library_symbol(void* handle, const char* symbol_name);
 void close_dynamic_library(void* handle);
 
+// Sampling profiler support. open_current_thread returns a handle another thread can sample;
+// sample_thread_stack suspends that thread, unwinds up to max_frames return addresses (leaf
+// first) and resumes it. It allocates nothing while the thread is suspended.
+void* open_current_thread();
+void close_thread_handle(void* handle);
+int sample_thread_stack(void* handle, std::uintptr_t* pcs, int max_frames);
+// The module containing addr and its load address.
+bool module_from_address(std::uintptr_t addr, std::filesystem::path& module, std::uintptr_t& base);
+
 } // namespace mpt::platform

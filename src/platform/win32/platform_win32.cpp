@@ -597,4 +597,142 @@ void close_dynamic_library(void* handle) {
   }
 }
 
+void* open_current_thread() {
+  HANDLE h = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                       THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0)) {
+    return nullptr;
+  }
+  return h;
+}
+
+void close_thread_handle(void* handle) {
+  if (handle != nullptr) {
+    CloseHandle(static_cast<HANDLE>(handle));
+  }
+}
+
+namespace {
+
+// Sampler stack walk support: the top of the sampled thread's stack is copied while it is
+// suspended; StackWalk64 then reads that copy, and anything else through ReadProcessMemory,
+// which fails instead of faulting on a bad address.
+struct SampleStackCopy {
+  DWORD64 lo = 0;
+  DWORD64 hi = 0;
+  std::uint8_t data[64 * 1024];
+};
+thread_local SampleStackCopy* t_sample_copy = nullptr;
+
+BOOL CALLBACK sample_read_memory(HANDLE, DWORD64 addr, PVOID buf, DWORD size, LPDWORD bytes_read) {
+  const SampleStackCopy* c = t_sample_copy;
+  if (c != nullptr && addr >= c->lo && addr + size <= c->hi) {
+    std::memcpy(buf, c->data + (addr - c->lo), size);
+    *bytes_read = size;
+    return TRUE;
+  }
+  SIZE_T got = 0;
+  const BOOL ok = ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), buf, size, &got);
+  *bytes_read = static_cast<DWORD>(got);
+  return ok;
+}
+
+PVOID CALLBACK sample_function_table(HANDLE, DWORD64 addr) {
+  DWORD64 base = 0;
+  return RtlLookupFunctionEntry(addr, &base, nullptr);
+}
+
+DWORD64 CALLBACK sample_module_base(HANDLE, DWORD64 addr) {
+  DWORD64 base = 0;
+  return RtlLookupFunctionEntry(addr, &base, nullptr) != nullptr ? base : 0;
+}
+
+} // namespace
+
+int sample_thread_stack(void* handle, std::uintptr_t* pcs, int max_frames) {
+#if defined(_M_X64) || defined(__x86_64__)
+  HANDLE th = static_cast<HANDLE>(handle);
+  if (th == nullptr || max_frames <= 0) {
+    return 0;
+  }
+  struct ThreadBasicInfo {
+    LONG exit_status;
+    PVOID teb;
+    ULONG_PTR client_id[2];
+    ULONG_PTR affinity;
+    LONG priority;
+    LONG base_priority;
+  };
+  using NtQit = LONG(WINAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+  static const auto nt_qit = reinterpret_cast<NtQit>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread")));
+  ThreadBasicInfo tbi{};
+  if (nt_qit == nullptr || nt_qit(th, 0, &tbi, sizeof(tbi), nullptr) != 0 || tbi.teb == nullptr) {
+    return 0;
+  }
+  static thread_local SampleStackCopy* copy = new SampleStackCopy();
+  CONTEXT ctx{};
+  ctx.ContextFlags = CONTEXT_FULL;
+  if (SuspendThread(th) == static_cast<DWORD>(-1)) {
+    return 0;
+  }
+  bool have = false;
+  if (GetThreadContext(th, &ctx)) {
+    const auto* tib = static_cast<const NT_TIB*>(tbi.teb);
+    const auto stack_hi = reinterpret_cast<DWORD64>(tib->StackBase);
+    const auto stack_lo = reinterpret_cast<DWORD64>(tib->StackLimit);
+    if (ctx.Rsp >= stack_lo && ctx.Rsp < stack_hi) {
+      // Between RSP and the stack base the stack is committed: plain copy, no allocation.
+      const DWORD64 n = std::min<DWORD64>(stack_hi - ctx.Rsp, sizeof(copy->data));
+      std::memcpy(copy->data, reinterpret_cast<const void*>(ctx.Rsp), static_cast<std::size_t>(n));
+      copy->lo = ctx.Rsp;
+      copy->hi = ctx.Rsp + n;
+      have = true;
+    }
+  }
+  ResumeThread(th);
+  if (!have) {
+    return 0;
+  }
+  STACKFRAME64 frame{};
+  frame.AddrPC.Offset = ctx.Rip;
+  frame.AddrPC.Mode = AddrModeFlat;
+  frame.AddrStack.Offset = ctx.Rsp;
+  frame.AddrStack.Mode = AddrModeFlat;
+  frame.AddrFrame.Offset = ctx.Rbp;
+  frame.AddrFrame.Mode = AddrModeFlat;
+  t_sample_copy = copy;
+  int n = 0;
+  while (n < max_frames &&
+         StackWalk64(IMAGE_FILE_MACHINE_AMD64, GetCurrentProcess(), th, &frame, &ctx, sample_read_memory,
+                     sample_function_table, sample_module_base, nullptr) &&
+         frame.AddrPC.Offset >= 0x10000u) {
+    pcs[n++] = static_cast<std::uintptr_t>(frame.AddrPC.Offset);
+  }
+  t_sample_copy = nullptr;
+  return n;
+#else
+  (void)handle;
+  (void)pcs;
+  (void)max_frames;
+  return 0;
+#endif
+}
+
+bool module_from_address(std::uintptr_t addr, std::filesystem::path& module, std::uintptr_t& base) {
+  HMODULE mod = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(addr), &mod)) {
+    return false;
+  }
+  wchar_t buf[MAX_PATH];
+  const DWORD len = GetModuleFileNameW(mod, buf, MAX_PATH);
+  if (len == 0u) {
+    return false;
+  }
+  module = std::filesystem::path(std::wstring(buf, len));
+  base = reinterpret_cast<std::uintptr_t>(mod);
+  return true;
+}
+
 } // namespace mpt::platform

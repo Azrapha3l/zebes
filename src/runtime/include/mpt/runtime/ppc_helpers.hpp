@@ -239,7 +239,8 @@ inline std::uint64_t ppc_fctiwz(double a) noexcept {
 inline float gqr_scale_factor(std::uint32_t scale6) noexcept {
   // 6-bit signed exponent (-32..+31)
   const int exp = (scale6 & 0x20u) ? static_cast<int>(scale6 | ~0x3Fu) : static_cast<int>(scale6 & 0x1Fu);
-  return std::ldexp(1.0f, exp);
+  // 2^exp for exp in -32..31 is a normal float: build it from the exponent bits.
+  return std::bit_cast<float>(static_cast<std::uint32_t>(exp + 127) << 23);
 }
 
 inline float gqr_dequantize(const mpt::mem::GuestMemory& mem,

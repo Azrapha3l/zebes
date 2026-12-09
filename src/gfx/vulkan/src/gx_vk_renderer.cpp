@@ -603,7 +603,7 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
   m_vma = nullptr;
 }
 
-void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
+std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt::gx::GxFrameSnapshot& snap) const {
   auto frame = std::make_shared<Frame>();
   frame->clear_color = snap.clear_color;
   frame->efb_space = snap.efb_space;
@@ -782,8 +782,22 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
   // Batches cleared away by a copy are still drawn (copies need them); the final clearing copy
   // leaves only what follows it in the EFB, as on hardware.
 
+  return frame;
+}
+
+void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
+  auto frame = build_frame(snap);
   std::lock_guard<std::mutex> lock(m_mutex);
   m_pending = std::move(frame);
+  m_pending_snap.reset();
+  ++m_submitted_frames;
+}
+
+void GxVulkanRenderer::submit_frame(mpt::gx::GxFrameSnapshot&& snap) {
+  auto owned = std::make_shared<mpt::gx::GxFrameSnapshot>(std::move(snap));
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_pending_snap = std::move(owned);
+  m_pending.reset();
   ++m_submitted_frames;
 }
 
@@ -884,9 +898,14 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   });
 
   std::shared_ptr<Frame> frame;
+  std::shared_ptr<mpt::gx::GxFrameSnapshot> snap;
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     frame = std::move(m_pending);
+    snap = std::move(m_pending_snap);
+  }
+  if (snap) {
+    frame = build_frame(*snap);
   }
   const bool first_use = !m_efb_ready;
   if (first_use) {
