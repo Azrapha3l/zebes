@@ -36,11 +36,12 @@ PrimeHack's Trilogy implementation (GPL-2.0-or-later; since Stage 3T its MP1 Fps
 2. **Classic GameCube-Inspired Mode**:
    - Restores traditional single-stick movement + Lock-On + C-stick/D-pad beam/visor mapping where applicable, while keeping menu/cursor/motion actions accessible on standard buttons.
 
-## 5. Implemented: PrimeHack Dual-Stick Controls (Stage 3T, MP1)
+## 5. Implemented: PrimeHack Dual-Stick Controls (Stage 3T, MP1 and MP2)
 
-`Dual-Stick Controls` in the F1 menu (on by default; `dual_stick_controls` in `mpt.ini`) turns on a port of PrimeHack's FpsControls for Metroid Prime (Trilogy NTSC-U addresses, which match `rs5mp1_p.dol`):
+`Dual-Stick Controls` in the F1 menu (on by default; `dual_stick_controls` in `mpt.ini`) turns on a port of PrimeHack's FpsControls for Metroid Prime and Metroid Prime 2: Echoes (Trilogy NTSC-U addresses, which match `rs5mp1_p.dol` and `rs5mp2_p.dol`; 12 and 15 patches):
 - **Code patches at recompile time**: PrimeHack's instruction patches (pitch smoothing, floor pitch, reticle bounds, cursor, arm-cannon lag, beam/visor menus) are emitted by `mpt-recomp` behind runtime groups (`RuntimeDispatcher::patch_on`), with the beam-change assembly patch as a native hook. The game runs unpatched until the option is on, and boot tests never turn it on.
 - **Camera**: the right stick turns yaw/pitch at PrimeHack's default controller rates (horizontal 45, vertical 35, camera sensitivity 15); the runtime writes the player rotation and first-person pitch each `WPADRead`. Lock-on follows the camera, morph ball keeps the facing, menus leave the camera alone. `Invert X-Axis` / `Invert Y-Axis` and the sensitivity apply.
 - **Layout (play)**: RT fire (A), LT lock-on (Z), South jump (B), East fire (A), West morph ball (C), RB / North missile, D-pad visors (right Combat, up Scan, left Thermal, down X-Ray), LB + D-pad beams (up Power, right Wave, down Ice, left Plasma), Back map (1), Start pause (2), LB + Back/Start the -/+ menus, R3 recentres pitch, Guide Home.
+- **MP2**: the same layout; beams up Power, right Dark, down Light, left Annihilator; visors right Combat, up Scan, left Dark, down Echo.
 - **Layout (menus)**: South confirms (A), East cancels (B), D-pad moves; the right stick moves the pointer again.
-- **Still to do**: MP2 and MP3 (PrimeHack has MP2 patches at addresses that match `rs5mp2_p.dol`), mouse look, Spring Ball button.
+- **Still to do**: MP3 (PrimeHack's MP3 support uses a different control path), mouse look, Spring Ball button.

@@ -14,8 +14,10 @@ struct PrimeControlInput {
   float look_x = 0.0f;   // camera stick [-1, 1], positive = right
   float look_y = 0.0f;   // camera stick [-1, 1], positive = up
   bool recentre_pitch = false;
-  // Direct picks, PrimeHack's control order: beams 0..3 = Power, Wave, Ice, Plasma;
-  // visors 0..3 = Combat, Scan, Thermal, X-Ray. Bits 4/5 = next/previous.
+  // Direct picks, PrimeHack's control order: beams 0..3 = Power, Wave, Ice, Plasma (MP2: Power,
+  // Dark, Light, Annihilator); visors 0..3 = Combat, Scan, Thermal, X-Ray (MP2: Combat, Scan, Dark,
+  // Echo).
+  // Bits 4/5 = next/previous.
   std::uint8_t beam_ctl = 0;
   std::uint8_t visor_ctl = 0;
 };
@@ -27,14 +29,14 @@ struct PrimeControlSettings {
   bool invert_y = false;
 };
 
-// PrimeHack-style first-person controls for Metroid Prime (Trilogy, NTSC-U), ported from
+// PrimeHack-style first-person controls for Metroid Prime 1 and 2 (Trilogy, NTSC-U), ported from
 // PrimeHack Source/Core/Core/PrimeHack/Mods/FpsControls.cpp (GPL-2.0-or-later): the runtime owns
 // the camera yaw/pitch and writes them into the player each input sample, beams and visors are
 // picked directly, and the recompile-time code patches (code_patches.hpp) are switched on. The
 // game state is read at PrimeHack's addresses (AddressDBInit.cpp, "Prime 1 Trilogy").
 class PrimeControls {
 public:
-  enum class Game : std::uint8_t { None, Mp1 };
+  enum class Game : std::uint8_t { None, Mp1, Mp2 };
 
   static PrimeControls& instance();
 
@@ -53,10 +55,11 @@ public:
 
   // Code patch hook (patch_hook::kMp1BeamChange).
   static void mp1_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp2_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem); // patch_hook::kMp2BeamChange
 
 private:
   PrimeControls() = default;
-  void run_mp1(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt);
+  void run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt, std::uint32_t r13);
   void apply_patch_groups(bool enabled);
 };
 

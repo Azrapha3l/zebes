@@ -15,12 +15,19 @@ inline constexpr unsigned kMp1GunMove = 2;    // arm cannon follows the camera w
 inline constexpr unsigned kMp1BeamMenu = 3;   // no beam menu: beams are picked directly
 inline constexpr unsigned kMp1VisorMenu = 4;  // no visor menu: visors are picked directly
 inline constexpr unsigned kMp1BeamChange = 5; // beam selection from the runtime (hook)
+// Metroid Prime 2: Echoes (Trilogy, NTSC-U), the same patches at its own addresses.
+inline constexpr unsigned kMp2Fps = 6;
+inline constexpr unsigned kMp2GunMove = 7;
+inline constexpr unsigned kMp2BeamMenu = 8;
+inline constexpr unsigned kMp2VisorMenu = 9;
+inline constexpr unsigned kMp2BeamChange = 10;
 inline constexpr unsigned kCount = 16;
 } // namespace patch_group
 
 namespace patch_hook {
 inline constexpr unsigned kNone = 0;
 inline constexpr unsigned kMp1BeamChange = 1;
+inline constexpr unsigned kMp2BeamChange = 2;
 inline constexpr unsigned kCount = 8;
 } // namespace patch_hook
 

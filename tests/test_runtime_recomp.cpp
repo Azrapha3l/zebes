@@ -531,6 +531,29 @@ MPT_TEST(recomp_emits_halt_for_infinite_self_loop) {
   std::filesystem::remove_all(tmp_dir);
 }
 
+MPT_TEST(code_patch_lists_cover_mp1_and_mp2_with_their_own_groups) {
+  namespace pg = mpt::rt::patch_group;
+  const auto mp1 = mpt::recomp::code_patches_for("mpt_mp1");
+  const auto mp2 = mpt::recomp::code_patches_for("mpt_mp2");
+  MPT_CHECK_EQ(mp1.size(), 12u);
+  MPT_CHECK_EQ(mp2.size(), 15u);
+  MPT_CHECK(mpt::recomp::code_patches_for("mpt_mp1_some_rso").empty());
+  MPT_CHECK(mpt::recomp::code_patches_for("mpt_mp3").empty());
+  for (const auto& p : mp1) {
+    MPT_CHECK(p.group >= pg::kMp1Fps && p.group <= pg::kMp1BeamChange);
+  }
+  std::size_t hooks = 0;
+  for (const auto& p : mp2) {
+    MPT_CHECK(p.group >= pg::kMp2Fps && p.group <= pg::kMp2BeamChange && p.group < pg::kCount);
+    if (p.kind == mpt::recomp::CodePatch::Kind::Hook) {
+      ++hooks;
+      MPT_CHECK_EQ(p.hook, mpt::rt::patch_hook::kMp2BeamChange);
+      MPT_CHECK_EQ(p.resume - p.addr, 0x6Cu);
+    }
+  }
+  MPT_CHECK_EQ(hooks, 1u);
+}
+
 MPT_TEST(recomp_emits_code_patches_behind_runtime_groups) {
   const std::uint32_t code[] = {0x38630001u,  // addi r3, r3, 1   -> addi r3, r3, 2 (group 1)
                                 0x38630004u,  // addi r3, r3, 4   -> b +8 (group 2)

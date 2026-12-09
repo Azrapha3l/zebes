@@ -706,9 +706,10 @@ int main(int argc, char** argv) {
     const std::uint32_t entry =
         loaded_dol_entry != 0u ? loaded_dol_entry : game_mod.tables()->dol_entry_point;
     os_runtime.init_context_defaults(ppc_ctx, entry);
-    if (game_module == "mp1") {
+    if (game_module == "mp1" || game_module == "mp2") {
       // PrimeHack-style controls; the windowed runtime enables them from the config.
-      mpt::rt::PrimeControls::instance().attach(dispatcher, mpt::rt::PrimeControls::Game::Mp1);
+      mpt::rt::PrimeControls::instance().attach(
+          dispatcher, game_module == "mp1" ? mpt::rt::PrimeControls::Game::Mp1 : mpt::rt::PrimeControls::Game::Mp2);
     }
   } else {
     MPT_LOG_WARN(mpt::diag::LogCategory::Core,
@@ -1345,7 +1346,7 @@ int main(int argc, char** argv) {
       pad_buttons |= pad.left_stick_click ? pm::kLs : 0u;
       pad_buttons |= pad.right_stick_click ? pm::kRs : 0u;
       auto& prime = mpt::rt::PrimeControls::instance();
-      const bool prime_layout = cfg.dual_stick_controls && game_module == "mp1";
+      const bool prime_layout = cfg.dual_stick_controls && (game_module == "mp1" || game_module == "mp2");
       prime.set_settings({prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y});
       // SDL stick Y grows downward; WpadHle expects positive = up.
       if (prime_layout) {
