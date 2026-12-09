@@ -53,6 +53,8 @@
 - **Diagnostics**: `--dump-batches n1,n2,..` writes a dumped frame cut after n batches; frame summaries list PE modes (`cm=`), TEV stages, per-map textures, C0 and konst colors, and each distinct EFB copy destination is logged once with its format.
 - **MP3 cockpit**: scripted pointer positions turn the cockpit view (the game is waiting for the console to be used).
 - **Tests**: `73/73` — new `ppc_locked_cache_dma_moves_lines_both_ways`; the EFB copy test checks the rectangle clear.
+- **Problem reports**: F12 (or the controller touchpad) writes `reports/<time>_<n>/` next to `mpt.log`: `gpu.ppm` (the Vulkan frame), `frame_N.ppm` + `frame_N.txt` (CPU reference render and per-draw summary of the next guest frame), `info.txt` (game, frame counters, call count, FPS) and a copy of the log so far; an on-screen note confirms it. `--report-at N` does the same at host frame N.
+- **Right stick = pointer position** (push to place the cursor / turn at the edge, release re-centres); the mouse drives the pointer only once it moves, so a cursor resting over the window no longer cancels the stick. PrimeHack-style direct camera control remains Milestone 4.
 - **Playtest fixes**: the Milestone 1 welcome card no longer covers the game (a corner hint shows the F1 menu keys for ~6 s instead); `--vk-validation` / `--verbose` apply to that run only and are no longer saved into `mpt.ini`.
 
 ### Stage 3Q — Fog, Color Channel 1, Gameplay Input, IOS Descriptors

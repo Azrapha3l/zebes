@@ -2437,6 +2437,22 @@ MPT_TEST(wpad_hle_keyboard_mouse_fallback) {
   MPT_CHECK_EQ(wpad.state().buttons, 0u);
 }
 
+MPT_TEST(wpad_hle_right_stick_places_and_recentres_pointer) {
+  mpt::rt::WpadHle wpad;
+  wpad.update_from_gamepad(0.0f, 0.0f, 0.75f, -0.5f, 0u, true);
+  MPT_CHECK_NEAR(wpad.state().ir_x, 0.75f, 0.0001f);
+  MPT_CHECK_NEAR(wpad.state().ir_y, -0.5f, 0.0001f);
+  // Released: the cursor returns to the centre once, then stays where the mouse puts it.
+  wpad.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, 0u, true);
+  MPT_CHECK_NEAR(wpad.state().ir_x, 0.0f, 0.0001f);
+  mpt::rt::WpadKeyboardMouse km{};
+  km.pointer_valid = true;
+  km.pointer_x = 0.3f;
+  wpad.apply_keyboard_mouse(km);
+  wpad.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, 0u, true);
+  MPT_CHECK_NEAR(wpad.state().ir_x, 0.3f, 0.0001f);
+}
+
 MPT_TEST(gx_texture_decodes_rgb5a3_i8_and_cmpr) {
   // RGB5A3 4x4 block: opaque red (0xFC00) at (0,0), 3-bit alpha 0x7 + white 0x0FFF at (1,0).
   std::vector<std::uint8_t> blk(32, 0u);

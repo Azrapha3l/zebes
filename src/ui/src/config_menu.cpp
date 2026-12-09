@@ -234,12 +234,24 @@ void ConfigMenu::render(VkCommandBuffer cmd,
                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
       ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.18f, 1.0f), "[F1] / [Back + Start] / [Guide]: Visor Configuration Menu");
+      ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.18f, 1.0f), "[F12] / [Touchpad]: save a problem report");
       ImGui::End();
     }
   } else {
     draw_menu_overlay(scale, cfg, config_path, vk, input);
   }
 
+  if (m_toast_frames > 0) {
+    --m_toast_frames;
+    const ImGuiIO& tio = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(tio.DisplaySize.x - 12.0f * scale, 12.0f * scale), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.7f);
+    ImGui::Begin("##visor_toast", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs);
+    ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 1.0f), "%s", m_toast.c_str());
+    ImGui::End();
+  }
   if (cfg.show_fps_overlay) {
     draw_fps_overlay(scale, frame_stats);
   }

@@ -92,6 +92,7 @@ public:
 
 private:
   WpadVirtualState m_state{};
+  bool m_stick_pointer = false; // the right stick placed the cursor last frame
 };
 
 } // namespace mpt::rt

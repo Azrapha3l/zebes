@@ -6,6 +6,7 @@
 #include "mpt/gfx/vulkan/vk_context.hpp"
 
 #include <filesystem>
+#include <string>
 
 struct SDL_Window;
 struct ImFont;
@@ -38,6 +39,11 @@ public:
   bool is_open() const noexcept { return m_open; }
   // While a game runs the welcome card is replaced by a short corner hint.
   void set_guest_running(bool running) noexcept { m_guest_running = running; }
+  // A short message in the top-left corner for about four seconds.
+  void show_toast(std::string text) {
+    m_toast = std::move(text);
+    m_toast_frames = 240;
+  }
   void set_open(bool open, mpt::config::AppConfig& cfg, const std::filesystem::path& config_path);
 
 private:
@@ -64,6 +70,8 @@ private:
   bool m_open = false;
   bool m_guest_running = false;
   int m_hint_frames = 0; // frames the corner hint has been shown
+  std::string m_toast;
+  int m_toast_frames = 0;
   bool m_display_mode_dirty = true;
   bool m_back_down = false;
   bool m_start_down = false;

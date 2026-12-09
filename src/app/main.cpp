@@ -37,6 +37,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -70,6 +72,7 @@ struct CliOptions {
   bool smoke_guest = false; // --smoke-guest: run the guest during --smoke-test
   bool realtime = false;      // --realtime: host-clock pacing in --boot-test
   bool deterministic = false; // --deterministic: call-count pacing in the windowed runtime
+  int report_at = 0;          // --report-at N: save a problem report (as F12 does) at host frame N
   int smoke_frames = 8;
   std::uint64_t max_calls = 50000;
   std::uint64_t timeout_ms = 15000;
@@ -193,6 +196,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.smoke_frames = std::max(2, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--realtime") == 0) {
       opts.realtime = true;
+    } else if (std::strcmp(argv[i], "--report-at") == 0 && i + 1 < argc) {
+      opts.report_at = std::max(1, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--deterministic") == 0) {
       opts.deterministic = true;
     } else if (std::strcmp(argv[i], "--no-guest") == 0) {
@@ -390,16 +395,13 @@ int main(int argc, char** argv) {
   if (std::any_of(cli.wpad_script.begin(), cli.wpad_script.end(), [](const auto& st) { return st.by_texture; })) {
     gx_fifo.set_decode_textures(true); // texture triggers need content hashes
   }
-  auto dump_frame = [&cli, &frames_dumped](const mpt::gx::GxFrameSnapshot& snap) {
-    if (cli.dump_frames_dir.empty() || snap.frame_index % cli.dump_every != 0u) {
-      return;
-    }
+  // Writes the CPU reference render of a frame (frame_N.ppm), any --dump-batches cuts and the
+  // per-batch summary (frame_N.txt) into `dir`.
+  auto write_snapshot = [&cli](const std::filesystem::path& dir, const mpt::gx::GxFrameSnapshot& snap) -> bool {
     char name[64];
     std::snprintf(name, sizeof(name), "frame_%06llu.ppm", static_cast<unsigned long long>(snap.frame_index));
     const auto img = mpt::gx::rasterize_snapshot(snap);
-    if (mpt::gx::write_ppm((cli.dump_frames_dir / name).string(), img)) {
-      frames_dumped.fetch_add(1, std::memory_order_relaxed);
-    }
+    const bool wrote = mpt::gx::write_ppm((dir / name).string(), img);
     for (const std::uint32_t cut : cli.dump_batches) {
       if (cut >= snap.batches.size()) {
         continue;
@@ -407,11 +409,11 @@ int main(int argc, char** argv) {
       mpt::gx::GxFrameSnapshot part = snap;
       part.batches.resize(cut);
       std::snprintf(name, sizeof(name), "frame_%06llu_b%u.ppm", static_cast<unsigned long long>(snap.frame_index), cut);
-      mpt::gx::write_ppm((cli.dump_frames_dir / name).string(), mpt::gx::rasterize_snapshot(part));
+      mpt::gx::write_ppm((dir / name).string(), mpt::gx::rasterize_snapshot(part));
     }
     // Batch summary next to the image: primitive, vertex count, texture, z mode, first vertex.
     std::snprintf(name, sizeof(name), "frame_%06llu.txt", static_cast<unsigned long long>(snap.frame_index));
-    if (std::FILE* f = std::fopen((cli.dump_frames_dir / name).string().c_str(), "w")) {
+    if (std::FILE* f = std::fopen((dir / name).string().c_str(), "w")) {
       std::fprintf(f, "frame %llu %ux%u batches=%zu vertices=%zu textures=%zu clear=%.3f,%.3f,%.3f\n",
                    static_cast<unsigned long long>(snap.frame_index), snap.width, snap.height,
                    snap.batches.size(), snap.vertices.size(), snap.textures.size(), snap.clear_color[0],
@@ -450,6 +452,15 @@ int main(int argc, char** argv) {
         std::fprintf(f, "\n");
       }
       std::fclose(f);
+    }
+    return wrote;
+  };
+  auto dump_frame = [&cli, &frames_dumped, &write_snapshot](const mpt::gx::GxFrameSnapshot& snap) {
+    if (cli.dump_frames_dir.empty() || snap.frame_index % cli.dump_every != 0u) {
+      return;
+    }
+    if (write_snapshot(cli.dump_frames_dir, snap)) {
+      frames_dumped.fetch_add(1, std::memory_order_relaxed);
     }
   };
   gx_fifo.set_pe_finish_callback([&mmio]() { mmio.trigger_pe_finish_irq(); });
@@ -959,8 +970,24 @@ int main(int argc, char** argv) {
   // Guest XFB copies arrive on the guest thread; the renderer copies them under its own lock and
   // the main thread presents the latest one each host frame.
   std::atomic<std::uint64_t> guest_xfb_copies{0};
-  gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame](const mpt::gx::GxFrameSnapshot& snap) {
+  // F12 / controller touchpad: problem report. The next guest frame is written as a CPU reference
+  // render plus its draw list; the GPU image and a copy of the log follow a few host frames later.
+  std::mutex report_mutex;
+  std::filesystem::path report_cpu_dir;
+  std::atomic<bool> report_cpu_pending{false};
+  gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame, &write_snapshot, &report_mutex,
+                                 &report_cpu_dir, &report_cpu_pending](const mpt::gx::GxFrameSnapshot& snap) {
     dump_frame(snap);
+    if (report_cpu_pending.exchange(false, std::memory_order_acq_rel)) {
+      std::filesystem::path dir;
+      {
+        std::lock_guard lock(report_mutex);
+        dir = report_cpu_dir;
+      }
+      write_snapshot(dir, snap);
+      MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report: guest frame {} ({} draws) -> '{}'", snap.frame_index,
+                   snap.batches.size(), dir.string());
+    }
     gx_renderer.submit_frame(snap);
     guest_xfb_copies.fetch_add(1, std::memory_order_relaxed);
   });
@@ -1025,6 +1052,57 @@ int main(int argc, char** argv) {
   std::uint64_t last_ns = mpt::platform::now_ns();
   bool running = true;
   int rendered_frames = 0;
+  // The mouse drives the pointer only after it moves (or a button is held), so a cursor resting
+  // over the window does not pin the pointer the right stick is moving.
+  float last_mouse_x = -1.0f;
+  float last_mouse_y = -1.0f;
+  bool mouse_pointer = false;
+  int report_count = 0;
+  int report_gpu_frame = -1; // host frame at which the requested GPU capture is read back
+  std::filesystem::path report_gpu_dir;
+  const auto start_report = [&]() {
+    if (report_gpu_frame >= 0) {
+      return; // one at a time
+    }
+    ++report_count;
+    const std::time_t now_t = std::time(nullptr);
+    std::tm tm_now{};
+#if defined(_WIN32)
+    localtime_s(&tm_now, &now_t);
+#else
+    localtime_r(&now_t, &tm_now);
+#endif
+    char stamp[64];
+    std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_now);
+    const std::filesystem::path dir = data_dir / "reports" / (std::string(stamp) + "_" + std::to_string(report_count));
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+      MPT_LOG_WARN(mpt::diag::LogCategory::Core, "Report: cannot create '{}': {}", dir.string(), ec.message());
+      menu.show_toast("Report failed: cannot create folder");
+      return;
+    }
+    if (std::FILE* f = std::fopen((dir / "info.txt").string().c_str(), "w")) {
+      std::fprintf(f, "game=%s\nhost_frame=%d\nguest_xfb_copies=%llu\nguest_calls=%llu\nmissing_targets=%llu\n",
+                   game_module.c_str(), rendered_frames,
+                   static_cast<unsigned long long>(guest_xfb_copies.load(std::memory_order_relaxed)),
+                   static_cast<unsigned long long>(dispatcher.total_calls()),
+                   static_cast<unsigned long long>(dispatcher.missing_target_count()));
+      std::fprintf(f, "fps=%.1f avg_ms=%.2f\n", timer.stats().current_fps, timer.stats().avg_frame_ms);
+      std::fclose(f);
+    }
+    if (run_guest) {
+      std::lock_guard lock(report_mutex);
+      report_cpu_dir = dir;
+      report_cpu_pending.store(true, std::memory_order_release);
+    }
+    gx_renderer.request_capture();
+    report_gpu_frame = rendered_frames + 3;
+    report_gpu_dir = dir;
+    MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report {} requested at host frame {} (guest xfb copies {}) -> '{}'",
+                 report_count, rendered_frames, guest_xfb_copies.load(std::memory_order_relaxed), dir.string());
+    menu.show_toast("Report " + std::to_string(report_count) + " saved: reports/" + dir.filename().string());
+  };
 
   while (running) {
     SDL_Event ev{};
@@ -1038,6 +1116,10 @@ int main(int argc, char** argv) {
       }
       input.handle_event(ev);
       menu.handle_event(ev, cfg, config_path);
+      if (!cli.smoke_test && ((ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F12) ||
+                              (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD))) {
+        start_report();
+      }
     }
 
     if (!running) {
@@ -1101,7 +1183,16 @@ int main(int argc, char** argv) {
           int ww = 0;
           int wh = 0;
           SDL_GetWindowSize(window, &ww, &wh);
-          if (ww > 0 && wh > 0 && mx >= 0.0f && my >= 0.0f && mx < static_cast<float>(ww) &&
+          const bool moved = mx != last_mouse_x || my != last_mouse_y;
+          last_mouse_x = mx;
+          last_mouse_y = my;
+          if (moved || (mb & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)) != 0u) {
+            mouse_pointer = true;
+          }
+          if (pad.right_stick.x != 0.0f || pad.right_stick.y != 0.0f) {
+            mouse_pointer = false;
+          }
+          if (mouse_pointer && ww > 0 && wh > 0 && mx >= 0.0f && my >= 0.0f && mx < static_cast<float>(ww) &&
               my < static_cast<float>(wh)) {
             km.pointer_valid = true;
             km.pointer_x = mx / static_cast<float>(ww) * 2.0f - 1.0f;
@@ -1162,6 +1253,23 @@ int main(int argc, char** argv) {
     timer.record_frame(now - last_ns);
     last_ns = now;
     ++rendered_frames;
+    if (cli.report_at > 0 && rendered_frames == cli.report_at) {
+      start_report();
+    }
+    // The renderer captures the next guest frame it draws; wait for it (up to ~4 s of host frames).
+    mpt::gx::GxRasterImage shot;
+    if (report_gpu_frame >= 0 && rendered_frames >= report_gpu_frame &&
+        (gx_renderer.take_capture(shot.rgb, shot.width, shot.height) || rendered_frames >= report_gpu_frame + 240)) {
+      report_gpu_frame = -1;
+      if (shot.width != 0u) {
+        mpt::gx::write_ppm((report_gpu_dir / "gpu.ppm").string(), shot);
+      }
+      MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report: GPU image {}x{} -> '{}'", shot.width, shot.height,
+                   report_gpu_dir.string());
+      std::error_code ec;
+      std::filesystem::copy_file(log_path, report_gpu_dir / "mpt.log",
+                                 std::filesystem::copy_options::overwrite_existing, ec);
+    }
 
     if (cli.smoke_test) {
       if (rendered_frames == cli.smoke_frames / 2) {
