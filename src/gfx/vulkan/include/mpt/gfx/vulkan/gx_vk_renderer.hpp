@@ -173,6 +173,7 @@ private:
   std::array<VkSampler, 9> m_wrap_samplers{};
   VkSampler m_linear_clamp = VK_NULL_HANDLE;
   VkSampler m_nearest_clamp = VK_NULL_HANDLE; // EFB depth for depth copies
+  bool m_logic_op = false;                    // VkContext::logic_op_enabled()
   VkDescriptorPool m_static_pool = VK_NULL_HANDLE;
   VkDescriptorSet m_efb_set = VK_NULL_HANDLE;       // EFB color for present and copies
   VkDescriptorSet m_efb_depth_set = VK_NULL_HANDLE; // EFB depth for depth copies

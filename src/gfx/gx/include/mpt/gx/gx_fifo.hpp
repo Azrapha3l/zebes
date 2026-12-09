@@ -96,6 +96,7 @@ struct GxDrawBatch {
   // BP 0x42 (cmode1: constant destination alpha).
   std::uint32_t cmode0 = 0;
   std::uint32_t cmode1 = 0;
+  std::uint8_t pixel_format = 0; // BP 0x43 bits 0-2: 0 RGB8_Z24, 1 RGBA6_Z24 (EFB has alpha), 2 RGB565_Z16
   float vp_z_range = 16777215.0f;
   float vp_far_z = 16777215.0f;
 };

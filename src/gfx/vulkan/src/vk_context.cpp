@@ -437,9 +437,18 @@ bool VkContext::create_logical_device(bool headless, std::string* error_out) {
   // Required by Vulkan 1.3; the GX fragment shader's alpha test (`discard`) compiles to it.
   vk13.shaderDemoteToHelperInvocation = VK_TRUE;
 
+  // GX logic ops (PE BP 0x41) map onto Vulkan logic ops when the GPU has them.
+  VkPhysicalDeviceFeatures supported{};
+  vkGetPhysicalDeviceFeatures(m_phys, &supported);
+  VkPhysicalDeviceFeatures2 features2{};
+  features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  features2.pNext = &vk13;
+  features2.features.logicOp = supported.logicOp;
+  m_logic_op = supported.logicOp == VK_TRUE;
+
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-  dci.pNext = &vk13;
+  dci.pNext = &features2;
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
   if (!headless) {

@@ -977,12 +977,16 @@ void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
 bool GxFifoProcessor::push_clear_rect(std::uint32_t left, std::uint32_t top, std::uint32_t width,
                                       std::uint32_t height) {
   const bool color = (m_bp_regs[0x41u] & 0x8u) != 0u;
+  const bool alpha = (m_bp_regs[0x41u] & 0x10u) != 0u;
   const bool depth = (m_bp_regs[0x40u] & 0x10u) != 0u;
-  if (!color) {
-    // Not expressible as a draw (the renderers always write color): the caller clears the whole EFB.
+  if (!color && !m_gpu_efb_copies) {
+    // The CPU rasterizer always writes color: the caller clears the whole EFB.
     MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Warn, "gx_clear_no_color", 0,
                   "EFB copy clear with color update off: whole EFB cleared (depth update {})", depth);
     return false;
+  }
+  if (!color && !alpha && !depth) {
+    return true; // the copy clears nothing
   }
   // Batch matrices map to the EFB as NDC = 2 * pixel / size - 1 (Vulkan: y down, depth 0..1).
   const float x0 = 2.0f * static_cast<float>(left) / kEfbWidth - 1.0f;
@@ -998,7 +1002,8 @@ bool GxFifoProcessor::push_clear_rect(std::uint32_t left, std::uint32_t top, std
   batch.z_enable = depth;
   batch.z_func = 7u; // always
   batch.z_update = depth;
-  batch.cmode0 = 0x18u;
+  batch.cmode0 = (color ? 0x8u : 0u) | (alpha ? 0x10u : 0u); // the clear writes what PE updates
+  batch.pixel_format = static_cast<std::uint8_t>(m_bp_regs[0x43u] & 7u);
   const float corners[4][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
   for (const auto& c : corners) {
     GxVertex v{};
@@ -1276,6 +1281,7 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       const std::uint32_t cmode0 = m_bp_regs[0x41u];
       batch.cmode0 = cmode0 & 0xFFFFFFu;
       batch.cmode1 = m_bp_regs[0x42u] & 0xFFFFFFu;
+      batch.pixel_format = static_cast<std::uint8_t>(m_bp_regs[0x43u] & 7u);
       batch.blend = (cmode0 & 1u) != 0u;
       batch.blend_dst = static_cast<std::uint8_t>((cmode0 >> 5) & 7u);
       batch.blend_src = static_cast<std::uint8_t>((cmode0 >> 8) & 7u);

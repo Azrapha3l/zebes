@@ -85,6 +85,83 @@ VkBlendFactor blend_factor(std::uint32_t f, bool is_src) {
   }
 }
 
+// Pipeline key of a batch's PE state, following Dolphin's BlendingState::Generate
+// (VideoCommon/RenderState.cpp, GPL-2.0-or-later). Bits: 0 blend, 1-3 color src factor, 4-6 color
+// dst factor (GX_BL_* values, see blend_factor), 8-9 topology (set by the caller), 10-12 alpha src
+// factor, 13-15 alpha dst factor, 16 subtract, 17 logic op, 18-21 logic mode, 22 color update,
+// 23 alpha update.
+std::uint32_t pe_pipeline_key(const mpt::gx::GxDrawBatch& b, bool logic_op_supported) {
+  const std::uint32_t cm = b.cmode0;
+  const bool target_has_alpha = b.pixel_format == 1u;
+  bool color_update = (cm & (1u << 3)) != 0u;
+  bool alpha_update = (cm & (1u << 4)) != 0u && target_has_alpha;
+  const bool dst_alpha = (b.cmode1 & (1u << 8)) != 0u && alpha_update;
+  bool blend = false, subtract = false, logic = false;
+  std::uint32_t src = 1u, dst = 0u, src_a = 1u, dst_a = 0u, logic_mode = 3u;
+  // Factor encodings: GX src factors (2 DSTCLR, 3 INVDSTCLR, 6 DSTALPHA, 7 INVDSTALPHA) and GX dst
+  // factors (2 SRCCLR, 3 INVSRCCLR, 6/7 as for src).
+  auto no_dst_alpha = [](std::uint32_t f) { return f == 6u ? 1u : (f == 7u ? 0u : f); };
+  if ((cm & 1u) != 0u) {
+    blend = true;
+    if ((cm & (1u << 11)) != 0u) {
+      subtract = true;
+      src = src_a = 1u;
+      dst = dst_a = 1u;
+    } else {
+      src = (cm >> 8) & 7u;
+      dst = (cm >> 5) & 7u;
+      if (!target_has_alpha) {
+        src = no_dst_alpha(src);
+        dst = no_dst_alpha(dst);
+      }
+      // Alpha blending reads alpha where the color factor reads color.
+      src_a = src == 2u ? 6u : (src == 3u ? 7u : src);
+      dst_a = dst == 2u ? 4u : (dst == 3u ? 5u : dst);
+    }
+    if (dst_alpha) {
+      src_a = 1u; // the constant destination alpha is written as is (not modelled: see below)
+      dst_a = 0u;
+    }
+  } else if ((cm & (1u << 1)) != 0u) {
+    logic_mode = (cm >> 12) & 0xFu;
+    if (logic_mode == 5u) { // NOOP
+      color_update = false;
+      alpha_update = alpha_update && dst_alpha;
+    } else if (logic_mode != 3u) { // COPY is a plain write
+      if (logic_op_supported) {
+        logic = true;
+      } else {
+        // Dolphin's blending approximations of the logic ops (ApproximateLogicOpWithBlending).
+        struct Approx {
+          bool blend, subtract;
+          std::uint8_t src, dst;
+        };
+        static constexpr Approx kApprox[16] = {
+            {false, false, 1, 0}, {true, false, 2, 0}, {true, true, 1, 3}, {false, false, 1, 0},
+            {true, true, 2, 1},   {true, false, 0, 1}, {true, false, 3, 3}, {true, false, 3, 1},
+            {true, false, 3, 3},  {true, false, 3, 0}, {true, false, 3, 0}, {true, false, 1, 7},
+            {false, false, 1, 0}, {true, false, 3, 1}, {true, false, 3, 3}, {false, false, 1, 0}};
+        const Approx& a = kApprox[logic_mode];
+        blend = a.blend;
+        subtract = a.subtract;
+        src = src_a = a.src;
+        dst = dst_a = a.dst;
+      }
+    }
+  }
+  if (!color_update) {
+    src = 0u;
+    dst = 1u;
+  }
+  if (!alpha_update) {
+    src_a = 0u;
+    dst_a = 1u;
+  }
+  return (blend ? 1u : 0u) | (src << 1) | (dst << 4) | (src_a << 10) | (dst_a << 13) | (subtract ? 1u << 16 : 0u) |
+         (logic ? 1u << 17 : 0u) | (logic_mode << 18) | (color_update ? 1u << 22 : 0u) |
+         (alpha_update ? 1u << 23 : 0u);
+}
+
 VkSamplerAddressMode address_mode(std::uint32_t wrap) {
   switch (wrap) {
   case 1: return VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -134,6 +211,7 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   m_vma = vk.allocator();
   m_pipeline_cache = vk.pipeline_cache();
   m_swapchain_format = vk.swapchain_format();
+  m_logic_op = vk.logic_op_enabled();
   if (m_device == VK_NULL_HANDLE || !m_vma) {
     if (error_out) *error_out = "VkContext not initialized for GxVulkanRenderer.";
     return false;
@@ -488,17 +566,26 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   ds.depthWriteEnable = VK_TRUE;
   ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
   VkPipelineColorBlendAttachmentState att{};
+  // PE state from pe_pipeline_key. The EFB alpha channel is written only when the EFB format has
+  // alpha (RGBA6_Z24); blend factors reading destination alpha read one otherwise.
+  const bool sub = (blend_key & (1u << 16)) != 0u;
   att.blendEnable = (blend_key & 1u) != 0u ? VK_TRUE : VK_FALSE;
   att.srcColorBlendFactor = blend_factor((blend_key >> 1) & 7u, true);
   att.dstColorBlendFactor = blend_factor((blend_key >> 4) & 7u, false);
-  att.colorBlendOp = VK_BLEND_OP_ADD;
-  att.srcAlphaBlendFactor = att.srcColorBlendFactor;
-  att.dstAlphaBlendFactor = att.dstColorBlendFactor;
-  att.alphaBlendOp = VK_BLEND_OP_ADD;
-  // Destination alpha is not modelled: the EFB alpha stays at 1.
-  att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+  att.colorBlendOp = sub ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
+  att.srcAlphaBlendFactor = blend_factor((blend_key >> 10) & 7u, true);
+  att.dstAlphaBlendFactor = blend_factor((blend_key >> 13) & 7u, false);
+  att.alphaBlendOp = att.colorBlendOp;
+  att.colorWriteMask = ((blend_key & (1u << 22)) != 0u
+                            ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
+                            : 0u) |
+                       ((blend_key & (1u << 23)) != 0u ? VK_COLOR_COMPONENT_A_BIT : 0u);
   VkPipelineColorBlendStateCreateInfo cb{};
   cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+  if ((blend_key & (1u << 17)) != 0u) {
+    cb.logicOpEnable = VK_TRUE; // GX logic op numbering matches VkLogicOp
+    cb.logicOp = static_cast<VkLogicOp>((blend_key >> 18) & 0xFu);
+  }
   cb.attachmentCount = 1;
   cb.pAttachments = &att;
   const VkDynamicState dyn_states[5] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
@@ -783,7 +870,11 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     d.fog = batch.fog;
     d.vp_z_range = batch.vp_z_range;
     d.vp_far_z = batch.vp_far_z;
-    d.blend_key = batch.blend ? (1u | ((batch.blend_src & 7u) << 1) | ((batch.blend_dst & 7u) << 4)) : 0u;
+    d.blend_key = pe_pipeline_key(batch, m_logic_op);
+    if ((batch.cmode1 & (1u << 8)) != 0u && batch.pixel_format == 1u && (batch.cmode0 & (1u << 4)) != 0u) {
+      MPT_LOG_FIRST(mpt::diag::LogCategory::Vulkan, mpt::diag::LogLevel::Info, "gx_const_dst_alpha", 0u,
+                    "Constant destination alpha (BP 0x42 = 0x{:06X}) is not modelled", batch.cmode1);
+    }
     if (batch.primitive == 0xA8u || batch.primitive == 0xB0u) {
       d.blend_key |= 1u << 8;
     } else if (batch.primitive == 0xB8u) {

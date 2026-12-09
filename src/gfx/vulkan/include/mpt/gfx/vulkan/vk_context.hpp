@@ -75,6 +75,8 @@ public:
   VmaAllocator allocator() const noexcept { return m_vma; }
   VkFormat swapchain_format() const noexcept { return m_swapchain_format; }
   VkPipelineCache pipeline_cache() const noexcept { return m_pipeline_cache; }
+  // Optional device features enabled when the GPU has them.
+  bool logic_op_enabled() const noexcept { return m_logic_op; }
 
   void begin_debug_label(VkCommandBuffer cmd, const char* name, float r = 0.22f, float g = 0.85f, float b = 0.96f);
   void end_debug_label(VkCommandBuffer cmd);
@@ -110,6 +112,7 @@ private:
   VkPhysicalDevice m_phys = VK_NULL_HANDLE;
   VkDevice m_device = VK_NULL_HANDLE;
   VkQueue m_queue = VK_NULL_HANDLE;
+  bool m_logic_op = false;
   std::uint32_t m_queue_family = 0;
 
   VmaAllocator m_vma = nullptr;
