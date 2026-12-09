@@ -26,6 +26,7 @@
 #include "mpt/runtime/ppc_context.hpp"
 #include "mpt/runtime/sdk_hle.hpp"
 #include "mpt/runtime/wii_mmio.hpp"
+#include "mpt/runtime/prime_controls.hpp"
 #include "mpt/runtime/wpad_hle.hpp"
 #include "mpt/ui/config_menu.hpp"
 
@@ -98,6 +99,7 @@ struct CliOptions {
     bool by_press = false;
     bool by_texture = false; // fires on the first frame that uses a texture with that hash
     bool stick = false;      // ",s" suffix: sets the Nunchuk stick instead of the pointer (windowed runs)
+    bool look = false;       // ",l" suffix: sets the dual-stick camera stick (Metroid Prime)
   };
   std::vector<PointerStep> wpad_script;
   std::vector<std::uint32_t> dump_batches; // --dump-batches n1,n2,..: also write each dumped frame cut after n batches
@@ -160,8 +162,8 @@ CliOptions parse_cli(int argc, char** argv) {
         }
         step.x = std::strtof(e + 1, &e);
         step.y = (e != nullptr && *e == ',') ? std::strtof(e + 1, &e) : 0.0f;
-        if (e != nullptr && e[0] == ',' && e[1] == 's') {
-          step.stick = true;
+        if (e != nullptr && e[0] == ',' && (e[1] == 's' || e[1] == 'l')) {
+          (e[1] == 's' ? step.stick : step.look) = true;
           e += 2;
         }
         opts.wpad_script.push_back(step);
@@ -704,6 +706,10 @@ int main(int argc, char** argv) {
     const std::uint32_t entry =
         loaded_dol_entry != 0u ? loaded_dol_entry : game_mod.tables()->dol_entry_point;
     os_runtime.init_context_defaults(ppc_ctx, entry);
+    if (game_module == "mp1") {
+      // PrimeHack-style controls; the windowed runtime enables them from the config.
+      mpt::rt::PrimeControls::instance().attach(dispatcher, mpt::rt::PrimeControls::Game::Mp1);
+    }
   } else {
     MPT_LOG_WARN(mpt::diag::LogCategory::Core,
                  "Game module '{}' not found; starting Visor shell only.",
@@ -1336,9 +1342,29 @@ int main(int argc, char** argv) {
       pad_buttons |= pad.dpad_down ? pm::kDpadDown : 0u;
       pad_buttons |= pad.dpad_left ? pm::kDpadLeft : 0u;
       pad_buttons |= pad.dpad_right ? pm::kDpadRight : 0u;
+      pad_buttons |= pad.left_stick_click ? pm::kLs : 0u;
+      pad_buttons |= pad.right_stick_click ? pm::kRs : 0u;
+      auto& prime = mpt::rt::PrimeControls::instance();
+      const bool prime_layout = cfg.dual_stick_controls && game_module == "mp1";
+      prime.set_settings({prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y});
       // SDL stick Y grows downward; WpadHle expects positive = up.
-      wpad_input.update_from_gamepad(pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x,
-                                     -pad.right_stick.y, menu.is_open() ? 0u : pad_buttons, true);
+      if (prime_layout) {
+        const auto ctl = wpad_input.update_from_gamepad_prime(
+            pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x, -pad.right_stick.y,
+            menu.is_open() ? 0u : pad_buttons, prime.menu_active(), prime.camera_active());
+        mpt::rt::PrimeControlInput look{};
+        if (!menu.is_open()) {
+          look.look_x = pad.right_stick.x;
+          look.look_y = -pad.right_stick.y;
+          look.recentre_pitch = ctl.recentre_pitch;
+          look.beam_ctl = ctl.beam_ctl;
+          look.visor_ctl = ctl.visor_ctl;
+        }
+        prime.publish_input(look);
+      } else {
+        wpad_input.update_from_gamepad(pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x,
+                                       -pad.right_stick.y, menu.is_open() ? 0u : pad_buttons, true);
+      }
       // Keyboard/mouse fallback: Enter/Space/left click = A, Backspace/right click = B,
       // arrows = D-pad, Esc/H = HOME, 1/2, =/- = Plus/Minus, WASD = Nunchuk stick,
       // Shift = C, Ctrl = Z, mouse = IR pointer.
@@ -1394,10 +1420,19 @@ int main(int argc, char** argv) {
           float py = cli.wpad_ir_y;
           float sx = 0.0f;
           float sy = 0.0f;
+          float lx = 0.0f;
+          float ly = 0.0f;
+          bool look = false;
           const std::uint64_t guest_frame = guest_xfb_copies.load(std::memory_order_relaxed);
           const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
           for (const auto& step : cli.wpad_script) {
             if (!step.by_texture && (step.by_press ? presses > step.frame : step.frame <= guest_frame)) {
+              if (step.look) {
+                lx = step.x;
+                ly = step.y;
+                look = true;
+                continue;
+              }
               (step.stick ? sx : px) = step.x;
               (step.stick ? sy : py) = step.y;
             }
@@ -1409,6 +1444,12 @@ int main(int argc, char** argv) {
           km.pointer_valid = true;
           km.pointer_x = px;
           km.pointer_y = py;
+          if (look && prime_layout) {
+            mpt::rt::PrimeControlInput scripted{};
+            scripted.look_x = lx;
+            scripted.look_y = ly;
+            prime.publish_input(scripted);
+          }
         }
         wpad_input.apply_keyboard_mouse(km);
       }

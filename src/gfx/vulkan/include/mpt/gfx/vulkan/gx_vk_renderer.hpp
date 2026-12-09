@@ -91,6 +91,7 @@ private:
     std::uint32_t width = 0, height = 0;
     std::uint32_t address = 0;
     bool efb_copy = false;
+    std::uint32_t levels = 1;
     std::shared_ptr<const std::vector<std::uint8_t>> pixels;
   };
   struct Draw {
@@ -100,6 +101,8 @@ private:
     std::uint32_t flags = 0;
     std::array<std::int32_t, 8> tex{-1, -1, -1, -1, -1, -1, -1, -1}; // TexRef index per map
     std::array<std::uint8_t, 8> wrap{};                               // wrap_s | wrap_t << 2
+    std::array<std::uint32_t, 8> mode0{};                            // TX_SETMODE0 (filters, LOD bias)
+    std::array<std::uint32_t, 8> mode1{};                            // TX_SETMODE1 (LOD range)
     std::uint32_t blend_key = 0;
     bool z_enable = false;
     std::uint8_t z_func = 7;
@@ -107,6 +110,7 @@ private:
     std::array<std::uint32_t, 5> fog{};
     std::array<float, 4> clip_z{};
     std::array<std::uint16_t, 4> scissor{0, 0, 640, 528};
+    std::uint32_t dst_alpha = 0; // GxPush::dst_alpha
   };
   struct CopyPass {
     std::uint32_t draw_end = 0;
@@ -143,7 +147,9 @@ private:
   };
 
   bool create_image(VkFormat format, std::uint32_t w, std::uint32_t h, VkImageUsageFlags usage,
-                    VkImageAspectFlags aspect, GpuImage& out);
+                    VkImageAspectFlags aspect, GpuImage& out, std::uint32_t levels = 1u);
+  // Sampler for a texture map's wrap modes and TX_SETMODE0/1 (cached by their state).
+  VkSampler texture_sampler(std::uint8_t wrap, std::uint32_t mode0, std::uint32_t mode1);
   void destroy_image(GpuImage& img);
   bool ensure_buffer(GpuBuffer& buf, VkDeviceSize size, VkBufferUsageFlags usage, bool readback = false);
   void destroy_buffer(GpuBuffer& buf);
@@ -170,6 +176,8 @@ private:
   VkPipeline m_copy_pipeline = VK_NULL_HANDLE;
   VkPipeline m_present_pipeline = VK_NULL_HANDLE;
   std::array<VkSampler, 9> m_wrap_samplers{};
+  std::unordered_map<std::uint64_t, VkSampler> m_samplers; // texture_sampler cache
+  float m_max_lod_bias = 0.0f;
   VkSampler m_linear_clamp = VK_NULL_HANDLE;
   VkSampler m_nearest_clamp = VK_NULL_HANDLE; // EFB depth for depth copies
   bool m_logic_op = false;                    // VkContext::logic_op_enabled()

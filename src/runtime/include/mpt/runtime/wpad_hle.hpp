@@ -38,6 +38,8 @@ inline constexpr std::uint32_t kDpadUp = 1u << 11;
 inline constexpr std::uint32_t kDpadDown = 1u << 12;
 inline constexpr std::uint32_t kDpadLeft = 1u << 13;
 inline constexpr std::uint32_t kDpadRight = 1u << 14;
+inline constexpr std::uint32_t kLs = 1u << 15; // left stick click
+inline constexpr std::uint32_t kRs = 1u << 16; // right stick click
 } // namespace pad_mask
 
 struct WpadVirtualState {
@@ -76,6 +78,20 @@ public:
   // ORs keyboard buttons into the state set by update_from_gamepad(), adds the keyboard stick and
   // points the IR cursor at the mouse while it is inside the window.
   void apply_keyboard_mouse(const WpadKeyboardMouse& km);
+
+  // PrimeHack-style dual-stick layout (Metroid Prime). In play: RT/East = A (fire), LT = Z
+  // (lock-on), South = B (jump), West = C (morph ball), North/RB = D-pad down (missile), D-pad =
+  // visors and LB + D-pad = beams (returned in `prime_ctl`, not sent to the Wii Remote), Back = 1
+  // (map), Start = 2 (pause), LB + Back / LB + Start = - / +, Guide = HOME, R3 = recentre pitch.
+  // In menus (`menu`): South = A, East = B and the D-pad is the D-pad. The right stick drives the
+  // pointer unless `camera` (it turns the camera; the pointer stays centred).
+  struct PrimeCtl {
+    std::uint8_t beam_ctl = 0;
+    std::uint8_t visor_ctl = 0;
+    bool recentre_pitch = false;
+  };
+  PrimeCtl update_from_gamepad_prime(float lx, float ly, float rx, float ry, std::uint32_t pad_buttons,
+                                     bool menu, bool camera);
 
   void recenter_ir() noexcept {
     m_state.ir_x = 0.0f;

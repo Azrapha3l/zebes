@@ -143,6 +143,7 @@ int main(int argc, char** argv) {
       return 2;
     }
     mpt::recomp::EmitStats stats{};
+    opts.patches = mpt::recomp::code_patches_for(opts.module_prefix);
     if (!mpt::recomp::emit_cpp_module(analysis, opts, stats, &err)) {
       std::fprintf(stderr, "Emit failed: %s\n", err.c_str());
       return 1;
@@ -150,6 +151,9 @@ int main(int argc, char** argv) {
     std::printf("Emitted %zu functions across %zu chunk(s) to %s (fallback_insns=%zu)\n",
                 stats.emitted_functions, stats.chunk_files,
                 opts.output_dir.string().c_str(), stats.fallback_insns);
+    if (!opts.patches.empty()) {
+      std::printf("Code patches: %zu applied, %zu rejected\n", stats.patches_applied, stats.patches_rejected);
+    }
   }
 
   return 0;

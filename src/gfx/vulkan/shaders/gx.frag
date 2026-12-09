@@ -31,7 +31,12 @@ layout(push_constant) uniform Push {
   uint tev;
   uint flags;
   uint fog[5]; // BP 0xEE A, 0xEF B magnitude, 0xF0 B shift, 0xF1 C/projection/function, 0xF2 color
+  uint dst_alpha; // bit 8: write the constant alpha in bits 0-7 instead of the fragment's (BP 0x42)
 } pc;
+
+float out_alpha(float a) {
+  return (pc.dst_alpha & 0x100u) != 0u ? float(pc.dst_alpha & 0xFFu) / 255.0 : a;
+}
 
 float fog_float(uint v) {
   return uintBitsToFloat(((v >> 19) & 1u) << 31 | ((v >> 11) & 0xFFu) << 23 | (v & 0x7FFu) << 12);
@@ -152,7 +157,7 @@ void main() {
       c *= texture(tex[0], v_tc[0].xy);
     }
     c = clamp(c, 0.0, 1.0);
-    o_color = vec4(apply_fog(c.rgb), c.a);
+    o_color = vec4(apply_fog(c.rgb), out_alpha(c.a));
     return;
   }
 
@@ -392,5 +397,5 @@ void main() {
     discard;
   }
   res = clamp(res, 0.0, 1.0);
-  o_color = vec4(apply_fog(res.rgb), res.a);
+  o_color = vec4(apply_fog(res.rgb), out_alpha(res.a));
 }

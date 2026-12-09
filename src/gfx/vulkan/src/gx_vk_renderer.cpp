@@ -46,7 +46,7 @@ struct GxPush {
   std::uint32_t tev;
   std::uint32_t flags;
   std::uint32_t fog[5]; // BP 0xEE..0xF2
-  std::uint32_t pad = 0;
+  std::uint32_t dst_alpha = 0; // constant destination alpha (bit 8 = on)
   float clip_z[4]; // GX clip z row (gx.vert clip distances)
 };
 static_assert(sizeof(GxPush) <= 128u, "push constants must fit the guaranteed 128 bytes");
@@ -117,7 +117,7 @@ std::uint32_t pe_pipeline_key(const mpt::gx::GxDrawBatch& b, bool logic_op_suppo
       dst_a = dst == 2u ? 4u : (dst == 3u ? 5u : dst);
     }
     if (dst_alpha) {
-      src_a = 1u; // the constant destination alpha is written as is (not modelled: see below)
+      src_a = 1u; // the shader writes the constant destination alpha as is
       dst_a = 0u;
     }
   } else if ((cm & (1u << 1)) != 0u) {
@@ -182,7 +182,7 @@ void image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect
   b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   b.image = image;
-  b.subresourceRange = {aspect, 0, 1, 0, 1};
+  b.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
   VkDependencyInfo dep{};
   dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
   dep.imageMemoryBarrierCount = 1;
@@ -211,6 +211,11 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   m_swapchain_format = vk.swapchain_format();
   m_logic_op = vk.logic_op_enabled();
   m_depth_clamp = vk.depth_clamp_enabled();
+  if (vk.physical() != VK_NULL_HANDLE) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(vk.physical(), &props);
+    m_max_lod_bias = props.limits.maxSamplerLodBias;
+  }
   if (m_device == VK_NULL_HANDLE || !m_vma) {
     if (error_out) *error_out = "VkContext not initialized for GxVulkanRenderer.";
     return false;
@@ -368,13 +373,13 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
 }
 
 bool GxVulkanRenderer::create_image(VkFormat format, std::uint32_t w, std::uint32_t h, VkImageUsageFlags usage,
-                                    VkImageAspectFlags aspect, GpuImage& out) {
+                                    VkImageAspectFlags aspect, GpuImage& out, std::uint32_t levels) {
   VkImageCreateInfo ici{};
   ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   ici.imageType = VK_IMAGE_TYPE_2D;
   ici.format = format;
   ici.extent = {std::max(w, 1u), std::max(h, 1u), 1u};
-  ici.mipLevels = 1;
+  ici.mipLevels = std::max(levels, 1u);
   ici.arrayLayers = 1;
   ici.samples = VK_SAMPLE_COUNT_1_BIT;
   ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -391,7 +396,7 @@ bool GxVulkanRenderer::create_image(VkFormat format, std::uint32_t w, std::uint3
   vci.image = out.image;
   vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
   vci.format = format;
-  vci.subresourceRange = {aspect, 0, 1, 0, 1};
+  vci.subresourceRange = {aspect, 0, std::max(levels, 1u), 0, 1};
   if (vkCreateImageView(m_device, &vci, nullptr, &out.view) != VK_SUCCESS) {
     vmaDestroyImage(m_vma, out.image, out.alloc);
     out = {};
@@ -400,6 +405,45 @@ bool GxVulkanRenderer::create_image(VkFormat format, std::uint32_t w, std::uint3
   out.width = std::max(w, 1u);
   out.height = std::max(h, 1u);
   return true;
+}
+
+VkSampler GxVulkanRenderer::texture_sampler(std::uint8_t wrap, std::uint32_t mode0, std::uint32_t mode1) {
+  // TX_SETMODE0: bit 4 mag filter (linear), bits 5-7 min filter (0 near, 1 near/mip near,
+  // 2 near/mip linear, 4 linear, 5 linear/mip near, 6 linear/mip linear), bits 9-16 LOD bias
+  // (s2.5). TX_SETMODE1: bits 0-7 min LOD, 8-15 max LOD (u4.4). Following Dolphin
+  // VideoCommon/SamplerCommon.h and TextureCacheBase.cpp (GPL-2.0-or-later).
+  const std::uint32_t ws = std::min<std::uint32_t>(wrap & 3u, 2u);
+  const std::uint32_t wt = std::min<std::uint32_t>((wrap >> 2) & 3u, 2u);
+  const std::uint32_t mag = (mode0 >> 4) & 1u;
+  const std::uint32_t min = (mode0 >> 5) & 7u;
+  const bool mips = (min & 3u) != 0u;
+  const std::uint32_t bias = mips ? (mode0 >> 9) & 0xFFu : 0u;
+  const std::uint32_t lods = mips ? mode1 & 0xFFFFu : 0u;
+  const std::uint64_t key = static_cast<std::uint64_t>(ws | (wt << 2) | (mag << 4) | (min << 5) | (bias << 8)) |
+                            (static_cast<std::uint64_t>(lods) << 16);
+  if (const auto it = m_samplers.find(key); it != m_samplers.end()) {
+    return it->second;
+  }
+  VkSamplerCreateInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+  si.magFilter = mag != 0u ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+  si.minFilter = (min & 4u) != 0u ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+  si.mipmapMode = (min & 3u) == 2u ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+  si.addressModeU = address_mode(ws);
+  si.addressModeV = address_mode(wt);
+  si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+  if (mips) {
+    const float lod_bias = static_cast<float>(static_cast<std::int8_t>(bias)) / 32.0f;
+    si.mipLodBias = std::clamp(lod_bias, -m_max_lod_bias, m_max_lod_bias);
+    si.minLod = static_cast<float>(lods & 0xFFu) / 16.0f;
+    si.maxLod = std::max(si.minLod, static_cast<float>((lods >> 8) & 0xFFu) / 16.0f);
+  }
+  VkSampler s = VK_NULL_HANDLE;
+  if (vkCreateSampler(m_device, &si, nullptr, &s) != VK_SUCCESS) {
+    return m_wrap_samplers[ws + wt * 3u];
+  }
+  m_samplers.emplace(key, s);
+  return s;
 }
 
 void GxVulkanRenderer::destroy_image(GpuImage& img) {
@@ -670,6 +714,10 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
       s = VK_NULL_HANDLE;
     }
   }
+  for (auto& [key, s] : m_samplers) {
+    vkDestroySampler(dev, s, nullptr);
+  }
+  m_samplers.clear();
   if (m_linear_clamp != VK_NULL_HANDLE) {
     vkDestroySampler(dev, m_linear_clamp, nullptr);
     m_linear_clamp = VK_NULL_HANDLE;
@@ -731,6 +779,7 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     r.height = t.height;
     r.address = t.address;
     r.efb_copy = t.format == mpt::gx::kGxFormatGpuEfbCopy;
+    r.levels = std::max(t.levels, 1u);
     r.pixels = t.pixels;
     frame->textures.push_back(std::move(r));
   }
@@ -873,8 +922,22 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     d.scissor = batch.scissor;
     d.blend_key = pe_pipeline_key(batch, m_logic_op);
     if ((batch.cmode1 & (1u << 8)) != 0u && batch.pixel_format == 1u && (batch.cmode0 & (1u << 4)) != 0u) {
-      MPT_LOG_FIRST(mpt::diag::LogCategory::Vulkan, mpt::diag::LogLevel::Info, "gx_const_dst_alpha", 0u,
-                    "Constant destination alpha (BP 0x42 = 0x{:06X}) is not modelled", batch.cmode1);
+      // Constant destination alpha (BP 0x42): the EFB alpha gets the constant, while blending keeps
+      // the fragment's alpha (pe_pipeline_key writes alpha with factors ONE/ZERO). The shader can
+      // replace the output alpha unless the color factors read source alpha (GX 4/5), which needs
+      // dual-source blending as in Dolphin (logged once).
+      const std::uint32_t cm = batch.cmode0;
+      const std::uint32_t sf = (cm >> 8) & 7u, df = (cm >> 5) & 7u;
+      const bool reads_src_alpha = (cm & 1u) != 0u && (cm & (1u << 11)) == 0u &&
+                                   (sf == 4u || sf == 5u || df == 4u || df == 5u);
+      if (!reads_src_alpha) {
+        d.dst_alpha = 0x100u | (batch.cmode1 & 0xFFu);
+      } else {
+        MPT_LOG_FIRST(mpt::diag::LogCategory::Vulkan, mpt::diag::LogLevel::Info, "gx_const_dst_alpha", 0u,
+                      "Constant destination alpha with source-alpha blending (BP 0x42 = 0x{:06X}) needs "
+                      "dual-source blending; alpha keeps the fragment's",
+                      batch.cmode1);
+      }
     }
     if (batch.primitive == 0xA8u || batch.primitive == 0xB0u) {
       d.blend_key |= 1u << 8;
@@ -887,11 +950,14 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
       for (std::size_t m = 0; m < 8u; ++m) {
         d.tex[m] = st.texture[m] < static_cast<std::int32_t>(snap.textures.size()) ? st.texture[m] : -1;
         d.wrap[m] = static_cast<std::uint8_t>((st.wrap_s[m] & 3u) | ((st.wrap_t[m] & 3u) << 2));
+        d.mode0[m] = st.tex_mode0[m];
+        d.mode1[m] = st.tex_mode1[m];
       }
     } else if (batch.texture >= 0 && static_cast<std::size_t>(batch.texture) < snap.textures.size()) {
       d.flags = 1u;
       d.tex[0] = batch.texture;
       d.wrap[0] = static_cast<std::uint8_t>((batch.wrap_s & 3u) | ((batch.wrap_t & 3u) << 2));
+      d.mode0[0] = 0x90u; // linear min/mag, no mips
     }
     frame->draws.push_back(d);
   }
@@ -1086,6 +1152,12 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     if (t.efb_copy || !t.pixels || t.pixels->size() < static_cast<std::size_t>(t.width) * t.height * 4u) {
       continue;
     }
+    // Mip chain size; a short buffer uploads the base level only.
+    std::size_t chain = 0;
+    for (std::uint32_t l = 0; l < t.levels; ++l) {
+      chain += static_cast<std::size_t>(std::max(t.width >> l, 1u)) * std::max(t.height >> l, 1u) * 4u;
+    }
+    const bool mips = t.levels > 1u && t.pixels->size() >= chain;
     if (auto it = m_textures.find(t.hash); it != m_textures.end()) {
       it->second.last_used = m_frame_counter;
       continue;
@@ -1095,27 +1167,42 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
       continue;
     }
     uploads.push_back(i);
-    staging_bytes += static_cast<VkDeviceSize>(t.width) * t.height * 4u;
+    staging_bytes += mips ? static_cast<VkDeviceSize>(chain) : static_cast<VkDeviceSize>(t.width) * t.height * 4u;
   }
   if (!uploads.empty() && ensure_buffer(slot.staging, staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
     VkDeviceSize off = 0;
     for (const std::size_t i : uploads) {
       const TexRef& t = frame->textures[i];
       GpuImage img;
+      std::uint32_t levels = 1u;
+      std::size_t chain = 0;
+      for (std::uint32_t l = 0; l < t.levels; ++l) {
+        chain += static_cast<std::size_t>(std::max(t.width >> l, 1u)) * std::max(t.height >> l, 1u) * 4u;
+      }
+      if (t.levels > 1u && t.pixels->size() >= chain) {
+        levels = t.levels;
+      }
       if (!create_image(kEfbColorFormat, t.width, t.height,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, img)) {
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, img,
+                        levels)) {
         continue;
       }
-      const VkDeviceSize bytes = static_cast<VkDeviceSize>(t.width) * t.height * 4u;
+      std::array<VkBufferImageCopy, 16> regions{};
+      VkDeviceSize bytes = 0;
+      for (std::uint32_t l = 0; l < levels && l < regions.size(); ++l) {
+        const std::uint32_t lw = std::max(t.width >> l, 1u);
+        const std::uint32_t lh = std::max(t.height >> l, 1u);
+        regions[l].bufferOffset = off + bytes;
+        regions[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+        regions[l].imageExtent = {lw, lh, 1u};
+        bytes += static_cast<VkDeviceSize>(lw) * lh * 4u;
+      }
       std::memcpy(static_cast<std::uint8_t*>(slot.staging.mapped) + off, t.pixels->data(), bytes);
       image_barrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT);
-      VkBufferImageCopy region{};
-      region.bufferOffset = off;
-      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-      region.imageExtent = {t.width, t.height, 1u};
-      vkCmdCopyBufferToImage(cmd, slot.staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+      vkCmdCopyBufferToImage(cmd, slot.staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels,
+                             regions.data());
       image_barrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
@@ -1245,9 +1332,8 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
       if (vkAllocateDescriptorSets(m_device, &ai, &set) == VK_SUCCESS) {
         std::array<VkDescriptorImageInfo, 8> infos{};
         for (std::size_t m = 0; m < 8u; ++m) {
-          const std::uint32_t ws = std::min<std::uint32_t>(d.wrap[m] & 3u, 2u);
-          const std::uint32_t wt = std::min<std::uint32_t>((d.wrap[m] >> 2) & 3u, 2u);
-          infos[m] = {m_wrap_samplers[ws + wt * 3u], texture_view(d.tex[m]), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+          infos[m] = {texture_sampler(d.wrap[m], d.mode0[m], d.mode1[m]), texture_view(d.tex[m]),
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         }
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1329,6 +1415,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     push.flags = d.flags;
     std::copy(d.fog.begin(), d.fog.end(), push.fog);
     std::memcpy(push.clip_z, d.clip_z.data(), sizeof(push.clip_z));
+    push.dst_alpha = d.dst_alpha;
     vkCmdPushConstants(cmd, m_gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                        &push);
     vkCmdDraw(cmd, d.count, 1, d.first, 0);

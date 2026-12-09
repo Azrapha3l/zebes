@@ -17,6 +17,7 @@
 #include "mpt/runtime/guest_clock.hpp"
 #include "mpt/runtime/guest_threads.hpp"
 #include "mpt/runtime/os_hle.hpp"
+#include "mpt/runtime/prime_controls.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 #include "mpt/runtime/ppc_helpers.hpp"
 #include "mpt/gx/gx_async.hpp"
@@ -528,6 +529,103 @@ MPT_TEST(recomp_emits_halt_for_infinite_self_loop) {
   MPT_CHECK(generated.find("disp->halt_now(\"Guest infinite self-loop at 0x80003100\")") != std::string::npos);
   MPT_CHECK(generated.find("goto L_80003100;") == std::string::npos);
   std::filesystem::remove_all(tmp_dir);
+}
+
+MPT_TEST(recomp_emits_code_patches_behind_runtime_groups) {
+  const std::uint32_t code[] = {0x38630001u,  // addi r3, r3, 1   -> addi r3, r3, 2 (group 1)
+                                0x38630004u,  // addi r3, r3, 4   -> b +8 (group 2)
+                                0x38630010u,  // addi r3, r3, 16  (wrong original: rejected)
+                                0x4E800020u}; // blr
+  std::vector<std::uint8_t> dol_bytes(0x110, 0);
+  mpt::mem::write_be32(dol_bytes.data() + 0x00, 0x100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x48, 0x80003100u);
+  mpt::mem::write_be32(dol_bytes.data() + 0x90, sizeof(code));
+  mpt::mem::write_be32(dol_bytes.data() + 0xE0, 0x80003100u);
+  for (std::size_t i = 0; i < std::size(code); ++i) {
+    mpt::mem::write_be32(dol_bytes.data() + 0x100 + i * 4u, code[i]);
+  }
+  mpt::disc::DolImage dol;
+  std::string err;
+  MPT_CHECK(dol.parse(dol_bytes, &err));
+  const auto analysis = mpt::recomp::analyze_dol(dol, dol_bytes);
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "mpt_unit_recomp_patches";
+  std::filesystem::remove_all(tmp_dir);
+  mpt::recomp::EmitOptions opts;
+  opts.module_prefix = "unit_patches";
+  opts.output_dir = tmp_dir;
+  using P = mpt::recomp::CodePatch;
+  P a;
+  a.addr = 0x80003100u;
+  a.original = 0x38630001u;
+  a.group = 1;
+  a.replacement = 0x38630002u;
+  P b;
+  b.addr = 0x80003104u;
+  b.original = 0x38630004u;
+  b.group = 2;
+  b.replacement = 0x48000008u;
+  P c;
+  c.addr = 0x80003108u;
+  c.original = 0x12345678u;
+  c.group = 3;
+  c.replacement = 0x60000000u;
+  opts.patches = {a, b, c};
+  mpt::recomp::EmitStats stats;
+  MPT_CHECK(mpt::recomp::emit_cpp_module(analysis, opts, stats, &err));
+  MPT_CHECK_EQ(stats.patches_applied, 2u);
+  MPT_CHECK_EQ(stats.patches_rejected, 1u);
+  std::string generated;
+  {
+    std::ifstream f(tmp_dir / "unit_patches_000.cpp", std::ios::binary);
+    generated.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
+  MPT_CHECK(generated.find("if (disp && disp->patch_on(1u)) {") != std::string::npos);
+  MPT_CHECK(generated.find("} else {") != std::string::npos);
+  MPT_CHECK(generated.find("if (disp && disp->patch_on(2u)) goto L_8000310C;") != std::string::npos);
+  MPT_CHECK(generated.find("L_8000310C:") != std::string::npos);
+  MPT_CHECK(generated.find("patch_on(3u)") == std::string::npos);
+  std::filesystem::remove_all(tmp_dir);
+}
+
+MPT_TEST(prime_controls_turn_rates_and_rotation_match_primehack) {
+  namespace pm = mpt::rt::prime_math;
+  // Full deflection: 45 * 15 * kTurnrateRatio rad per 1/60 s frame, i.e. ~3.37 rad/s.
+  MPT_CHECK(std::fabs(pm::yaw_rate(1.0f, 1.0f) - 3.3660f) < 1e-3f);
+  MPT_CHECK(std::fabs(pm::pitch_rate(1.0f, 1.0f) - 2.6180f) < 1e-3f);
+  MPT_CHECK(std::fabs(pm::yaw_rate(-0.5f, 2.0f) + 3.3660f) < 1e-3f);
+  MPT_CHECK(std::fabs(pm::wrap_yaw(3.5f) - (3.5f - 6.2831853f)) < 1e-5f);
+  MPT_CHECK(std::fabs(pm::wrap_yaw(-3.5f) - (-3.5f + 6.2831853f)) < 1e-5f);
+  float m[3][4] = {{9, 9, 9, 7}, {9, 9, 9, 8}, {9, 9, 9, 9}};
+  pm::build_yaw_rotation(0.3f, m);
+  // Forward (column 1) points along the yaw; the translation column is kept.
+  MPT_CHECK(std::fabs(std::atan2(m[1][1], m[0][1]) - 0.3f) < 1e-5f);
+  MPT_CHECK(m[2][1] == 0.0f && m[2][2] == 1.0f);
+  MPT_CHECK(m[0][3] == 7.0f && m[1][3] == 8.0f && m[2][3] == 9.0f);
+}
+
+MPT_TEST(wpad_hle_prime_layout_maps_play_and_menu_buttons) {
+  namespace pm = mpt::rt::pad_mask;
+  namespace wb = mpt::rt::wpad_btn;
+  mpt::rt::WpadHle w;
+  // Play: RT fires (A), South jumps (B), LT locks on (Z), D-pad up = Scan visor (control 1).
+  auto ctl = w.update_from_gamepad_prime(0.0f, 0.0f, 0.5f, 0.5f, pm::kRt | pm::kA | pm::kLt | pm::kDpadUp,
+                                         false, true);
+  MPT_CHECK_EQ(w.state().buttons, static_cast<std::uint16_t>(wb::kA | wb::kB | wb::kZ));
+  MPT_CHECK(w.state().z_held);
+  MPT_CHECK_EQ(ctl.visor_ctl, 0x2u);
+  MPT_CHECK_EQ(ctl.beam_ctl, 0u);
+  MPT_CHECK(w.state().ir_x == 0.0f && w.state().ir_y == 0.0f); // camera stick: pointer centred
+  // LB + D-pad right = Wave beam (control 1); North fires a missile (D-pad down); R3 recentres.
+  ctl = w.update_from_gamepad_prime(0.0f, 0.0f, 0.0f, 0.0f, pm::kLb | pm::kDpadRight | pm::kY | pm::kRs, false, true);
+  MPT_CHECK_EQ(ctl.beam_ctl, 0x2u);
+  MPT_CHECK_EQ(ctl.visor_ctl, 0u);
+  MPT_CHECK_EQ(w.state().buttons, wb::kDown);
+  MPT_CHECK(ctl.recentre_pitch);
+  // Menu: South = A, East = B, the D-pad is the D-pad, the right stick moves the pointer.
+  ctl = w.update_from_gamepad_prime(0.0f, 0.0f, 0.5f, 0.25f, pm::kA | pm::kDpadUp | pm::kStart, true, false);
+  MPT_CHECK_EQ(w.state().buttons, static_cast<std::uint16_t>(wb::kA | wb::kUp | wb::kTwo));
+  MPT_CHECK_EQ(ctl.visor_ctl, 0u);
+  MPT_CHECK(std::fabs(w.state().ir_x - 0.5f) < 1e-6f);
 }
 
 namespace {
@@ -1341,6 +1439,54 @@ MPT_TEST(gx_fifo_efb_copy_is_used_only_while_size_and_memory_match) {
   MPT_CHECK_EQ(texture_format(32u, 32u), 6u);
   MPT_CHECK_EQ(fifo.stats().efb_copies_invalidated, 1u);
   MPT_CHECK_EQ(texture_format(32u, 32u), 6u); // stays dropped
+}
+
+MPT_TEST(gx_fifo_decodes_mip_chain_and_captures_sampler_modes) {
+  mpt::gx::GxFifoProcessor fifo;
+  fifo.set_decode_textures(true);
+  std::vector<std::uint8_t> ram(0x00200000u, 0x11u);
+  fifo.set_memory_reader([&](std::uint32_t addr, std::uint8_t* dst, std::uint32_t size) {
+    if (addr + size > ram.size()) {
+      return false;
+    }
+    std::memcpy(dst, &ram[addr], size);
+    return true;
+  });
+  mpt::gx::GxFrameSnapshot snap{};
+  fifo.set_xfb_copy_callback([&](const mpt::gx::GxFrameSnapshot& s) { snap = s; });
+  auto bp = [&](std::uint32_t v) {
+    fifo.push_write(1u, 0x61u);
+    fifo.push_write(4u, v);
+  };
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x50u);
+  fifo.push_write(4u, (1u << 9) | (1u << 13));
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x70u);
+  fifo.push_write(4u, 1u | (4u << 1) | (1u << 13) | (5u << 14));
+  bp(0x28000040u);                                        // TEV stage 0 samples map 0
+  bp(0x88000000u | 7u | (7u << 10) | (6u << 20));         // map 0: RGBA8 8x8
+  bp(0x94000000u | (0x00100000u >> 5));
+  const std::uint32_t mode0 = 0x10u | (6u << 5) | (0xF0u << 9); // linear, mip linear, bias -0.5
+  bp(0x80000000u | mode0);
+  bp(0x84000000u | (0x30u << 8));                         // max LOD 3
+  fifo.push_write(1u, 0x90u);
+  fifo.push_write(2u, 3u);
+  for (int i = 0; i < 3; ++i) {
+    fifo.push_write(4u, std::bit_cast<std::uint32_t>(static_cast<float>(i) * 0.25f));
+    fifo.push_write(4u, std::bit_cast<std::uint32_t>(0.5f));
+    fifo.push_write(4u, std::bit_cast<std::uint32_t>(0.0f));
+    fifo.push_write(4u, 0xFFFFFFFFu);
+  }
+  bp(0x52004001u); // to XFB
+  MPT_CHECK(!snap.textures.empty());
+  const auto& t = snap.textures.back();
+  // (max LOD 48 + 15) / 16 + 1 = 4 levels, capped at log2(8) + 1 = 4: 8x8, 4x4, 2x2, 1x1.
+  MPT_CHECK_EQ(t.levels, 4u);
+  MPT_CHECK_EQ(t.rgba_size(), static_cast<std::size_t>((64u + 16u + 4u + 1u) * 4u));
+  MPT_CHECK(!snap.tev_states.empty());
+  MPT_CHECK_EQ(snap.tev_states.back().tex_mode0[0], mode0);
+  MPT_CHECK_EQ(snap.tev_states.back().tex_mode1[0], 0x30u << 8);
 }
 
 MPT_TEST(gx_fifo_gpu_efb_copy_mode_keeps_batches_and_records_copies) {

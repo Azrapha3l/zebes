@@ -2,6 +2,7 @@
 #include "mpt/runtime/wpad_hle.hpp"
 #include "mpt/runtime/guest_threads.hpp"
 #include "mpt/diagnostics/log.hpp"
+#include "mpt/runtime/prime_controls.hpp"
 #include "mpt/memory/endian.hpp"
 
 #include <algorithm>
@@ -207,6 +208,9 @@ void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   ++g_wpad_reads;
   // Data formats 3..5 (WPAD_FMT_FREESTYLE*) carry the Nunchuk (WPADFSStatus).
   const std::uint32_t format = chan < 4u ? g_wpad_dpd.data_format[chan] : 0u;
+  if (chan == 0u) {
+    PrimeControls::instance().on_wpad_read(ctx, mem);
+  }
   src.write_wpad_status(mem, status, static_cast<int>(chan), format >= 3u && format <= 5u);
   std::uint16_t forced = g_wpad_forced_buttons.load(std::memory_order_relaxed);
   // Pulse mode: pressed for 20 of every 100 reads (~0.2 s per second at 100 Hz sampling), so the

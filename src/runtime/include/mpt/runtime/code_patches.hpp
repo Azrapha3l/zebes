@@ -1,0 +1,27 @@
+#pragma once
+
+// Identifiers shared by the recompiler (tools/mpt_recomp/src/patches.cpp) and the runtime for
+// recompile-time code patches. The recompiler emits every patched instruction behind a test of its
+// group (RuntimeDispatcher::patch_on), so a game runs unchanged until the runtime switches a group
+// on; hooks run native code in place of a guest instruction range. Header-only, no dependencies.
+
+namespace mpt::rt {
+
+namespace patch_group {
+inline constexpr unsigned kNone = 0;
+// Metroid Prime (Trilogy, NTSC-U) first-person controls, from PrimeHack's FpsControls mod.
+inline constexpr unsigned kMp1Fps = 1;        // pitch smoothing, floor pitch, reticle, cursor
+inline constexpr unsigned kMp1GunMove = 2;    // arm cannon follows the camera without lag
+inline constexpr unsigned kMp1BeamMenu = 3;   // no beam menu: beams are picked directly
+inline constexpr unsigned kMp1VisorMenu = 4;  // no visor menu: visors are picked directly
+inline constexpr unsigned kMp1BeamChange = 5; // beam selection from the runtime (hook)
+inline constexpr unsigned kCount = 16;
+} // namespace patch_group
+
+namespace patch_hook {
+inline constexpr unsigned kNone = 0;
+inline constexpr unsigned kMp1BeamChange = 1;
+inline constexpr unsigned kCount = 8;
+} // namespace patch_hook
+
+} // namespace mpt::rt

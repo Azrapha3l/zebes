@@ -62,6 +62,66 @@ void WpadHle::update_from_gamepad(float lx,
   m_state.buttons = btn;
 }
 
+WpadHle::PrimeCtl WpadHle::update_from_gamepad_prime(float lx, float ly, float rx, float ry,
+                                                     std::uint32_t pad_buttons, bool menu, bool camera) {
+  PrimeCtl ctl;
+  namespace pm = pad_mask;
+  const bool lb = (pad_buttons & pm::kLb) != 0u;
+  // Reuse the standard path for the Nunchuk stick and the pointer, then replace the buttons.
+  update_from_gamepad(lx, ly, camera ? 0.0f : rx, camera ? 0.0f : ry, 0u, true);
+  if (camera) {
+    m_state.ir_x = 0.0f;
+    m_state.ir_y = 0.0f;
+    m_stick_pointer = false;
+  }
+  std::uint16_t btn = 0;
+  const auto on = [&](std::uint32_t m) { return (pad_buttons & m) != 0u; };
+  if (on(pm::kRt)) btn |= wpad_btn::kA;
+  if (on(pm::kLt)) btn |= wpad_btn::kZ;
+  if (on(pm::kX)) btn |= wpad_btn::kC;
+  if (on(pm::kRb) || on(pm::kY)) btn |= wpad_btn::kDown;
+  if (on(pm::kGuide)) btn |= wpad_btn::kHome;
+  if (lb) {
+    if (on(pm::kBack)) btn |= wpad_btn::kMinus;
+    if (on(pm::kStart)) btn |= wpad_btn::kPlus;
+  } else {
+    if (on(pm::kBack)) btn |= wpad_btn::kOne;
+    if (on(pm::kStart)) btn |= wpad_btn::kTwo;
+  }
+  if (menu) {
+    if (on(pm::kA)) btn |= wpad_btn::kA;
+    if (on(pm::kB)) btn |= wpad_btn::kB;
+    if (on(pm::kDpadLeft)) btn |= wpad_btn::kLeft;
+    if (on(pm::kDpadRight)) btn |= wpad_btn::kRight;
+    if (on(pm::kDpadDown)) btn |= wpad_btn::kDown;
+    if (on(pm::kDpadUp)) btn |= wpad_btn::kUp;
+  } else {
+    if (on(pm::kA)) btn |= wpad_btn::kB;
+    if (on(pm::kB)) btn |= wpad_btn::kA;
+    // Control order: beams Power, Wave, Ice, Plasma = up, right, down, left;
+    // visors Combat, Scan, Thermal, X-Ray = right, up, left, down (the GameCube layout).
+    std::uint8_t dir = 0;
+    if (lb) {
+      dir |= on(pm::kDpadUp) ? 0x1u : 0u;
+      dir |= on(pm::kDpadRight) ? 0x2u : 0u;
+      dir |= on(pm::kDpadDown) ? 0x4u : 0u;
+      dir |= on(pm::kDpadLeft) ? 0x8u : 0u;
+      ctl.beam_ctl = dir;
+    } else {
+      dir |= on(pm::kDpadRight) ? 0x1u : 0u;
+      dir |= on(pm::kDpadUp) ? 0x2u : 0u;
+      dir |= on(pm::kDpadLeft) ? 0x4u : 0u;
+      dir |= on(pm::kDpadDown) ? 0x8u : 0u;
+      ctl.visor_ctl = dir;
+    }
+  }
+  ctl.recentre_pitch = on(pm::kRs);
+  m_state.c_held = (btn & wpad_btn::kC) != 0u;
+  m_state.z_held = (btn & wpad_btn::kZ) != 0u;
+  m_state.buttons = btn;
+  return ctl;
+}
+
 void WpadHle::apply_keyboard_mouse(const WpadKeyboardMouse& km) {
   if (!m_state.connected) {
     return;

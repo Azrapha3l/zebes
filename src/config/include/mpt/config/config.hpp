@@ -47,6 +47,10 @@ struct AppConfig {
   float right_stick_deadzone = 0.12f;
   float camera_sensitivity = 1.0f;
   bool invert_y = false;
+  bool invert_x = false;
+  // PrimeHack-style first-person controls: the right stick turns the camera and buttons pick
+  // beams and visors directly (games with support: Metroid Prime). Off = Wii Remote pointer.
+  bool dual_stick_controls = true;
   bool vibration_enabled = true;
   ButtonPromptStyle button_prompt_style = ButtonPromptStyle::Auto;
 

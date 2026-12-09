@@ -1,8 +1,10 @@
 #pragma once
 
 #include "mpt/memory/guest_memory.hpp"
+#include "mpt/runtime/code_patches.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <exception>
@@ -92,6 +94,29 @@ public:
   }
   void reset_run_state() const;
 
+  // Recompile-time code patches (code_patches.hpp): generated code tests the group of a patched
+  // instruction on every pass, so a group can be switched while the game runs; hooks run native
+  // code in place of a patched guest instruction range.
+  using PatchHook = void (*)(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  bool patch_on(unsigned group) const noexcept {
+    return group < patch_group::kCount && m_patch_groups[group].load(std::memory_order_relaxed);
+  }
+  void set_patch_group(unsigned group, bool on) noexcept {
+    if (group < patch_group::kCount) {
+      m_patch_groups[group].store(on, std::memory_order_relaxed);
+    }
+  }
+  void run_patch_hook(unsigned hook, PpcContext& ctx, mpt::mem::GuestMemory& mem) const {
+    if (hook < patch_hook::kCount && m_patch_hooks[hook] != nullptr) {
+      m_patch_hooks[hook](ctx, mem);
+    }
+  }
+  void set_patch_hook(unsigned hook, PatchHook fn) noexcept {
+    if (hook < patch_hook::kCount) {
+      m_patch_hooks[hook] = fn;
+    }
+  }
+
   bool is_halted() const noexcept { return m_halted; }
   std::uint32_t halt_pc() const noexcept { return m_halt_pc; }
   const std::string& halt_reason() const noexcept { return m_halt_reason; }
@@ -120,6 +145,8 @@ public:
   std::size_t registered_count() const noexcept { return m_count; }
 
 private:
+  std::array<std::atomic<bool>, patch_group::kCount> m_patch_groups{};
+  std::array<PatchHook, patch_hook::kCount> m_patch_hooks{};
   std::vector<GuestFn> m_mem1_table;
   std::unordered_map<std::uint32_t, GuestFn> m_ext_table;
   std::unordered_map<std::uint32_t, GuestFn> m_hle_overrides;

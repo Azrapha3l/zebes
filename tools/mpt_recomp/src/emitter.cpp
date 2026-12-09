@@ -6,6 +6,8 @@
 #include <queue>
 #include <set>
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace mpt::recomp {
@@ -930,6 +932,36 @@ bool emit_cpp_module(const AnalysisResult& analysis,
       const FunctionInfo* fn = selected[fi];
       std::unordered_set<std::uint32_t> label_set(
           fn->internal_branch_targets.begin(), fn->internal_branch_targets.end());
+      // Code patches in this function: the original word must match, and every jump a patch adds
+      // must stay inside the function (it becomes a label).
+      std::unordered_map<std::uint32_t, const CodePatch*> fn_patches;
+      for (const CodePatch& p : opts.patches) {
+        if (p.addr < fn->entry_addr || p.addr >= fn->end_addr) {
+          continue;
+        }
+        const auto word = analysis.read_word(p.addr);
+        std::uint32_t jump = 0;
+        if (p.kind == CodePatch::Kind::Hook) {
+          jump = p.resume;
+        } else {
+          const PpcInsn r = decode_ppc(p.replacement);
+          if (r.op == PpcOp::B) {
+            jump = (r.lk || r.aa) ? 0xFFFFFFFFu : p.addr + static_cast<std::uint32_t>(r.li);
+          }
+        }
+        const bool jump_ok = jump == 0u || (jump >= fn->entry_addr && jump < fn->end_addr && (jump & 3u) == 0u);
+        if (!word || *word != p.original || !jump_ok) {
+          std::fprintf(stderr, "mpt_recomp: code patch at 0x%08X rejected (word 0x%08X, expected 0x%08X%s)\n",
+                       p.addr, word ? *word : 0u, p.original, jump_ok ? "" : ", jump leaves the function");
+          ++out_stats.patches_rejected;
+          continue;
+        }
+        if (jump != 0u) {
+          label_set.insert(jump);
+        }
+        fn_patches.emplace(p.addr, &p);
+        ++out_stats.patches_applied;
+      }
 
       cpp << "MPT_WEAK_FUNC void " << fn->name << "(PpcContext& ctx, mpt::mem::GuestMemory& mem) {\n"
           << "  (void)ctx;\n"
@@ -945,6 +977,25 @@ bool emit_cpp_module(const AnalysisResult& analysis,
           break;
         }
         const PpcInsn insn = decode_ppc(*word);
+        if (const auto pit = fn_patches.find(addr); pit != fn_patches.end()) {
+          const CodePatch& p = *pit->second;
+          const std::string on = "disp && disp->patch_on(" + std::to_string(p.group) + "u)";
+          if (p.kind == CodePatch::Kind::Hook) {
+            cpp << "    if (" << on << ") { disp->run_patch_hook(" << p.hook << "u, ctx, mem); goto L_"
+                << hex32_bare(p.resume) << "; } // code patch: hook\n";
+          } else if (const PpcInsn r = decode_ppc(p.replacement); r.op == PpcOp::B) {
+            cpp << "    if (" << on << ") goto L_" << hex32_bare(addr + static_cast<std::uint32_t>(r.li))
+                << "; // code patch: " << hex32(p.replacement) << "\n";
+          } else {
+            cpp << "    if (" << on << ") { // code patch: " << hex32(p.replacement) << "\n";
+            emit_instruction(cpp, addr, r, *fn, analysis, emitted_set, false, out_stats.fallback_insns);
+            cpp << "    } else {\n";
+            emit_instruction(cpp, addr, insn, *fn, analysis, emitted_set, opts.emit_comments,
+                             out_stats.fallback_insns);
+            cpp << "    }\n";
+            continue;
+          }
+        }
         emit_instruction(cpp, addr, insn, *fn, analysis, emitted_set,
                          opts.emit_comments, out_stats.fallback_insns);
       }

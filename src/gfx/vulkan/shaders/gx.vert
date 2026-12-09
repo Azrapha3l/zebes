@@ -15,7 +15,7 @@ layout(push_constant) uniform Push {
   uint tev;   // index into the TEV state buffer, 0xFFFFFFFF = none
   uint flags; // bit 0: map 0 has a texture (used without TEV state)
   uint fog[5];
-  uint pad;
+  uint dst_alpha;
   vec4 clip_z; // projection row giving GX clip z
 } pc;
 

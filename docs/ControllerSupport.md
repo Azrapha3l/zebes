@@ -16,7 +16,7 @@ Built on **SDL3 Gamepad API** (`SDL_Gamepad`):
 
 ## 3. Insights from PrimeHack (`references/primehack`)
 
-Studying PrimeHack's Trilogy implementation (GPLv2+, architectural reference only — zero code copied) clarifies why naive Wii Remote pointer mapping feels poor and how native dual-stick FPS control works in Retro's `rs5` engine:
+PrimeHack's Trilogy implementation (GPL-2.0-or-later; since Stage 3T its MP1 FpsControls logic and code patches are ported, see `src/runtime/src/prime_controls.cpp`, `tools/mpt_recomp/src/patches.cpp` and section 5) clarifies why naive Wii Remote pointer mapping feels poor and how native dual-stick FPS control works in Retro's `rs5` engine:
 - **Camera Decoupling**: In Wii Trilogy, turning the camera requires moving the IR cursor toward screen edges ("bounding box"). For modern dual-stick play, right-stick X/Y directly drives player yaw/pitch angles (`firstperson_pitch` and yaw velocity) while keeping the reticle centered (unlocked during free-aim/menu cursor states when appropriate).
 - **Lock-On Behavior**: While locked onto a target (`lockon_state`), camera pitch/yaw tracks the target transform (`camera_xf`) so releasing lock-on never causes a 1-frame camera snap.
 - **Direct Beam & Visor Selection**: Wii Trilogy holds `+`/`-` and points at a radial menu (`beamvisor_menu_state`). On a modern controller, D-pad or bumper+face-button chords can trigger direct beam/visor switching (or optional radial menu with left stick).
@@ -35,3 +35,12 @@ Studying PrimeHack's Trilogy implementation (GPLv2+, architectural reference onl
    - `Back + Start` (or Guide/Home): Open/Close F1 Visor Configuration Menu
 2. **Classic GameCube-Inspired Mode**:
    - Restores traditional single-stick movement + Lock-On + C-stick/D-pad beam/visor mapping where applicable, while keeping menu/cursor/motion actions accessible on standard buttons.
+
+## 5. Implemented: PrimeHack Dual-Stick Controls (Stage 3T, MP1)
+
+`Dual-Stick Controls` in the F1 menu (on by default; `dual_stick_controls` in `mpt.ini`) turns on a port of PrimeHack's FpsControls for Metroid Prime (Trilogy NTSC-U addresses, which match `rs5mp1_p.dol`):
+- **Code patches at recompile time**: PrimeHack's instruction patches (pitch smoothing, floor pitch, reticle bounds, cursor, arm-cannon lag, beam/visor menus) are emitted by `mpt-recomp` behind runtime groups (`RuntimeDispatcher::patch_on`), with the beam-change assembly patch as a native hook. The game runs unpatched until the option is on, and boot tests never turn it on.
+- **Camera**: the right stick turns yaw/pitch at PrimeHack's default controller rates (horizontal 45, vertical 35, camera sensitivity 15); the runtime writes the player rotation and first-person pitch each `WPADRead`. Lock-on follows the camera, morph ball keeps the facing, menus leave the camera alone. `Invert X-Axis` / `Invert Y-Axis` and the sensitivity apply.
+- **Layout (play)**: RT fire (A), LT lock-on (Z), South jump (B), East fire (A), West morph ball (C), RB / North missile, D-pad visors (right Combat, up Scan, left Thermal, down X-Ray), LB + D-pad beams (up Power, right Wave, down Ice, left Plasma), Back map (1), Start pause (2), LB + Back/Start the -/+ menus, R3 recentres pitch, Guide Home.
+- **Layout (menus)**: South confirms (A), East cancels (B), D-pad moves; the right stick moves the pointer again.
+- **Still to do**: MP2 and MP3 (PrimeHack has MP2 patches at addresses that match `rs5mp2_p.dol`), mouse look, Spring Ball button.

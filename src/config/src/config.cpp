@@ -123,6 +123,10 @@ bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::
         out_config.camera_sensitivity = std::clamp(parse_float(val, out_config.camera_sensitivity), 0.1f, 5.0f);
       } else if (key == "invert_y") {
         out_config.invert_y = parse_bool(val, out_config.invert_y);
+      } else if (key == "invert_x") {
+        out_config.invert_x = parse_bool(val, out_config.invert_x);
+      } else if (key == "dual_stick_controls") {
+        out_config.dual_stick_controls = parse_bool(val, out_config.dual_stick_controls);
       } else if (key == "vibration_enabled") {
         out_config.vibration_enabled = parse_bool(val, out_config.vibration_enabled);
       } else if (key == "button_prompt_style") {
@@ -164,6 +168,8 @@ bool save_config(const std::filesystem::path& path, const AppConfig& config, std
   out << "right_stick_deadzone=" << config.right_stick_deadzone << "\n";
   out << "camera_sensitivity=" << config.camera_sensitivity << "\n";
   out << "invert_y=" << (config.invert_y ? 1 : 0) << "\n";
+  out << "invert_x=" << (config.invert_x ? 1 : 0) << "\n";
+  out << "dual_stick_controls=" << (config.dual_stick_controls ? 1 : 0) << "\n";
   out << "vibration_enabled=" << (config.vibration_enabled ? 1 : 0) << "\n";
   out << "button_prompt_style=" << static_cast<int>(config.button_prompt_style) << "\n\n";
 

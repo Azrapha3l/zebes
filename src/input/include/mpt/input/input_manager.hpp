@@ -51,6 +51,8 @@ struct GamepadSnapshot {
   bool dpad_down = false;
   bool dpad_left = false;
   bool dpad_right = false;
+  bool left_stick_click = false;
+  bool right_stick_click = false;
 };
 
 // Pure math helpers (unit-testable without SDL initialization)

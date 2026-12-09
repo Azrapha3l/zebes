@@ -564,8 +564,12 @@ void ConfigMenu::draw_tab_controls(mpt::config::AppConfig& cfg, mpt::input::Inpu
              "Radial deadzone for camera look / aiming.");
   opt_slider("Camera Sensitivity", &cfg.camera_sensitivity, 0.2f, 3.0f, 0.05f, 1.0f, "%.2fx",
              "Dual-stick camera turn & pitch multiplier.");
+  opt_toggle("Dual-Stick Controls", &cfg.dual_stick_controls, true,
+             "PrimeHack-style: right stick turns the camera, D-pad picks visors, LB + D-pad picks beams.");
   opt_toggle("Invert Y-Axis", &cfg.invert_y, false,
              "Inverts vertical camera look direction.");
+  opt_toggle("Invert X-Axis", &cfg.invert_x, false,
+             "Inverts horizontal camera look direction.");
   opt_toggle("Vibration", &cfg.vibration_enabled, true,
              "Enables SDL3 controller rumble feedback.");
 

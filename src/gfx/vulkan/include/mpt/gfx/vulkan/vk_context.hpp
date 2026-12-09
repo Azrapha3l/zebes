@@ -79,6 +79,7 @@ public:
   bool logic_op_enabled() const noexcept { return m_logic_op; }
   // Depth clamping plus clip distances (GX depth ranges past the far plane clamp, not clip).
   bool depth_clamp_enabled() const noexcept { return m_depth_clamp; }
+  VkPhysicalDevice physical() const noexcept { return m_phys; }
 
   void begin_debug_label(VkCommandBuffer cmd, const char* name, float r = 0.22f, float g = 0.85f, float b = 0.96f);
   void end_debug_label(VkCommandBuffer cmd);

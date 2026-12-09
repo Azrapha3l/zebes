@@ -217,6 +217,8 @@ void InputManager::poll(const mpt::config::AppConfig& cfg) {
   m_snapshot.dpad_down = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
   m_snapshot.dpad_left = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
   m_snapshot.dpad_right = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+  m_snapshot.left_stick_click = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
+  m_snapshot.right_stick_click = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
 }
 
 bool InputManager::trigger_rumble(float low_freq,

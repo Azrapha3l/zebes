@@ -1,0 +1,74 @@
+#pragma once
+
+#include "mpt/memory/guest_memory.hpp"
+#include "mpt/runtime/ppc_context.hpp"
+
+#include <cstdint>
+
+namespace mpt::rt {
+
+class RuntimeDispatcher;
+
+// Host input for first-person controls, published by the window thread.
+struct PrimeControlInput {
+  float look_x = 0.0f;   // camera stick [-1, 1], positive = right
+  float look_y = 0.0f;   // camera stick [-1, 1], positive = up
+  bool recentre_pitch = false;
+  // Direct picks, PrimeHack's control order: beams 0..3 = Power, Wave, Ice, Plasma;
+  // visors 0..3 = Combat, Scan, Thermal, X-Ray. Bits 4/5 = next/previous.
+  std::uint8_t beam_ctl = 0;
+  std::uint8_t visor_ctl = 0;
+};
+
+struct PrimeControlSettings {
+  bool enabled = false;
+  float sensitivity = 1.0f; // multiplier on PrimeHack's default controller turn rates
+  bool invert_x = false;
+  bool invert_y = false;
+};
+
+// PrimeHack-style first-person controls for Metroid Prime (Trilogy, NTSC-U), ported from
+// PrimeHack Source/Core/Core/PrimeHack/Mods/FpsControls.cpp (GPL-2.0-or-later): the runtime owns
+// the camera yaw/pitch and writes them into the player each input sample, beams and visors are
+// picked directly, and the recompile-time code patches (code_patches.hpp) are switched on. The
+// game state is read at PrimeHack's addresses (AddressDBInit.cpp, "Prime 1 Trilogy").
+class PrimeControls {
+public:
+  enum class Game : std::uint8_t { None, Mp1 };
+
+  static PrimeControls& instance();
+
+  // Guest-thread setup once the game module is known (registers hooks; patches stay off until
+  // the settings enable them).
+  void attach(RuntimeDispatcher& disp, Game game);
+  void set_settings(const PrimeControlSettings& settings);   // any thread
+  void publish_input(const PrimeControlInput& input);        // window thread
+  // Guest thread, from WPADRead: one input sample.
+  void on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  // True while the camera stick turns the camera (first-person play, no menu): the window thread
+  // then keeps the stick off the Wii Remote pointer.
+  bool camera_active() const noexcept;
+  // True outside first-person play (no player yet, pause menu, map): buttons keep their menu roles.
+  bool menu_active() const noexcept;
+
+  // Code patch hook (patch_hook::kMp1BeamChange).
+  static void mp1_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+
+private:
+  PrimeControls() = default;
+  void run_mp1(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt);
+  void apply_patch_groups(bool enabled);
+};
+
+// Pure helpers (unit-tested).
+namespace prime_math {
+// PrimeHack's controller turn rates in radians per second at full stick deflection
+// (horizontal 45 x camera 15 x kTurnrateRatio, vertical 35 x 15 x kTurnrateRatio, per 1/60 s frame).
+float yaw_rate(float stick, float sensitivity) noexcept;
+float pitch_rate(float stick, float sensitivity) noexcept;
+float wrap_yaw(float yaw) noexcept;
+// Writes PrimeHack's Transform::build_rotation(yaw) into the 3x3 rotation of a row-major 3x4.
+void build_yaw_rotation(float yaw, float m[3][4]) noexcept;
+} // namespace prime_math
+
+} // namespace mpt::rt

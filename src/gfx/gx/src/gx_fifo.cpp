@@ -346,55 +346,6 @@ GxVertex GxFifoProcessor::decode_vertex(const VtxLayout& lay, const std::uint8_t
     }
   }
 
-  // Texgens: a regular texgen multiplies its source row (position, or TEXn as (s, t, 1, 1)) by its
-  // texture matrix (rows of four words at XF address id*4; all-zero is treated as identity).
-  GxTexCoords tc{};
-  const std::uint32_t num_gens = std::min<std::uint32_t>(m_xf_regs[0x103Fu] & 0xFu, 8u);
-  for (std::uint32_t g = 0; g < std::max<std::uint32_t>(num_gens, 1u); ++g) {
-    const std::uint32_t cfg = m_xf_regs[0x1040u + g];
-    const std::uint32_t type = (cfg >> 4) & 7u;
-    const std::uint32_t row = (cfg >> 7) & 0x1Fu;
-    const bool proj = (cfg & 2u) != 0u;
-    float in[4] = {0.0f, 0.0f, 1.0f, 1.0f};
-    if (row == 0u) {
-      in[0] = pos[0];
-      in[1] = pos[1];
-      in[2] = pos[2];
-    } else if (row >= 5u && row <= 12u) {
-      in[0] = tex[row - 5u][0];
-      in[1] = tex[row - 5u][1];
-    }
-    float out[3] = {in[0], in[1], 1.0f};
-    if (type == 0u) {
-      const std::uint32_t tbase = tex_mtx[g] * 4u;
-      if (tbase + (proj ? 11u : 7u) < 0x100u) {
-        float m[3][4] = {};
-        bool any = false;
-        for (std::uint32_t r = 0; r < (proj ? 3u : 2u); ++r) {
-          for (std::uint32_t k = 0; k < 4u; ++k) {
-            m[r][k] = xf_float(static_cast<std::uint16_t>(tbase + r * 4u + k));
-            any = any || m[r][k] != 0.0f;
-          }
-        }
-        if (any) {
-          for (std::uint32_t r = 0; r < (proj ? 3u : 2u); ++r) {
-            out[r] = m[r][0] * in[0] + m[r][1] * in[1] + m[r][2] * in[2] + m[r][3] * in[3];
-          }
-          if (proj && out[2] != 0.0f) {
-            out[0] /= out[2];
-            out[1] /= out[2];
-          }
-        }
-      }
-    }
-    tc[g * 2u] = out[0];
-    tc[g * 2u + 1u] = out[1];
-  }
-  v.uv = {tc[0], tc[1]};
-  if (texcoords != nullptr) {
-    *texcoords = tc;
-  }
-
   // Position matrix: rows of four words at XF address id*4.
   std::uint32_t base = mtx * 4u;
   if (base + 11u >= 0x100u) {
@@ -422,6 +373,106 @@ GxVertex GxFifoProcessor::decode_vertex(const VtxLayout& lay, const std::uint8_t
     }
   }
   apply_lighting(v, n, have_nrm, have_clr0, have_clr1);
+
+  // Texgens, based on Dolphin Source/Core/VideoCommon/VertexShaderGen.cpp (GPL-2.0-or-later).
+  // XF 0x1040+g: bit 1 projection (STQ), bit 2 input form (AB11), bits 4-6 type (0 regular,
+  // 1 emboss, 2/3 color 0/1), bits 7-11 source row (0 position, 1 normal, 2 colors, 3/4 binormals,
+  // 5-12 TEXn), bits 12-14 emboss source texgen, 15-17 emboss light. Regular texgens multiply the
+  // source by their texture matrix (rows of four words at XF id*4; all-zero = identity); with dual
+  // texture transform (XF 0x1012 bit 0) the result is optionally normalized (XF 0x1050+g bit 8)
+  // and multiplied by the post-transform matrix (rows at XF 0x500 + (0x1050+g bits 0-5) * 4),
+  // which is how normal-based reflection maps are made. The q divide happens per vertex here.
+  GxTexCoords tc{};
+  const std::uint32_t num_gens = std::min<std::uint32_t>(m_xf_regs[0x103Fu] & 0xFu, 8u);
+  const bool dual_tex = (m_xf_regs[0x1012u] & 1u) != 0u;
+  std::array<std::array<float, 3>, 8> gen_out{};
+  for (std::uint32_t g = 0; g < std::max<std::uint32_t>(num_gens, 1u); ++g) {
+    const std::uint32_t cfg = m_xf_regs[0x1040u + g];
+    const std::uint32_t type = (cfg >> 4) & 7u;
+    const std::uint32_t row = (cfg >> 7) & 0x1Fu;
+    const bool proj = (cfg & 2u) != 0u;
+    float in[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+    if (row == 0u) {
+      in[0] = pos[0];
+      in[1] = pos[1];
+      in[2] = pos[2];
+    } else if (row == 1u) {
+      if (have_nrm) {
+        in[0] = nrm[0];
+        in[1] = nrm[1];
+        in[2] = nrm[2];
+      }
+    } else if (row >= 5u && row <= 12u) {
+      in[0] = tex[row - 5u][0];
+      in[1] = tex[row - 5u][1];
+    }
+    if ((cfg & 4u) != 0u) {
+      in[2] = 1.0f; // AB11
+    }
+    for (float& c : in) {
+      if (std::isnan(c)) {
+        c = 1.0f;
+      }
+    }
+    std::array<float, 3> out{in[0], in[1], 1.0f};
+    if (type == 2u || type == 3u) {
+      const std::array<float, 4>& col = type == 2u ? v.color : v.color1;
+      out = {col[0], col[1], 1.0f};
+    } else if (type == 1u) {
+      // Emboss: the source texgen offset by the light direction in tangent space. Binormals are
+      // not decoded, so the offset is zero and the source coordinates pass through.
+      const std::uint32_t src_gen = (cfg >> 12) & 7u;
+      out = src_gen < g ? gen_out[src_gen] : std::array<float, 3>{in[0], in[1], 1.0f};
+    } else {
+      const std::uint32_t tbase = tex_mtx[g] * 4u;
+      if (tbase + (proj ? 11u : 7u) < 0x100u) {
+        float m[3][4] = {};
+        bool any = false;
+        for (std::uint32_t r = 0; r < (proj ? 3u : 2u); ++r) {
+          for (std::uint32_t k = 0; k < 4u; ++k) {
+            m[r][k] = xf_float(static_cast<std::uint16_t>(tbase + r * 4u + k));
+            any = any || m[r][k] != 0.0f;
+          }
+        }
+        if (any) {
+          for (std::uint32_t r = 0; r < (proj ? 3u : 2u); ++r) {
+            out[r] = m[r][0] * in[0] + m[r][1] * in[1] + m[r][2] * in[2] + m[r][3] * in[3];
+          }
+        }
+      }
+      if (dual_tex) {
+        const std::uint32_t post = m_xf_regs[0x1050u + g];
+        if ((post & 0x100u) != 0u) {
+          const float len = std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+          if (len > 1e-20f) {
+            out = {out[0] / len, out[1] / len, out[2] / len};
+          }
+        }
+        const std::uint32_t pidx = post & 0x3Fu;
+        std::array<float, 3> r{};
+        for (std::uint32_t k = 0; k < 3u; ++k) {
+          const std::uint16_t pa = static_cast<std::uint16_t>(0x500u + ((pidx + k) & 0x3Fu) * 4u);
+          r[k] = xf_float(pa) * out[0] + xf_float(static_cast<std::uint16_t>(pa + 1u)) * out[1] +
+                 xf_float(static_cast<std::uint16_t>(pa + 2u)) * out[2] + xf_float(static_cast<std::uint16_t>(pa + 3u));
+        }
+        out = r;
+      }
+      if (out[2] == 0.0f) {
+        // GX special case for q = 0 (Dolphin: needed by Rogue Squadron 3 and The Last Story).
+        out[0] = std::clamp(out[0] / 2.0f, -1.0f, 1.0f);
+        out[1] = std::clamp(out[1] / 2.0f, -1.0f, 1.0f);
+        out[2] = 1.0f;
+      }
+    }
+    gen_out[g] = out;
+    const float q = out[2]; // Dolphin divides by q per pixel unless it is 0
+    tc[g * 2u] = q != 0.0f ? out[0] / q : out[0];
+    tc[g * 2u + 1u] = q != 0.0f ? out[1] / q : out[1];
+  }
+  v.uv = {tc[0], tc[1]};
+  if (texcoords != nullptr) {
+    *texcoords = tc;
+  }
   return v;
 }
 
@@ -476,12 +527,26 @@ void GxFifoProcessor::apply_lighting(GxVertex& v, const std::array<float, 3>& n,
           };
           std::array<float, 3> l{lpos[0] - v.pos[0], lpos[1] - v.pos[1], lpos[2] - v.pos[2]};
           float attn = 1.0f;
-          if (attn_fn == 1u) { // specular: direction from the light position alone, half-angle in ldir
-            const float len = std::sqrt(dot3(lpos, lpos));
-            l = len > 1e-20f ? std::array<float, 3>{lpos[0] / len, lpos[1] / len, lpos[2] / len} : lpos;
+          if (attn_fn == 1u) {
+            // Specular, per Dolphin VideoCommon/LightingShaderGen.cpp (GPL-2.0-or-later): the light
+            // direction is taken from the vertex, the half-angle vector is in ldir, and the distance
+            // coefficients are normalized when a diffuse function is set.
+            const float len = std::sqrt(dot3(l, l));
+            if (len > 1e-20f) {
+              l = {l[0] / len, l[1] / len, l[2] / len};
+            }
             const float cosv = have_normal && dot3(n, l) >= 0.0f ? std::max(0.0f, dot3(n, ldir)) : 0.0f;
+            float kk0 = k0, kk1 = k1, kk2 = k2;
+            if (diffuse_fn != 0u) {
+              const float klen = std::sqrt(k0 * k0 + k1 * k1 + k2 * k2);
+              if (klen > 0.0f) {
+                kk0 /= klen;
+                kk1 /= klen;
+                kk2 /= klen;
+              }
+            }
             const float num = std::max(0.0f, a0 + a1 * cosv + a2 * cosv * cosv);
-            const float den = k0 + k1 * cosv + k2 * cosv * cosv;
+            const float den = kk0 + kk1 * cosv + kk2 * cosv * cosv;
             attn = den != 0.0f ? num / den : 0.0f;
           } else {
             const float dist2 = dot3(l, l);
@@ -754,6 +819,12 @@ std::int32_t GxFifoProcessor::capture_tev() {
       st.texture[map] = texmap_texture(map, st.wrap_s[map], st.wrap_t[map]);
     }
   }
+  for (std::uint32_t map = 0; map < 8u; ++map) {
+    if (st.texture[map] >= 0) {
+      st.tex_mode0[map] = m_bp_regs[map < 4u ? 0x80u + map : 0xA0u + map - 4u];
+      st.tex_mode1[map] = m_bp_regs[map < 4u ? 0x84u + map : 0xA4u + map - 4u];
+    }
+  }
   if (!m_pending_tev.empty() && m_pending_tev.back() == st) {
     return static_cast<std::int32_t>(m_pending_tev.size() - 1u);
   }
@@ -908,12 +979,25 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
   }
   const std::uint32_t width = (image0 & 0x3FFu) + 1u;
   const std::uint32_t height = ((image0 >> 10) & 0x3FFu) + 1u;
-  const std::uint32_t size = gx_texture_size(format, width, height);
+  // Mip levels follow the base level in memory. As in Dolphin VideoCommon/TextureCacheBase.cpp
+  // (GPL-2.0-or-later): a min filter with a mip mode uses (max LOD + 15) / 16 + 1 levels, at most
+  // log2(max(width, height)) + 1.
+  const std::uint32_t mode1 = m_bp_regs[n < 4u ? 0x84u + n : 0xA4u + n - 4u];
+  std::uint32_t levels = 1u;
+  if (((mode0 >> 5) & 3u) != 0u) {
+    levels = (((mode1 >> 8) & 0xFFu) + 0xFu) / 0x10u + 1u;
+    levels = std::min<std::uint32_t>(levels, std::bit_width(std::max(width, height)));
+  }
+  std::uint32_t size = 0;
+  for (std::uint32_t l = 0; l < levels; ++l) {
+    size += gx_texture_size(format, std::max(width >> l, 1u), std::max(height >> l, 1u));
+  }
   GxTexture tex{};
   tex.width = width;
   tex.height = height;
   tex.format = format;
   tex.address = addr;
+  tex.levels = levels;
   m_raw_scratch.resize(size);
   const bool have = size != 0u && m_mem_read && m_mem_read(addr, m_raw_scratch.data(), size);
   if (!have) {
@@ -931,7 +1015,8 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
   // The decoded image depends on the source bytes, the format/size word, and for palette formats
   // on the palette entries the format can index and their format.
   std::uint64_t key = gx_hash_bytes(have ? m_raw_scratch.data() : nullptr, have ? size : 0u,
-                                    (static_cast<std::uint64_t>(image0) << 1) | (have ? 1u : 0u));
+                                    (static_cast<std::uint64_t>(image0) << 1) | (have ? 1u : 0u) |
+                                        (static_cast<std::uint64_t>(levels) << 40));
   if (pal != nullptr) {
     const std::uint32_t used = format == 8u ? 16u : (format == 9u ? 256u : 16384u);
     key = gx_hash_bytes(pal, std::min(used, entries) * 2u, key ^ (static_cast<std::uint64_t>((tlut >> 10) & 3u) << 60));
@@ -945,6 +1030,16 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
     auto rgba = std::make_shared<std::vector<std::uint8_t>>();
     gx_decode_texture(format, width, height, have ? m_raw_scratch.data() : nullptr, pal, entries, (tlut >> 10) & 3u,
                       *rgba);
+    std::uint32_t src_off = gx_texture_size(format, width, height);
+    std::vector<std::uint8_t> level_rgba;
+    for (std::uint32_t l = 1; l < levels; ++l) {
+      const std::uint32_t lw = std::max(width >> l, 1u);
+      const std::uint32_t lh = std::max(height >> l, 1u);
+      gx_decode_texture(format, lw, lh, have ? m_raw_scratch.data() + src_off : nullptr, pal, entries,
+                        (tlut >> 10) & 3u, level_rgba);
+      rgba->insert(rgba->end(), level_rgba.begin(), level_rgba.end());
+      src_off += gx_texture_size(format, lw, lh);
+    }
     ++m_stats.textures_decoded;
     tex.pixels = rgba;
     m_decode_cache.emplace(key, DecodedTexture{std::move(rgba), m_frame_counter});

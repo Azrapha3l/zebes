@@ -5,6 +5,7 @@ add_library(mpt_runtime STATIC
   src/guest_threads.cpp
   src/os_hle.cpp
   src/rso_modules.cpp
+  src/prime_controls.cpp
   src/sdk_hle.cpp
   src/wii_mmio.cpp
   src/wpad_hle.cpp

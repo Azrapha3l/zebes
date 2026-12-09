@@ -28,7 +28,8 @@ struct GxTexture {
   std::uint32_t format = 0;
   std::uint32_t address = 0; // physical
   std::uint64_t hash = 0;
-  std::shared_ptr<const std::vector<std::uint8_t>> pixels; // width * height * 4 bytes, row-major
+  std::uint32_t levels = 1; // mip levels in `pixels`, each level half the size of the last
+  std::shared_ptr<const std::vector<std::uint8_t>> pixels; // RGBA8 levels, row-major, back to back
   const std::uint8_t* rgba() const noexcept { return pixels ? pixels->data() : nullptr; }
   std::size_t rgba_size() const noexcept { return pixels ? pixels->size() : 0u; }
 };
@@ -49,6 +50,9 @@ struct GxTevState {
   std::array<std::int32_t, 8> texture{-1, -1, -1, -1, -1, -1, -1, -1}; // per texture map
   std::array<std::uint8_t, 8> wrap_s{};
   std::array<std::uint8_t, 8> wrap_t{};
+  // TX_SETMODE0 / TX_SETMODE1 per texture map (filters, LOD bias, LOD range).
+  std::array<std::uint32_t, 8> tex_mode0{};
+  std::array<std::uint32_t, 8> tex_mode1{};
   // Indirect texturing: IND_CMD per stage (BP 0x10..0x1F), the three matrices (BP 0x06..0x0E),
   // RAS1_SS0/SS1 coordinate scales (BP 0x25, 0x26), RAS1_IREF (BP 0x27) and the stage count
   // (GENMODE bits 16..18).
