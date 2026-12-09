@@ -114,12 +114,12 @@ std::uint32_t wrap_coord(float c, std::uint32_t size, std::uint8_t mode) {
 }
 
 Vec4 sample(const GxTexture& tex, float u, float v, std::uint8_t wrap_s, std::uint8_t wrap_t) {
-  if (tex.width == 0u || tex.height == 0u || tex.rgba.size() < static_cast<std::size_t>(tex.width) * tex.height * 4u) {
+  if (tex.width == 0u || tex.height == 0u || tex.rgba_size() < static_cast<std::size_t>(tex.width) * tex.height * 4u) {
     return {1.0f, 1.0f, 1.0f, 1.0f};
   }
   const std::uint32_t tx = wrap_coord(u, tex.width, wrap_s);
   const std::uint32_t ty = wrap_coord(v, tex.height, wrap_t);
-  const std::uint8_t* t = &tex.rgba[(static_cast<std::size_t>(ty) * tex.width + tx) * 4u];
+  const std::uint8_t* t = tex.rgba() + (static_cast<std::size_t>(ty) * tex.width + tx) * 4u;
   return {t[0] / 255.0f, t[1] / 255.0f, t[2] / 255.0f, t[3] / 255.0f};
 }
 
@@ -489,7 +489,32 @@ private:
 
 } // namespace
 
+void gx_remap_to_rect(std::vector<GxDrawBatch>& batches, float left, float top, float width, float height) {
+  const float ax = GxFifoProcessor::kEfbWidth / width;
+  const float bx = (GxFifoProcessor::kEfbWidth - 2.0f * left) / width - 1.0f;
+  const float ay = GxFifoProcessor::kEfbHeight / height;
+  const float by = (GxFifoProcessor::kEfbHeight - 2.0f * top) / height - 1.0f;
+  for (auto& b : batches) {
+    for (int c = 0; c < 4; ++c) {
+      float* col = &b.mvp[static_cast<std::size_t>(c * 4)];
+      col[0] = ax * col[0] + bx * col[3];
+      col[1] = ay * col[1] + by * col[3];
+    }
+  }
+}
+
 GxRasterImage rasterize_snapshot(const GxFrameSnapshot& snap, std::uint32_t width, std::uint32_t height) {
+  if (snap.efb_space) {
+    // Only what is left in the EFB after the last clearing copy, mapped onto the XFB rectangle.
+    const std::size_t first = std::min<std::size_t>(snap.present_first_batch, snap.batches.size());
+    std::vector<GxDrawBatch> batches(snap.batches.begin() + static_cast<std::ptrdiff_t>(first), snap.batches.end());
+    gx_remap_to_rect(batches, snap.xfb_rect[0], snap.xfb_rect[1], std::max(snap.xfb_rect[2], 1.0f),
+                     std::max(snap.xfb_rect[3], 1.0f));
+    return rasterize_batches(snap.clear_color, snap.vertices, batches, snap.textures,
+                             width != 0u ? width : std::max<std::uint32_t>(snap.width, 1u),
+                             height != 0u ? height : std::max<std::uint32_t>(snap.height, 1u), &snap.tev_states,
+                             &snap.texcoords);
+  }
   return rasterize_batches(snap.clear_color, snap.vertices, snap.batches, snap.textures,
                            width != 0u ? width : std::max<std::uint32_t>(snap.width, 1u),
                            height != 0u ? height : std::max<std::uint32_t>(snap.height, 1u), &snap.tev_states,

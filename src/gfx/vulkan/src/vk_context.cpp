@@ -434,6 +434,8 @@ bool VkContext::create_logical_device(bool headless, std::string* error_out) {
   vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
   vk13.dynamicRendering = VK_TRUE;
   vk13.synchronization2 = VK_TRUE;
+  // Required by Vulkan 1.3; the GX fragment shader's alpha test (`discard`) compiles to it.
+  vk13.shaderDemoteToHelperInvocation = VK_TRUE;
 
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -828,6 +830,11 @@ void VkContext::shutdown_imgui_vulkan() {
 }
 
 bool VkContext::render_frame(const std::function<void(VkCommandBuffer, VkExtent2D)>& draw_overlay) {
+  return render_frame({}, draw_overlay);
+}
+
+bool VkContext::render_frame(const std::function<void(VkCommandBuffer, std::uint32_t)>& prepass,
+                             const std::function<void(VkCommandBuffer, VkExtent2D)>& draw_overlay) {
   if (m_device == VK_NULL_HANDLE) {
     return false;
   }
@@ -876,6 +883,9 @@ bool VkContext::render_frame(const std::function<void(VkCommandBuffer, VkExtent2
   vkBeginCommandBuffer(frame.cmd, &cbbi);
 
   begin_debug_label(frame.cmd, "MPT_Frame", 0.16f, 0.72f, 0.88f);
+  if (prepass) {
+    prepass(frame.cmd, m_frame_index);
+  }
 
   VkImageMemoryBarrier2 to_color{};
   to_color.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;

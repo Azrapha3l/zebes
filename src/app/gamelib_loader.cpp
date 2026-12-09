@@ -66,7 +66,8 @@ bool LoadedGameModule::load(const std::filesystem::path& module_path,
     return false;
   }
 
-  const std::string_view actual_id = tbl->gamelib_id ? tbl->gamelib_id : "";
+  // Copied: the string lives in the module, which is unloaded below on a mismatch.
+  const std::string actual_id = tbl->gamelib_id ? tbl->gamelib_id : "";
   if (!expected_gamelib_id.empty() && expected_gamelib_id != "dev" &&
       actual_id != expected_gamelib_id) {
     mpt::platform::close_dynamic_library(handle);

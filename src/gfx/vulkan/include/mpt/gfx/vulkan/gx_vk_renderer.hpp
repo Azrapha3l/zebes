@@ -5,9 +5,13 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct VmaAllocation_T;
@@ -15,9 +19,17 @@ using VmaAllocation = VmaAllocation_T*;
 
 namespace mpt::vk {
 
+// Draws guest GX frames with Vulkan. Each frame is rendered off screen into an EFB-sized color +
+// depth target (640x528 at kEfbScale), with decoded textures uploaded through a content-hash cache,
+// TEV evaluated in the fragment shader, the PE blend and z modes, and EFB -> texture copies done on
+// the GPU between draws. The presented XFB rectangle of the EFB is then drawn into the window.
+// Without texture decoding in the snapshot, draws fall back to vertex color (times the stage 0
+// texture when one is present).
 class GxVulkanRenderer {
 public:
-  static constexpr std::size_t kMaxVertexBufferBytes = 2u * 1024u * 1024u;
+  static constexpr std::uint32_t kEfbScale = 2;
+  static constexpr std::uint32_t kEfbWidth = 640u * kEfbScale;
+  static constexpr std::uint32_t kEfbHeight = 528u * kEfbScale;
 
   GxVulkanRenderer() = default;
   ~GxVulkanRenderer() = default;
@@ -28,35 +40,149 @@ public:
   bool init(VkContext& vk, std::string* error_out = nullptr);
   void shutdown(VkContext& vk);
 
+  // Guest thread: converts a snapshot into GPU-ready draw data; the latest one is rendered.
   void submit_frame(const mpt::gx::GxFrameSnapshot& snap);
+  // Render thread, outside any rendering: uploads textures and renders the latest submitted frame
+  // into the EFB target. `slot` is the frame-in-flight slot whose fence has signalled.
+  void prepare(VkCommandBuffer cmd, std::uint32_t slot);
+  // Render thread, inside the swapchain pass: draws the XFB rectangle of the EFB.
   void render(VkCommandBuffer cmd, VkExtent2D extent);
 
+  // Copies the presented rectangle of the next rendered frame to host memory (--screenshot).
+  void request_capture() noexcept { m_capture_requested = true; }
+  // Once the GPU is idle: the captured image as RGB8 rows. False if nothing was captured.
+  bool take_capture(std::vector<std::uint8_t>& rgb, std::uint32_t& width, std::uint32_t& height);
+
   std::uint64_t submitted_frames() const noexcept { return m_submitted_frames; }
+  std::uint64_t rendered_frames() const noexcept { return m_rendered_frames; }
   std::uint64_t rendered_draws() const noexcept { return m_rendered_draws; }
+  std::uint64_t textures_uploaded() const noexcept { return m_textures_uploaded; }
+  std::uint64_t efb_copies() const noexcept { return m_efb_copies_done; }
 
 private:
-  struct DrawCmd {
-    std::uint32_t first_vertex = 0;
-    std::uint32_t vertex_count = 0;
-    std::array<float, 16> mvp{};
+  struct GpuVertex {
+    float pos[3];
+    float color[4];
+    float tc[16];
   };
+  // std430 layout of `Tev` in gx.frag.
+  struct GpuTev {
+    std::uint32_t hdr[4];
+    std::uint32_t cenv[16];
+    std::uint32_t aenv[16];
+    std::uint32_t order[8];
+    std::uint32_t ksel[8];
+    float regs[16];
+    float konst[16];
+  };
+  struct TexRef {
+    std::uint64_t hash = 0;
+    std::uint32_t width = 0, height = 0;
+    std::uint32_t address = 0;
+    bool efb_copy = false;
+    std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+  };
+  struct Draw {
+    std::uint32_t first = 0, count = 0;
+    std::array<float, 16> mvp{};
+    std::uint32_t tev = 0xFFFFFFFFu;
+    std::uint32_t flags = 0;
+    std::array<std::int32_t, 8> tex{-1, -1, -1, -1, -1, -1, -1, -1}; // TexRef index per map
+    std::array<std::uint8_t, 8> wrap{};                               // wrap_s | wrap_t << 2
+    std::uint32_t blend_key = 0;
+    bool z_enable = false;
+    std::uint8_t z_func = 7;
+    bool z_update = false;
+  };
+  struct CopyPass {
+    std::uint32_t draw_end = 0;
+    mpt::gx::GxEfbCopy copy;
+  };
+  struct Frame {
+    std::vector<GpuVertex> vertices;
+    std::vector<Draw> draws;
+    std::vector<GpuTev> tevs;
+    std::vector<TexRef> textures;
+    std::vector<CopyPass> copies;
+    std::array<float, 4> clear_color{};
+    std::array<float, 4> xfb_rect{0.0f, 0.0f, 640.0f, 480.0f}; // EFB pixels
+    bool efb_space = false;
+  };
+  struct GpuImage {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation alloc = nullptr;
+    VkImageView view = VK_NULL_HANDLE;
+    std::uint32_t width = 0, height = 0;
+    std::uint64_t last_used = 0;
+  };
+  struct GpuBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation alloc = nullptr;
+    void* mapped = nullptr;
+    VkDeviceSize size = 0;
+  };
+  struct Slot {
+    GpuBuffer vertices;
+    GpuBuffer tevs;
+    GpuBuffer staging;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+  };
+
+  bool create_image(VkFormat format, std::uint32_t w, std::uint32_t h, VkImageUsageFlags usage,
+                    VkImageAspectFlags aspect, GpuImage& out);
+  void destroy_image(GpuImage& img);
+  bool ensure_buffer(GpuBuffer& buf, VkDeviceSize size, VkBufferUsageFlags usage, bool readback = false);
+  void destroy_buffer(GpuBuffer& buf);
+  VkPipeline gx_pipeline(std::uint32_t blend_key);
+  VkPipeline create_blit_pipeline(VkFormat color_format);
+  void begin_efb(VkCommandBuffer cmd, bool clear, const std::array<float, 4>& color);
+  void run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy);
 
   VkDevice m_device = VK_NULL_HANDLE;
   VmaAllocator m_vma = nullptr;
-  VkShaderModule m_vert_shader = VK_NULL_HANDLE;
-  VkShaderModule m_frag_shader = VK_NULL_HANDLE;
-  VkPipelineLayout m_pipeline_layout = VK_NULL_HANDLE;
-  VkPipeline m_pipeline = VK_NULL_HANDLE;
+  VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
+  VkFormat m_swapchain_format = VK_FORMAT_B8G8R8A8_UNORM;
 
-  VkBuffer m_vtx_buffer = VK_NULL_HANDLE;
-  VmaAllocation m_vtx_alloc = nullptr;
-  void* m_vtx_mapped = nullptr;
+  VkShaderModule m_gx_vert = VK_NULL_HANDLE;
+  VkShaderModule m_gx_frag = VK_NULL_HANDLE;
+  VkShaderModule m_blit_vert = VK_NULL_HANDLE;
+  VkShaderModule m_blit_frag = VK_NULL_HANDLE;
+  VkDescriptorSetLayout m_tev_set_layout = VK_NULL_HANDLE;
+  VkDescriptorSetLayout m_tex_set_layout = VK_NULL_HANDLE;
+  VkDescriptorSetLayout m_blit_set_layout = VK_NULL_HANDLE;
+  VkPipelineLayout m_gx_layout = VK_NULL_HANDLE;
+  VkPipelineLayout m_blit_layout = VK_NULL_HANDLE;
+  std::map<std::uint32_t, VkPipeline> m_gx_pipelines;
+  VkPipeline m_copy_pipeline = VK_NULL_HANDLE;
+  VkPipeline m_present_pipeline = VK_NULL_HANDLE;
+  std::array<VkSampler, 9> m_wrap_samplers{};
+  VkSampler m_linear_clamp = VK_NULL_HANDLE;
+  VkDescriptorPool m_static_pool = VK_NULL_HANDLE;
+  VkDescriptorSet m_efb_set = VK_NULL_HANDLE; // EFB color for present and copies
+
+  GpuImage m_efb_color;
+  GpuImage m_efb_depth;
+  GpuImage m_white;
+  bool m_efb_ready = false;
+  std::array<float, 4> m_present_rect{0.0f, 0.0f, 640.0f / 528.0f, 480.0f / 528.0f};
+  std::array<Slot, VkContext::kFramesInFlight> m_slots{};
+  std::unordered_map<std::uint64_t, GpuImage> m_textures;
+  std::map<std::uint32_t, GpuImage> m_copy_images; // by destination address
+  std::vector<std::pair<std::uint64_t, GpuImage>> m_graveyard;
+  std::uint64_t m_frame_counter = 0;
+  bool m_capture_requested = false;
+  bool m_capture_ready = false;
+  GpuBuffer m_readback;
+  std::array<float, 4> m_capture_rect{};
 
   mutable std::mutex m_mutex;
-  std::vector<mpt::gx::GxVertex> m_vertices;
-  std::vector<DrawCmd> m_draws;
+  std::shared_ptr<Frame> m_pending;
+
   std::uint64_t m_submitted_frames = 0;
+  std::uint64_t m_rendered_frames = 0;
   std::uint64_t m_rendered_draws = 0;
+  std::uint64_t m_textures_uploaded = 0;
+  std::uint64_t m_efb_copies_done = 0;
 };
 
 } // namespace mpt::vk

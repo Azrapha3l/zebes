@@ -1,6 +1,7 @@
 #include "gamelib_loader.hpp"
 
 #include "mpt/audio/audio_output.hpp"
+#include "mpt/audio/wav_writer.hpp"
 #include "mpt/config/config.hpp"
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/diagnostics/log.hpp"
@@ -82,8 +83,16 @@ struct CliOptions {
   bool wpad_pulse = false;                                           // --wpad-pulse <hex buttons>
   bool wpad_ir = false;                                              // --wpad-ir <x>,<y> (pointer, [-1, 1], +y = up)
   float wpad_ir_x = 0.0f, wpad_ir_y = 0.0f;
+  // --wpad-script "<frame>:<x>,<y>;...": pointer moves at given XFB copies (boot test menu walks).
+  struct PointerStep {
+    std::uint64_t frame;
+    float x, y;
+  };
+  std::vector<PointerStep> wpad_script;
   std::uint32_t profile_hi = 0;
   std::filesystem::path dump_frames_dir; // --dump-frames <dir>: software-rasterized PPMs of XFB copies
+  std::filesystem::path dump_audio;      // --dump-audio <file.wav>: record the AI DMA output
+  std::filesystem::path screenshot;      // --screenshot <file.ppm>: GPU frame at the end of a smoke test
   std::uint64_t dump_every = 60;         // --dump-every <n>: dump every n-th XFB copy
   std::uint64_t max_frames = 0;          // --max-frames <n>: end --boot-test after n XFB copies
   std::filesystem::path exec_handoff;    // --exec-handoff <file>: boot as the DOL an OSExec asked for
@@ -119,12 +128,30 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.wpad_ir_x = std::strtof(argv[++i], &end);
       opts.wpad_ir_y = (end && *end == ',') ? std::strtof(end + 1, nullptr) : 0.0f;
       opts.wpad_ir = true;
+    } else if (std::strcmp(argv[i], "--wpad-script") == 0 && i + 1 < argc) {
+      const char* p = argv[++i];
+      while (p != nullptr && *p != '\0') {
+        char* e = nullptr;
+        CliOptions::PointerStep step{};
+        step.frame = std::strtoull(p, &e, 10);
+        if (e == nullptr || *e != ':') {
+          break;
+        }
+        step.x = std::strtof(e + 1, &e);
+        step.y = (e != nullptr && *e == ',') ? std::strtof(e + 1, &e) : 0.0f;
+        opts.wpad_script.push_back(step);
+        p = (e != nullptr && *e == ';') ? e + 1 : nullptr;
+      }
     } else if (std::strcmp(argv[i], "--wpad-hold") == 0 && i + 1 < argc) {
       opts.wpad_hold = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 16));
     } else if (std::strcmp(argv[i], "--profile-range") == 0 && i + 1 < argc) {
       char* end = nullptr;
       opts.profile_lo = static_cast<std::uint32_t>(std::strtoul(argv[++i], &end, 16));
       opts.profile_hi = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0u;
+    } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
+      opts.screenshot = argv[++i];
+    } else if (std::strcmp(argv[i], "--dump-audio") == 0 && i + 1 < argc) {
+      opts.dump_audio = argv[++i];
     } else if (std::strcmp(argv[i], "--dump-frames") == 0 && i + 1 < argc) {
       opts.dump_frames_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
@@ -300,13 +327,20 @@ int main(int argc, char** argv) {
   mmio.set_wgp_callback([&gx_fifo](std::uint32_t size, std::uint32_t value) {
     gx_fifo.push_write(size, value);
   });
-  mmio.set_ai_dma_callback([&mem, &audio](std::uint32_t addr, std::uint32_t bytes) {
-    if (!audio.is_initialized() || bytes == 0u) {
+  mpt::audio::WavWriter wav;
+  if (!cli.dump_audio.empty() && !wav.open(cli.dump_audio, 32000u)) {
+    MPT_LOG_ERROR(mpt::diag::LogCategory::Audio, "--dump-audio: cannot write '{}'", cli.dump_audio.string());
+  }
+  mmio.set_ai_dma_callback([&mem, &audio, &wav](std::uint32_t addr, std::uint32_t bytes) {
+    if (bytes == 0u || (!audio.is_initialized() && !wav.is_open())) {
       return;
     }
     const std::uint8_t* ptr = mem.translate_ram(addr, bytes);
     if (ptr) {
-      audio.push_pcm_be16(ptr, bytes);
+      if (audio.is_initialized()) {
+        audio.push_pcm_be16(ptr, bytes);
+      }
+      wav.write_ai_block(ptr, bytes);
     }
   });
   gx_fifo.set_memory_reader([&mem](std::uint32_t addr, std::uint8_t* dst, std::uint32_t size) {
@@ -544,9 +578,22 @@ int main(int argc, char** argv) {
       mpt::rt::SdkHleManager::publish_wpad_input(pointer);
     }
     start_guest_clock(cli.realtime);
-    if (!cli.dump_frames_dir.empty() || cli.max_frames > 0u) {
+    if (!cli.dump_frames_dir.empty() || cli.max_frames > 0u || !cli.wpad_script.empty()) {
       gx_fifo.set_xfb_copy_callback([&cli, &dispatcher, &dump_frame](const mpt::gx::GxFrameSnapshot& snap) {
         dump_frame(snap);
+        for (const auto& step : cli.wpad_script) {
+          if (step.frame == snap.frame_index) {
+            mpt::rt::WpadHle pointer;
+            mpt::rt::WpadKeyboardMouse km{};
+            km.pointer_valid = true;
+            km.pointer_x = step.x;
+            km.pointer_y = step.y;
+            pointer.apply_keyboard_mouse(km);
+            mpt::rt::SdkHleManager::publish_wpad_input(pointer);
+            MPT_LOG_INFO(mpt::diag::LogCategory::Input, "--wpad-script: frame {} pointer ({}, {})", step.frame, step.x,
+                         step.y);
+          }
+        }
         if (cli.max_frames > 0u && snap.frame_index == cli.max_frames) {
           dispatcher.request_halt("Frame budget (" + std::to_string(cli.max_frames) + " XFB copies)");
         }
@@ -624,13 +671,14 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(gstats.vertices_submitted),
                 static_cast<unsigned long long>(gstats.xfb_copies),
                 static_cast<unsigned long long>(gstats.unknown_opcodes));
-    std::printf("GxDetail: EfbTexCopies=%llu DisplayLists=%llu IndexedLoads=%llu ArrayReadFailures=%llu FramesDumped=%llu TexturesDecoded=%llu TlutLoads=%llu\n",
+    std::printf("GxDetail: EfbTexCopies=%llu DisplayLists=%llu IndexedLoads=%llu ArrayReadFailures=%llu FramesDumped=%llu TexturesDecoded=%llu TextureCacheHits=%llu TlutLoads=%llu\n",
                 static_cast<unsigned long long>(gstats.efb_texture_copies),
                 static_cast<unsigned long long>(gstats.display_lists),
                 static_cast<unsigned long long>(gstats.indexed_loads),
                 static_cast<unsigned long long>(gstats.array_read_failures),
                 static_cast<unsigned long long>(frames_dumped.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(gstats.textures_decoded),
+                static_cast<unsigned long long>(gstats.texture_cache_hits),
                 static_cast<unsigned long long>(gstats.tlut_loads));
     std::printf("Disc: Source=%s Files=%zu\n", disc_source.c_str(), extracted_disc.file_count());
     std::printf("Nand: Files=%zu Writes=%llu\n", mmio.nand_file_count(),
@@ -743,6 +791,7 @@ int main(int argc, char** argv) {
                   ok1 ? "ok" : "FAILED", ok2 ? "ok" : "FAILED");
     }
     mem.set_unmapped_access_hook({});
+    wav.close(); // before a --follow-exec child opens the same file
     game_mod.unload();
     if (const auto& exec = mpt::rt::SdkHleManager::exec_request(); exec.requested) {
       std::string herr;
@@ -819,6 +868,10 @@ int main(int argc, char** argv) {
     mpt::diag::shutdown_logging();
     return 1;
   }
+  // The Vulkan renderer draws textures and TEV from the snapshot (decoded once, cached across
+  // frames) and performs EFB -> texture copies itself.
+  gx_fifo.set_decode_textures(true);
+  gx_fifo.set_gpu_efb_copies(true);
   // Guest XFB copies arrive on the guest thread; the renderer copies them under its own lock and
   // the main thread presents the latest one each host frame.
   std::atomic<std::uint64_t> guest_xfb_copies{0};
@@ -986,7 +1039,9 @@ int main(int argc, char** argv) {
     }
 
     const mpt::diag::FrameStats stats = timer.stats();
-    const bool frame_ok = vk.render_frame([&](VkCommandBuffer cmd, VkExtent2D extent) {
+    const bool frame_ok = vk.render_frame(
+        [&](VkCommandBuffer cmd, std::uint32_t slot) { gx_renderer.prepare(cmd, slot); },
+        [&](VkCommandBuffer cmd, VkExtent2D extent) {
       gx_renderer.render(cmd, extent);
       menu.render(cmd, extent, cfg, config_path, vk, input, stats);
     });
@@ -1005,6 +1060,9 @@ int main(int argc, char** argv) {
       if (rendered_frames == cli.smoke_frames / 2) {
         menu.set_open(false, cfg, config_path);
       }
+      if (!cli.screenshot.empty() && rendered_frames == cli.smoke_frames - 3) {
+        gx_renderer.request_capture();
+      }
       if (rendered_frames >= cli.smoke_frames) {
         running = false;
       }
@@ -1014,13 +1072,28 @@ int main(int argc, char** argv) {
   }
 
   stop_guest();
+  if (!cli.screenshot.empty()) {
+    vkDeviceWaitIdle(vk.device());
+    mpt::gx::GxRasterImage shot;
+    if (gx_renderer.take_capture(shot.rgb, shot.width, shot.height) &&
+        mpt::gx::write_ppm(cli.screenshot.string(), shot)) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "Screenshot {}x{} -> '{}'", shot.width, shot.height,
+                   cli.screenshot.string());
+    } else {
+      MPT_LOG_WARN(mpt::diag::LogCategory::Vulkan, "--screenshot: no GPU frame was captured");
+    }
+  }
   const std::uint32_t val_errors = vk.validation_error_count();
+  MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "GxVulkan: RenderedFrames={} Draws={} TexturesUploaded={} EfbCopies={}",
+               gx_renderer.rendered_frames(), gx_renderer.rendered_draws(), gx_renderer.textures_uploaded(),
+               gx_renderer.efb_copies());
   vk.shutdown_imgui_vulkan();
   menu.shutdown();
   gx_renderer.shutdown(vk);
   vk.shutdown();
   input.shutdown();
   audio.shutdown();
+  wav.close(); // before an OSExec relaunch opens the same file
   game_mod.unload();
   SDL_DestroyWindow(window);
   SDL_Quit();

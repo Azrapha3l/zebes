@@ -1282,6 +1282,62 @@ MPT_TEST(gx_fifo_decodes_vertices_clear_color_and_xfb_snapshot) {
   MPT_CHECK_NEAR(last_snap.vertices[2].color[2], 1.0f, 0.002f);
 }
 
+MPT_TEST(gx_fifo_gpu_efb_copy_mode_keeps_batches_and_records_copies) {
+  mpt::gx::GxFifoProcessor fifo;
+  fifo.set_decode_textures(true);
+  fifo.set_gpu_efb_copies(true);
+  mpt::gx::GxFrameSnapshot snap{};
+  int callbacks = 0;
+  fifo.set_xfb_copy_callback([&](const mpt::gx::GxFrameSnapshot& s) {
+    ++callbacks;
+    snap = s;
+  });
+  auto bp = [&](std::uint32_t v) {
+    fifo.push_write(1u, 0x61u);
+    fifo.push_write(4u, v);
+  };
+  // VAT 0: direct F32 XYZ positions + RGBA8 color.
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x50u);
+  fifo.push_write(4u, (1u << 9) | (1u << 13));
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x70u);
+  fifo.push_write(4u, 1u | (4u << 1) | (1u << 13) | (5u << 14));
+  auto triangle = [&]() {
+    fifo.push_write(1u, 0x90u);
+    fifo.push_write(2u, 3u);
+    for (int i = 0; i < 3; ++i) {
+      fifo.push_write(4u, std::bit_cast<std::uint32_t>(static_cast<float>(i) * 0.25f));
+      fifo.push_write(4u, std::bit_cast<std::uint32_t>(0.5f));
+      fifo.push_write(4u, std::bit_cast<std::uint32_t>(0.0f));
+      fifo.push_write(4u, 0xFFFFFFFFu);
+    }
+  };
+  triangle();
+  // EFB -> texture copy of 64x64 at (0,0) to 0x00100000, half size, clearing.
+  bp(0x49000000u);
+  bp(0x4A000000u | 63u | (63u << 10));
+  bp(0x4B000000u | (0x00100000u >> 5));
+  bp(0x52000000u | (1u << 9) | (1u << 11));
+  triangle();
+  bp(0x52004001u); // to XFB
+  MPT_CHECK_EQ(callbacks, 1);
+  MPT_CHECK(snap.efb_space);
+  MPT_CHECK_EQ(snap.batches.size(), 2u); // the cleared batch stays for the GPU copy
+  MPT_CHECK_EQ(snap.present_first_batch, 1u);
+  MPT_CHECK_EQ(snap.efb_copies.size(), 1u);
+  MPT_CHECK_EQ(snap.efb_copies[0].batch_end, 1u);
+  MPT_CHECK_EQ(snap.efb_copies[0].width, 64u);
+  MPT_CHECK_EQ(snap.efb_copies[0].dest, 0x00100000u);
+  MPT_CHECK(snap.efb_copies[0].half);
+  MPT_CHECK(snap.efb_copies[0].clear);
+  MPT_CHECK_EQ(fifo.stats().efb_copies_rendered, 0u); // nothing rasterized on the CPU
+  // The CPU rasterizer maps an EFB-space snapshot onto the XFB rectangle itself.
+  const auto img = mpt::gx::rasterize_snapshot(snap, 64u, 48u);
+  MPT_CHECK_EQ(img.width, 64u);
+  MPT_CHECK_EQ(img.rgb.size(), 64u * 48u * 3u);
+}
+
 MPT_TEST(wii_mmio_ai_scnt_and_dsp_mailbox_task_boot) {
   mpt::mem::GuestMemory mem;
   mpt::rt::WiiHardwareMmio mmio;
@@ -1845,10 +1901,10 @@ MPT_TEST(ax_hle_command_list_mixes_pcm16_voice_and_replies) {
   MPT_CHECK_EQ(ax.stats().voices_mixed, 1u);
   MPT_CHECK_EQ(ax.stats().frames_output, 1u);
 
-  // Interleaved big-endian L/R output for all 96 frames.
-  MPT_CHECK_EQ(mem.read_u16(0x80014000u), 1000u);
-  MPT_CHECK_EQ(mem.read_u16(0x80014002u), 500u);
-  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 95u * 4u), 1000u);
+  // Interleaved big-endian output in AI DMA order (right, left) for all 96 frames.
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u), 500u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014002u), 1000u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014002u + 95u * 4u), 1000u);
   MPT_CHECK_EQ(ax.stats().peak, 1000);
   // The DSP advanced the voice by one frame and kept it running.
   MPT_CHECK_EQ(mem.read_u16(0x80012086u), static_cast<std::uint16_t>(kSamples + 96u));
@@ -1860,8 +1916,8 @@ MPT_TEST(ax_hle_command_list_mixes_pcm16_voice_and_replies) {
   ax.handle_mail(0xBABE0020u, mem, replies);
   ax.handle_mail(0x80010000u, mem, replies); // virtual addresses are accepted too
   MPT_CHECK_EQ(mem.read_u16(0x80012010u), 0u);
-  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 49u * 4u), 1000u);
-  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 50u * 4u), 0u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014002u + 49u * 4u), 1000u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014002u + 50u * 4u), 0u);
 
   // Resume request -> DSP_RESUME; garbage command lists are counted but still answered.
   replies.clear();
@@ -1874,6 +1930,69 @@ MPT_TEST(ax_hle_command_list_mixes_pcm16_voice_and_replies) {
   ax.handle_mail(0x00018000u, mem, replies);
   MPT_CHECK_EQ(ax.stats().unknown_lists, 1u);
   MPT_CHECK_EQ(replies.size(), 2u);
+}
+
+MPT_TEST(ax_hle_gamecube_dialect_mixes_5ms_frames_with_updates) {
+  mpt::mem::GuestMemory mem;
+  constexpr std::uint32_t kSamples = 0x10000u; // sample address -> byte 0x20000
+  for (std::uint32_t i = 0; i < 512u; ++i) {
+    mem.write_u16(0x80020000u + i * 2u, 1000u);
+  }
+  // GameCube PB: running at +0x0E, mixer pairs from +0x12, updates at +0x44, envelope at +0x64,
+  // sample addresses at +0x6E.
+  constexpr std::uint32_t pb = 0x80012000u;
+  constexpr std::uint32_t end = kSamples + 999u;
+  mem.write_u16(pb + 0x08u, 2u);      // src_type: no rate conversion
+  mem.write_u16(pb + 0x0Eu, 1u);      // running
+  mem.write_u16(pb + 0x12u, 0x8000u); // main left volume (1.0)
+  mem.write_u16(pb + 0x16u, 0x4000u); // main right volume (0.5)
+  mem.write_u16(pb + 0x46u, 1u);      // one update in the second millisecond
+  mem.write_u16(pb + 0x4Eu, 0x8001u);
+  mem.write_u16(pb + 0x50u, 0x6000u);
+  mem.write_u16(0x80016000u, 0x16u / 2u); // -> main right volume
+  mem.write_u16(0x80016002u, 0x2000u);    //    0.25
+  mem.write_u16(pb + 0x64u, 0x8000u); // envelope volume (1.0)
+  mem.write_u16(pb + 0x70u, 0x000Au); // PCM16
+  mem.write_u16(pb + 0x76u, static_cast<std::uint16_t>(end >> 16));
+  mem.write_u16(pb + 0x78u, static_cast<std::uint16_t>(end));
+  mem.write_u16(pb + 0x7Au, static_cast<std::uint16_t>(kSamples >> 16));
+  mem.write_u16(pb + 0x7Cu, static_cast<std::uint16_t>(kSamples));
+
+  const std::uint16_t list1[] = {
+      0x0000, 0x8001, 0x7000, // SETUP (all-zero bus seeds)
+      0x0002, 0x8001, 0x2000, // PB_ADDR
+      0x0003,                 // PROCESS
+      0x000D, 0x8001, 0x0100, 0x0005}; // MORE -> second list
+  const std::uint16_t list2[] = {
+      0x000E, 0x8001, 0x3000, 0x8001, 0x4000, // OUTPUT surround, lr
+      0x000F};                                // END
+  for (std::size_t i = 0; i < std::size(list1); ++i) {
+    mem.write_u16(0x80010000u + static_cast<std::uint32_t>(i) * 2u, list1[i]);
+  }
+  for (std::size_t i = 0; i < std::size(list2); ++i) {
+    mem.write_u16(0x80010100u + static_cast<std::uint32_t>(i) * 2u, list2[i]);
+  }
+
+  mpt::rt::AxDspHle ax;
+  std::vector<std::uint32_t> replies;
+  ax.handle_mail(0xBABE000Bu, mem, replies);
+  ax.handle_mail(0x00010000u, mem, replies);
+  MPT_CHECK_EQ(ax.stats().format, static_cast<int>(mpt::rt::AxDspHle::kFormatGc));
+  MPT_CHECK_EQ(ax.stats().unknown_lists, 0u);
+  MPT_CHECK_EQ(replies.size(), 1u); // the GameCube microcode only yields
+  MPT_CHECK_EQ(replies[0], mpt::rt::AxDspHle::kDspYield);
+  MPT_CHECK_EQ(ax.stats().voices_mixed, 1u);
+  MPT_CHECK_EQ(ax.stats().frames_output, 1u);
+  // Right first. First millisecond: R 0.5; from the second: R 0.25 (the update).
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u), 500u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014002u), 1000u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 31u * 4u), 500u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014000u + 32u * 4u), 250u);
+  MPT_CHECK_EQ(mem.read_u16(0x80014002u + 159u * 4u), 1000u);
+  MPT_CHECK_EQ(mem.read_u16(pb + 0x16u), 0x2000u); // the update stays in the PB
+  // The voice advanced by 160 samples (5 ms) and keeps running.
+  MPT_CHECK_EQ(mem.read_u16(pb + 0x7Cu), static_cast<std::uint16_t>(kSamples + 160u));
+  MPT_CHECK_EQ(mem.read_u16(pb + 0x0Eu), 1u);
 }
 
 MPT_TEST(mmio_ai_dma_paces_blocks_and_raises_aidint) {

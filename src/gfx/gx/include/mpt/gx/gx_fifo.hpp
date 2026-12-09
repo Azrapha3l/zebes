@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace mpt::gx {
@@ -16,14 +18,22 @@ struct GxVertex {
   std::array<float, 2> uv{};
 };
 
-// Texture decoded to RGBA8 for a frame snapshot (only when texture decoding is enabled).
+// Texture decoded to RGBA8 for a frame snapshot (only when texture decoding is enabled). The pixels
+// are shared and immutable: the decode cache hands the same buffer to every frame that uses the
+// texture, and `hash` identifies the contents (host renderers cache uploads by it).
 struct GxTexture {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   std::uint32_t format = 0;
   std::uint32_t address = 0; // physical
-  std::vector<std::uint8_t> rgba;
+  std::uint64_t hash = 0;
+  std::shared_ptr<const std::vector<std::uint8_t>> pixels; // width * height * 4 bytes, row-major
+  const std::uint8_t* rgba() const noexcept { return pixels ? pixels->data() : nullptr; }
+  std::size_t rgba_size() const noexcept { return pixels ? pixels->size() : 0u; }
 };
+
+// 64-bit content hash used for texture caching.
+std::uint64_t gx_hash_bytes(const std::uint8_t* data, std::size_t size, std::uint64_t seed) noexcept;
 
 // TEV (texture environment) state of a draw, captured when texture decoding is enabled.
 struct GxTevState {
@@ -72,8 +82,33 @@ struct GxDrawBatch {
   std::uint8_t wrap_t = 0;
 };
 
+// EFB -> texture copy recorded for a GPU renderer (GPU EFB copy mode): after drawing batches
+// [0, batch_end), copy the EFB rectangle to the texture at `dest`, then clear the EFB if `clear`.
+struct GxEfbCopy {
+  std::uint32_t batch_end = 0;
+  std::uint32_t left = 0, top = 0, width = 0, height = 0; // EFB pixels
+  bool half = false;      // box-filtered to half size
+  bool intensity = false; // luma formats
+  bool clear = false;
+  std::array<float, 4> clear_color{};
+  std::uint32_t dest = 0; // physical address of the texture
+};
+
+// Texture `format` of a reference to a GPU EFB copy (no pixels: the GPU renderer owns the image).
+inline constexpr std::uint32_t kGxFormatGpuEfbCopy = 0xFEu;
+// Texture `format` of an EFB copy rasterized on the CPU.
+inline constexpr std::uint32_t kGxFormatHostEfbCopy = 0xFFu;
+
 struct GxFrameSnapshot {
   std::array<float, 4> clear_color{0.025f, 0.045f, 0.065f, 1.0f};
+  // GPU EFB copy mode: batches cover the whole 640x528 EFB (not remapped to the XFB rectangle),
+  // `efb_copies` lists the texture copies between them and `xfb_rect` is the presented rectangle
+  // (left, top, width, height in EFB pixels). Batches before `present_first_batch` were cleared
+  // away by a copy and are not visible in the presented frame.
+  bool efb_space = false;
+  std::array<float, 4> xfb_rect{0.0f, 0.0f, 640.0f, 480.0f};
+  std::vector<GxEfbCopy> efb_copies;
+  std::uint32_t present_first_batch = 0;
   std::vector<GxVertex> vertices;
   std::vector<GxDrawBatch> batches;
   std::vector<GxTexture> textures;
@@ -99,6 +134,7 @@ struct GxFifoStats {
   std::uint64_t indexed_loads = 0;
   std::uint64_t array_read_failures = 0;
   std::uint64_t textures_decoded = 0;
+  std::uint64_t texture_cache_hits = 0; // decodes avoided by the cross-frame cache
   std::uint64_t tlut_loads = 0;
   std::uint64_t efb_copies_rendered = 0;
   std::uint64_t pe_finishes = 0;
@@ -128,6 +164,9 @@ public:
   void set_memory_reader(MemoryReadFn fn) { m_mem_read = std::move(fn); }
   // Decode the TEV stage 0 texture of every draw into the frame snapshot (costly; for frame dumps).
   void set_decode_textures(bool on) { m_decode_textures = on; }
+  // EFB -> texture copies are performed by a GPU renderer from markers in the snapshot instead of
+  // being rasterized on the CPU (texture decoding only).
+  void set_gpu_efb_copies(bool on) { m_gpu_efb_copies = on; }
   void push_write(std::uint32_t size, std::uint32_t value);
 
   const GxFifoStats& stats() const noexcept { return m_stats; }
@@ -182,6 +221,11 @@ private:
   XfbCopyCallback m_xfb_copy_cb;
   MemoryReadFn m_mem_read;
   bool m_decode_textures = false;
+  bool m_gpu_efb_copies = false;
+  std::vector<GxEfbCopy> m_pending_efb_copies;
+  std::uint32_t m_present_first_batch = 0;
+  // GPU EFB copies made so far: destination address -> copied texture size.
+  std::map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> m_gpu_copy_dims;
   std::vector<GxTexture> m_pending_textures;
   // Last decoded commands (logged once when an unknown opcode shows the stream lost sync).
   struct CmdTrace {
@@ -207,6 +251,14 @@ private:
   std::vector<TexKey> m_tex_keys;
   std::vector<std::uint8_t> m_tmem; // texture memory (TLUTs only), allocated on first TLUT load
   std::uint32_t m_tlut_gen = 0;
+  // Cross-frame decode cache: content hash (source bytes, palette, format/size) -> RGBA8.
+  struct DecodedTexture {
+    std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+    std::uint64_t last_frame = 0;
+  };
+  std::unordered_map<std::uint64_t, DecodedTexture> m_decode_cache;
+  void trim_decode_cache();
+  std::vector<std::uint8_t> m_raw_scratch;
   // EFB -> texture copies rasterized on the host (texture decoding only), by destination address.
   // Guest memory is not written: lookups of these addresses use the host image instead.
   std::map<std::uint32_t, GxTexture> m_efb_copies;

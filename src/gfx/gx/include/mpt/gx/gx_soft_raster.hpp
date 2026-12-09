@@ -29,6 +29,9 @@ GxRasterImage rasterize_batches(const std::array<float, 4>& clear, const std::ve
                                 const std::vector<GxTevState>* tev_states = nullptr,
                                 const std::vector<GxTexCoords>* texcoords = nullptr);
 
+// Maps batches whose mvp covers the whole 640x528 EFB onto the EFB rectangle (left, top, w, h).
+void gx_remap_to_rect(std::vector<GxDrawBatch>& batches, float left, float top, float width, float height);
+
 // Writes a binary PPM (P6). Returns false on I/O failure.
 bool write_ppm(const std::string& path, const GxRasterImage& image);
 

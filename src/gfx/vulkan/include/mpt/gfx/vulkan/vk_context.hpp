@@ -52,6 +52,10 @@ public:
 
   // Renders one frame, calling `draw_overlay(cmd, extent)` inside dynamic rendering.
   bool render_frame(const std::function<void(VkCommandBuffer, VkExtent2D)>& draw_overlay);
+  // As above; `prepass(cmd, slot)` runs first, outside any rendering, after the fence of frame
+  // slot `slot` (0..kFramesInFlight-1) has signalled, so per-slot resources may be reused.
+  bool render_frame(const std::function<void(VkCommandBuffer, std::uint32_t)>& prepass,
+                    const std::function<void(VkCommandBuffer, VkExtent2D)>& draw_overlay);
 
   bool init_imgui_vulkan();
   void shutdown_imgui_vulkan();

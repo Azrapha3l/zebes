@@ -3,6 +3,8 @@
 
 #include <SDL3/SDL.h>
 
+#include <utility>
+
 namespace mpt::audio {
 
 AudioOutput::~AudioOutput() {
@@ -69,6 +71,10 @@ void AudioOutput::push_pcm_be16(const std::uint8_t* be16_stereo, std::size_t byt
     m_scratch.resize(sample_count);
   }
   convert_be16_to_le16(be16_stereo, m_scratch.data(), sample_count);
+  // AI DMA frames hold the right sample first; the host stream wants left first.
+  for (std::size_t i = 0; i + 1u < sample_count; i += 2u) {
+    std::swap(m_scratch[i], m_scratch[i + 1u]);
+  }
   m_samples_pushed += sample_count / 2u; // Stereo frames
 
   if (m_stream && m_max_queued_ms > 0) {

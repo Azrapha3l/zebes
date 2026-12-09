@@ -115,21 +115,6 @@ std::array<float, 4> decode_color(const std::uint8_t* p, std::uint32_t fmt) noex
 
 constexpr std::uint32_t kOne = 0x3F800000u; // 1.0f
 
-// Maps batches whose mvp covers the whole 640x528 EFB onto the EFB rectangle (left, top, w, h).
-void remap_to_rect(std::vector<GxDrawBatch>& batches, float left, float top, float width, float height) {
-  const float ax = GxFifoProcessor::kEfbWidth / width;
-  const float bx = (GxFifoProcessor::kEfbWidth - 2.0f * left) / width - 1.0f;
-  const float ay = GxFifoProcessor::kEfbHeight / height;
-  const float by = (GxFifoProcessor::kEfbHeight - 2.0f * top) / height - 1.0f;
-  for (auto& b : batches) {
-    for (int c = 0; c < 4; ++c) {
-      float* col = &b.mvp[static_cast<std::size_t>(c * 4)];
-      col[0] = ax * col[0] + bx * col[3];
-      col[1] = ay * col[1] + by * col[3];
-    }
-  }
-}
-
 } // namespace
 
 GxFifoProcessor::GxFifoProcessor() {
@@ -165,6 +150,10 @@ void GxFifoProcessor::reset() {
   m_tmem.clear();
   m_tlut_gen = 0;
   m_efb_copies.clear();
+  m_decode_cache.clear();
+  m_pending_efb_copies.clear();
+  m_present_first_batch = 0;
+  m_gpu_copy_dims.clear();
   m_frame_counter = 0;
   m_stats = GxFifoStats{};
 }
@@ -471,6 +460,39 @@ void GxFifoProcessor::handle_indexed_load(std::uint8_t op, std::uint16_t index, 
   }
 }
 
+std::uint64_t gx_hash_bytes(const std::uint8_t* data, std::size_t size, std::uint64_t seed) noexcept {
+  // 64-bit multiply-xorshift over 8-byte words; not cryptographic, only for cache keys.
+  constexpr std::uint64_t kMul = 0x9E3779B97F4A7C15ull;
+  std::uint64_t h = seed ^ (static_cast<std::uint64_t>(size) * kMul);
+  std::size_t i = 0;
+  for (; i + 8u <= size; i += 8u) {
+    std::uint64_t w;
+    std::memcpy(&w, data + i, 8u);
+    h = (h ^ w) * kMul;
+    h ^= h >> 29;
+  }
+  std::uint64_t tail = 0;
+  for (std::size_t k = 0; i + k < size; ++k) {
+    tail |= static_cast<std::uint64_t>(data[i + k]) << (8u * k);
+  }
+  h = (h ^ tail) * kMul;
+  h ^= h >> 32;
+  return h;
+}
+
+void GxFifoProcessor::trim_decode_cache() {
+  // Every 120 frames, drop textures unused for 600 frames; keep the cache under 4096 entries.
+  if (m_frame_counter % 120u != 0u && m_decode_cache.size() < 4096u) {
+    return;
+  }
+  const std::uint64_t keep_after = m_frame_counter > 600u ? m_frame_counter - 600u : 0u;
+  const std::uint64_t recent = m_frame_counter > 2u ? m_frame_counter - 2u : 0u;
+  const bool full = m_decode_cache.size() >= 4096u;
+  std::erase_if(m_decode_cache, [&](const auto& kv) {
+    return kv.second.last_frame < keep_after || (full && kv.second.last_frame < recent);
+  });
+}
+
 void GxFifoProcessor::load_tlut(std::uint32_t value) {
   // BP 0x64 holds the source address (>> 5); BP 0x65 the TMEM address (in 512-byte units) and
   // the count of 16-entry (32-byte) lines.
@@ -538,6 +560,21 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
     return -1;
   }
   const std::uint32_t format = (image0 >> 20) & 0xFu;
+  if (const auto gpu = m_gpu_copy_dims.find(addr); m_gpu_efb_copies && gpu != m_gpu_copy_dims.end()) {
+    for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
+      if (m_tex_keys[i].addr == addr && m_tex_keys[i].tlut_gen == 0xFFFFFFFEu) {
+        return static_cast<std::int32_t>(i);
+      }
+    }
+    GxTexture ref{};
+    ref.width = gpu->second.first;
+    ref.height = gpu->second.second;
+    ref.format = kGxFormatGpuEfbCopy;
+    ref.address = addr;
+    m_pending_textures.push_back(std::move(ref));
+    m_tex_keys.push_back({addr, image0, 0u, 0xFFFFFFFEu});
+    return static_cast<std::int32_t>(m_pending_textures.size() - 1u);
+  }
   if (const auto copy = m_efb_copies.find(addr); copy != m_efb_copies.end()) {
     for (std::size_t i = 0; i < m_tex_keys.size(); ++i) {
       if (m_tex_keys[i].addr == addr && m_tex_keys[i].tlut_gen == 0xFFFFFFFFu) {
@@ -564,8 +601,8 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
   tex.height = height;
   tex.format = format;
   tex.address = addr;
-  std::vector<std::uint8_t> raw(size);
-  const bool have = size != 0u && m_mem_read && m_mem_read(addr, raw.data(), size);
+  m_raw_scratch.resize(size);
+  const bool have = size != 0u && m_mem_read && m_mem_read(addr, m_raw_scratch.data(), size);
   if (!have) {
     ++m_stats.array_read_failures;
   }
@@ -578,8 +615,27 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
       entries = static_cast<std::uint32_t>((m_tmem.size() - off) / 2u);
     }
   }
-  gx_decode_texture(format, width, height, have ? raw.data() : nullptr, pal, entries, (tlut >> 10) & 3u, tex.rgba);
-  ++m_stats.textures_decoded;
+  // The decoded image depends on the source bytes, the format/size word, and for palette formats
+  // on the palette entries the format can index and their format.
+  std::uint64_t key = gx_hash_bytes(have ? m_raw_scratch.data() : nullptr, have ? size : 0u,
+                                    (static_cast<std::uint64_t>(image0) << 1) | (have ? 1u : 0u));
+  if (pal != nullptr) {
+    const std::uint32_t used = format == 8u ? 16u : (format == 9u ? 256u : 16384u);
+    key = gx_hash_bytes(pal, std::min(used, entries) * 2u, key ^ (static_cast<std::uint64_t>((tlut >> 10) & 3u) << 60));
+  }
+  tex.hash = key;
+  if (auto it = m_decode_cache.find(key); it != m_decode_cache.end()) {
+    it->second.last_frame = m_frame_counter;
+    tex.pixels = it->second.pixels;
+    ++m_stats.texture_cache_hits;
+  } else {
+    auto rgba = std::make_shared<std::vector<std::uint8_t>>();
+    gx_decode_texture(format, width, height, have ? m_raw_scratch.data() : nullptr, pal, entries, (tlut >> 10) & 3u,
+                      *rgba);
+    ++m_stats.textures_decoded;
+    tex.pixels = rgba;
+    m_decode_cache.emplace(key, DecodedTexture{std::move(rgba), m_frame_counter});
+  }
   m_pending_textures.push_back(std::move(tex));
   m_tex_keys.push_back({addr, image0, paletted ? tlut : 0u, gen});
   return static_cast<std::int32_t>(m_pending_textures.size() - 1u);
@@ -597,7 +653,7 @@ void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
   const std::uint32_t width = (wh & 0x3FFu) + 1u;
   const std::uint32_t height = ((wh >> 10) & 0x3FFu) + 1u;
   std::vector<GxDrawBatch> batches = m_pending_batches;
-  remap_to_rect(batches, left, top, static_cast<float>(width), static_cast<float>(height));
+  gx_remap_to_rect(batches, left, top, static_cast<float>(width), static_cast<float>(height));
   const GxRasterImage img =
       rasterize_batches(m_clear_color, m_pending_vertices, batches, m_pending_textures, width, height,
                         &m_pending_tev, &m_pending_texcoords);
@@ -607,9 +663,9 @@ void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
   GxTexture tex{};
   tex.width = half ? std::max<std::uint32_t>(width / 2u, 1u) : width;
   tex.height = half ? std::max<std::uint32_t>(height / 2u, 1u) : height;
-  tex.format = 0xFFu; // host-rendered EFB copy
+  tex.format = kGxFormatHostEfbCopy;
   tex.address = dest;
-  tex.rgba.resize(static_cast<std::size_t>(tex.width) * tex.height * 4u);
+  auto pixels = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(tex.width) * tex.height * 4u);
   for (std::uint32_t y = 0; y < tex.height; ++y) {
     for (std::uint32_t x = 0; x < tex.width; ++x) {
       float rgb[3] = {0.0f, 0.0f, 0.0f};
@@ -625,7 +681,7 @@ void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
         }
       }
       const float inv = 1.0f / static_cast<float>(n * n);
-      std::uint8_t* d = &tex.rgba[(static_cast<std::size_t>(y) * tex.width + x) * 4u];
+      std::uint8_t* d = &(*pixels)[(static_cast<std::size_t>(y) * tex.width + x) * 4u];
       if (intensity) {
         const auto lum = static_cast<std::uint8_t>(
             std::min(255.0f, (0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2]) * inv + 0.5f));
@@ -638,6 +694,8 @@ void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
       }
     }
   }
+  tex.hash = gx_hash_bytes(pixels->data(), pixels->size(), 0xEFB0000000000000ull ^ dest);
+  tex.pixels = std::move(pixels);
   m_efb_copies[dest] = std::move(tex);
   ++m_stats.efb_copies_rendered;
 }
@@ -703,6 +761,34 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       // EFB -> texture copy: what was drawn so far became a texture; it only stays in the EFB
       // (and so in the presented frame) when the copy does not clear.
       ++m_stats.efb_texture_copies;
+      if (m_decode_textures && m_gpu_efb_copies) {
+        // Recorded for the GPU renderer; every batch stays in the frame, in EFB space.
+        const std::uint32_t tl = m_bp_regs[0x49u];
+        const std::uint32_t wh = m_bp_regs[0x4Au];
+        const std::uint32_t dest = (m_bp_regs[0x4Bu] & 0x00FFFFFFu) << 5;
+        if (wh != 0u && dest != 0u) {
+          GxEfbCopy c{};
+          c.batch_end = static_cast<std::uint32_t>(m_pending_batches.size());
+          c.left = tl & 0x3FFu;
+          c.top = (tl >> 10) & 0x3FFu;
+          c.width = (wh & 0x3FFu) + 1u;
+          c.height = ((wh >> 10) & 0x3FFu) + 1u;
+          c.half = (val & (1u << 9)) != 0u;
+          c.intensity = (val & (1u << 15)) != 0u;
+          c.clear = clear;
+          c.clear_color = m_clear_color;
+          c.dest = dest;
+          m_gpu_copy_dims[dest] = {c.half ? std::max(c.width / 2u, 1u) : c.width,
+                                   c.half ? std::max(c.height / 2u, 1u) : c.height};
+          // References to `dest` resolve to the GPU image at draw time, so draws after this copy
+          // sample the new contents through the same texture entry.
+          m_pending_efb_copies.push_back(c);
+        }
+        if (clear) {
+          m_present_first_batch = static_cast<std::uint32_t>(m_pending_batches.size());
+        }
+        return;
+      }
       if (m_decode_textures) {
         capture_efb_copy(val);
       }
@@ -730,9 +816,16 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       height = 480u;
     }
     if (m_xfb_copy_cb) {
-      // Map the EFB-wide NDC of each batch onto the copied rectangle.
-      remap_to_rect(m_pending_batches, left, top, static_cast<float>(width), static_cast<float>(height));
       GxFrameSnapshot snap{};
+      if (m_decode_textures && m_gpu_efb_copies) {
+        snap.efb_space = true;
+        snap.xfb_rect = {left, top, static_cast<float>(width), static_cast<float>(height)};
+        snap.efb_copies = std::move(m_pending_efb_copies);
+        snap.present_first_batch = m_present_first_batch;
+      } else {
+        // Map the EFB-wide NDC of each batch onto the copied rectangle.
+        gx_remap_to_rect(m_pending_batches, left, top, static_cast<float>(width), static_cast<float>(height));
+      }
       snap.clear_color = m_clear_color;
       snap.vertices = std::move(m_pending_vertices);
       snap.batches = std::move(m_pending_batches);
@@ -740,6 +833,7 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       snap.tev_states = std::move(m_pending_tev);
       snap.texcoords = std::move(m_pending_texcoords);
       snap.frame_index = ++m_frame_counter;
+      trim_decode_cache();
       snap.width = width;
       snap.height = height;
       m_pending_vertices.clear();
@@ -748,6 +842,8 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       m_pending_tev.clear();
       m_pending_texcoords.clear();
       m_tex_keys.clear();
+      m_pending_efb_copies.clear();
+      m_present_first_batch = 0;
       m_xfb_copy_cb(snap);
     } else {
       m_pending_vertices.clear();
@@ -756,7 +852,10 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       m_pending_tev.clear();
       m_pending_texcoords.clear();
       m_tex_keys.clear();
+      m_pending_efb_copies.clear();
+      m_present_first_batch = 0;
       ++m_frame_counter;
+      trim_decode_cache();
     }
   }
 }
