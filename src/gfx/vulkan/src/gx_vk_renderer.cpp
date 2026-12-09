@@ -53,6 +53,8 @@ static_assert(sizeof(GxPush) <= 128u, "push constants must fit the guaranteed 12
 struct BlitPush {
   float rect[4];
   std::uint32_t mode;
+  std::uint32_t pad = 0;
+  float zparams[2] = {16777215.0f, 16777215.0f}; // viewport far z, z range (depth copies)
 };
 
 template <std::size_t N>
@@ -207,13 +209,23 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
     if (i == 0u && vkCreateSampler(m_device, &si, nullptr, &m_linear_clamp) != VK_SUCCESS) {
       return fail("vkCreateSampler failed.");
     }
+    if (i == 0u) {
+      si.magFilter = VK_FILTER_NEAREST;
+      si.minFilter = VK_FILTER_NEAREST;
+      if (vkCreateSampler(m_device, &si, nullptr, &m_nearest_clamp) != VK_SUCCESS) {
+        return fail("vkCreateSampler failed.");
+      }
+      si.magFilter = VK_FILTER_LINEAR;
+      si.minFilter = VK_FILTER_LINEAR;
+    }
   }
 
   // EFB targets and a 1x1 white texture for unbound maps.
   if (!create_image(kEfbColorFormat, kEfbWidth, kEfbHeight,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, m_efb_color) ||
-      !create_image(kEfbDepthFormat, kEfbWidth, kEfbHeight, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+      !create_image(kEfbDepthFormat, kEfbWidth, kEfbHeight,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     VK_IMAGE_ASPECT_DEPTH_BIT, m_efb_depth) ||
       !create_image(kEfbColorFormat, 1u, 1u, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, m_white)) {
@@ -222,10 +234,10 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
 
   // Descriptor pools: a static one (EFB blit source), one per frame slot (TEV + texture sets).
   {
-    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
     VkDescriptorPoolCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    ci.maxSets = 1;
+    ci.maxSets = 2;
     ci.poolSizeCount = 1;
     ci.pPoolSizes = &size;
     if (vkCreateDescriptorPool(m_device, &ci, nullptr, &m_static_pool) != VK_SUCCESS) {
@@ -246,6 +258,13 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
     w.descriptorCount = 1;
     w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+    if (vkAllocateDescriptorSets(m_device, &ai, &m_efb_depth_set) != VK_SUCCESS) {
+      return fail("vkAllocateDescriptorSets failed.");
+    }
+    VkDescriptorImageInfo di{m_nearest_clamp, m_efb_depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    w.dstSet = m_efb_depth_set;
+    w.pImageInfo = &di;
     vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
 
     const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
@@ -567,10 +586,15 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
     vkDestroySampler(dev, m_linear_clamp, nullptr);
     m_linear_clamp = VK_NULL_HANDLE;
   }
+  if (m_nearest_clamp != VK_NULL_HANDLE) {
+    vkDestroySampler(dev, m_nearest_clamp, nullptr);
+    m_nearest_clamp = VK_NULL_HANDLE;
+  }
   if (m_static_pool != VK_NULL_HANDLE) {
     vkDestroyDescriptorPool(dev, m_static_pool, nullptr);
     m_static_pool = VK_NULL_HANDLE;
     m_efb_set = VK_NULL_HANDLE;
+    m_efb_depth_set = VK_NULL_HANDLE;
   }
   if (m_vma) {
     for (Slot& slot : m_slots) {
@@ -838,12 +862,19 @@ void GxVulkanRenderer::begin_efb(VkCommandBuffer cmd, bool clear, const std::arr
   vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
-void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy) {
+void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy, float vp_far_z,
+                                float vp_z_range) {
   const auto it = m_copy_images.find(copy.dest);
   if (it == m_copy_images.end()) {
     return;
   }
   GpuImage& dst = it->second;
+  const bool depth = copy.pixel_format == 3u; // Z24 EFB: the copy reads depth
+  if (depth) {
+    image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kDepthStages, kDepthAccess,
+                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+  }
   // EFB color: attachment -> sampled; destination: sampled -> attachment.
   image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -870,13 +901,17 @@ void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& c
   VkRect2D sc{{0, 0}, {dst.width, dst.height}};
   vkCmdSetScissor(cmd, 0, 1, &sc);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_copy_pipeline);
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1, &m_efb_set, 0, nullptr);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1,
+                          depth ? &m_efb_depth_set : &m_efb_set, 0, nullptr);
   BlitPush push{};
+  push.zparams[0] = vp_far_z;
+  push.zparams[1] = vp_z_range;
   push.rect[0] = static_cast<float>(copy.left) / 640.0f;
   push.rect[1] = static_cast<float>(copy.top) / 528.0f;
   push.rect[2] = static_cast<float>(copy.left + copy.width) / 640.0f;
   push.rect[3] = static_cast<float>(copy.top + copy.height) / 528.0f;
-  push.mode = copy.intensity ? 1u : 0u;
+  push.mode = (copy.intensity && !depth ? 1u : 0u) | 2u | ((copy.format & 0xFu) << 4) |
+              (copy.pixel_format == 1u ? 0x100u : 0u) | (depth ? 0x200u : 0u);
   vkCmdPushConstants(cmd, m_blit_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                      &push);
   vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -888,6 +923,11 @@ void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& c
                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 kColorAccess);
+  if (depth) {
+    image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, kDepthStages, kDepthAccess);
+  }
   ++m_efb_copies_done;
 }
 
@@ -1153,9 +1193,15 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   std::size_t next_copy = 0;
   auto do_copies = [&](std::size_t draw_index) {
     while (next_copy < frame->copies.size() && frame->copies[next_copy].draw_end <= draw_index) {
-      const auto& cp = frame->copies[next_copy++].copy;
+      const auto& pass = frame->copies[next_copy++];
+      const auto& cp = pass.copy;
       vkCmdEndRendering(cmd);
-      run_copy(cmd, cp);
+      float vp_far = 16777215.0f, vp_range = 16777215.0f;
+      if (pass.draw_end > 0u && pass.draw_end <= frame->draws.size()) {
+        vp_far = frame->draws[pass.draw_end - 1u].vp_far_z;
+        vp_range = frame->draws[pass.draw_end - 1u].vp_z_range;
+      }
+      run_copy(cmd, cp, vp_far, vp_range);
       // Depth written before the copy is read/written after it.
       image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepthStages, kDepthAccess, kDepthStages, kDepthAccess);

@@ -439,8 +439,8 @@ int main(int argc, char** argv) {
       std::fprintf(f, "present_first_batch=%u xfb_rect=%.0f,%.0f,%.0f,%.0f efb_space=%d\n", snap.present_first_batch,
                    snap.xfb_rect[0], snap.xfb_rect[1], snap.xfb_rect[2], snap.xfb_rect[3], snap.efb_space ? 1 : 0);
       for (const auto& c : snap.efb_copies) {
-        std::fprintf(f, "copy after_batch=%u dest=%08X rect=%u,%u %ux%u half=%d int=%d clear=%d\n", c.batch_end, c.dest,
-                     c.left, c.top, c.width, c.height, c.half ? 1 : 0, c.intensity ? 1 : 0, c.clear ? 1 : 0);
+        std::fprintf(f, "copy after_batch=%u dest=%08X rect=%u,%u %ux%u half=%d int=%d clear=%d fmt=%u pixfmt=%u\n", c.batch_end, c.dest,
+                     c.left, c.top, c.width, c.height, c.half ? 1 : 0, c.intensity ? 1 : 0, c.clear ? 1 : 0, c.format, c.pixel_format);
       }
       for (const auto& b : snap.batches) {
         std::fprintf(f, "prim=%02X n=%u tex=%d wrap=%u/%u z=%d/%u/%d", b.primitive, b.vertex_count, b.texture,

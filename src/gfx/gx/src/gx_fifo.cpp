@@ -1099,6 +1099,8 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
           c.clear = clear;
           c.clear_color = m_clear_color;
           c.dest = dest;
+          c.format = ((val >> 4) & 7u) | (((val >> 3) & 1u) << 3);
+          c.pixel_format = m_bp_regs[0x43u] & 7u;
           record_copy(dest, c.half ? std::max(c.width / 2u, 1u) : c.width,
                       c.half ? std::max(c.height / 2u, 1u) : c.height, val);
           // References to `dest` resolve to the GPU image at draw time, so draws after this copy

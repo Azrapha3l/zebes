@@ -150,7 +150,8 @@ private:
   VkPipeline gx_pipeline(std::uint32_t blend_key);
   VkPipeline create_blit_pipeline(VkFormat color_format);
   void begin_efb(VkCommandBuffer cmd, bool clear, const std::array<float, 4>& color);
-  void run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy);
+  // `vp_far_z` / `vp_z_range`: the viewport depth mapping of the last draw before the copy (depth copies).
+  void run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy, float vp_far_z, float vp_z_range);
 
   VkDevice m_device = VK_NULL_HANDLE;
   VmaAllocator m_vma = nullptr;
@@ -171,8 +172,10 @@ private:
   VkPipeline m_present_pipeline = VK_NULL_HANDLE;
   std::array<VkSampler, 9> m_wrap_samplers{};
   VkSampler m_linear_clamp = VK_NULL_HANDLE;
+  VkSampler m_nearest_clamp = VK_NULL_HANDLE; // EFB depth for depth copies
   VkDescriptorPool m_static_pool = VK_NULL_HANDLE;
-  VkDescriptorSet m_efb_set = VK_NULL_HANDLE; // EFB color for present and copies
+  VkDescriptorSet m_efb_set = VK_NULL_HANDLE;       // EFB color for present and copies
+  VkDescriptorSet m_efb_depth_set = VK_NULL_HANDLE; // EFB depth for depth copies
 
   GpuImage m_efb_color;
   GpuImage m_efb_depth;

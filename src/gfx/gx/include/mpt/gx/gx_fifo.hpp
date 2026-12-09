@@ -113,7 +113,9 @@ struct GxEfbCopy {
   bool intensity = false; // luma formats
   bool clear = false;
   std::array<float, 4> clear_color{};
-  std::uint32_t dest = 0; // physical address of the texture
+  std::uint32_t dest = 0;         // physical address of the texture
+  std::uint32_t format = 6;       // copy format (command bits 4-6 and 3): 0 R4 ... 6 RGBA8 ... 12 GB8
+  std::uint32_t pixel_format = 0; // EFB pixel format (BP 0x43 bits 0-2): 1 RGBA6_Z24, 3 Z24 (depth copy)
 };
 
 // Texture `format` of a reference to a GPU EFB copy (no pixels: the GPU renderer owns the image).

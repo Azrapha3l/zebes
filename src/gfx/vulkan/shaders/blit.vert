@@ -3,7 +3,9 @@
 
 layout(push_constant) uniform Push {
   vec4 rect; // u0, v0, u1, v1 in the source image
-  uint mode; // bit 0: intensity (luma) output
+  uint mode; // see blit.frag
+  uint pad;
+  vec2 zparams;
 } pc;
 
 layout(location = 0) out vec2 v_uv;
