@@ -55,6 +55,8 @@ public:
   // Diagnostics: buttons (WPAD_BUTTON_* bits) OR-ed into every channel 0 report.
   // `pulse`: pressed ~0.2 s of every second instead of held.
   static void set_wpad_forced_buttons(std::uint16_t buttons, bool pulse = false) noexcept;
+  // Pulse mode: number of presses released so far (one press per 100 WPAD reads, held for 20).
+  static std::uint64_t wpad_pulse_presses() noexcept;
 
   // OSExec hand-off: the guest asked the OS to boot another DOL from the disc (the trilogy launcher
   // starting Metroid Prime 1/2/3). Captured where the SDK boots it, after the OS shutdown

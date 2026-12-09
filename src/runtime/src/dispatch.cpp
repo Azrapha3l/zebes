@@ -262,9 +262,30 @@ GuestFn RuntimeDispatcher::resolve(std::uint32_t guest_address) const noexcept {
   return nullptr;
 }
 
+void RuntimeDispatcher::watch_check(mpt::mem::GuestMemory& mem, const PpcContext& ctx, std::uint32_t target,
+                                    bool on_return) const {
+  const std::uint32_t v = mem.read_u32(m_watch_addr);
+  if (m_watch_valid && v != m_watch_last && m_watch_reports < 64u) {
+    ++m_watch_reports;
+    std::string stack;
+    for (const std::uint32_t a : t_shadow_stack) {
+      stack += std::format(" 0x{:08X}", a);
+    }
+    MPT_LOG_WARN(mpt::diag::LogCategory::CPU,
+                 "Watch 0x{:08X}: 0x{:08X} -> 0x{:08X} {} 0x{:08X} (call #{}, LR=0x{:08X}, r3=0x{:08X}) stack:{}",
+                 m_watch_addr, m_watch_last, v, on_return ? "inside callee" : "in body before calling", target,
+                 m_total_calls, ctx.lr, ctx.gpr[3], stack);
+  }
+  m_watch_last = v;
+  m_watch_valid = true;
+}
+
 bool RuntimeDispatcher::call(std::uint32_t guest_address,
                              PpcContext& ctx,
                              mpt::mem::GuestMemory& mem) const {
+  if (m_watch_addr != 0u) {
+    watch_check(mem, ctx, guest_address, false);
+  }
   if (m_stop_requested.load(std::memory_order_acquire)) {
     halt_from_watchdog(guest_address);
   }
@@ -307,6 +328,9 @@ bool RuntimeDispatcher::call(std::uint32_t guest_address,
     t_shadow_stack.push_back(guest_address);
     const ShadowFrame frame{t_shadow_stack};
     fn(ctx, mem);
+    if (m_watch_addr != 0u) {
+      watch_check(mem, ctx, guest_address, true);
+    }
     return true;
   }
 

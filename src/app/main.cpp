@@ -85,14 +85,18 @@ struct CliOptions {
   float wpad_ir_x = 0.0f, wpad_ir_y = 0.0f;
   // --wpad-script "<frame>:<x>,<y>;...": pointer moves at given XFB copies (boot test menu walks).
   struct PointerStep {
-    std::uint64_t frame;
+    std::uint64_t frame; // XFB copy, A press number ("p<N>:x,y") or texture content hash ("t<hex>:x,y")
     float x, y;
+    bool by_press = false;
+    bool by_texture = false; // fires on the first frame that uses a texture with that hash
   };
   std::vector<PointerStep> wpad_script;
   std::uint32_t profile_hi = 0;
   std::filesystem::path dump_frames_dir; // --dump-frames <dir>: software-rasterized PPMs of XFB copies
   std::filesystem::path dump_audio;      // --dump-audio <file.wav>: record the AI DMA output
+  std::uint32_t watch_u32 = 0;           // --watch-u32 <hex addr>: report every change at call boundaries
   std::filesystem::path screenshot;      // --screenshot <file.ppm>: GPU frame at the end of a smoke test
+  int screenshot_every = 0;              // --screenshot-every N: --screenshot names a directory, one shot per N host frames
   std::uint64_t dump_every = 60;         // --dump-every <n>: dump every n-th XFB copy
   std::uint64_t max_frames = 0;          // --max-frames <n>: end --boot-test after n XFB copies
   std::filesystem::path exec_handoff;    // --exec-handoff <file>: boot as the DOL an OSExec asked for
@@ -133,7 +137,14 @@ CliOptions parse_cli(int argc, char** argv) {
       while (p != nullptr && *p != '\0') {
         char* e = nullptr;
         CliOptions::PointerStep step{};
-        step.frame = std::strtoull(p, &e, 10);
+        if (*p == 'p') {
+          step.by_press = true;
+          ++p;
+        } else if (*p == 't') {
+          step.by_texture = true;
+          ++p;
+        }
+        step.frame = std::strtoull(p, &e, step.by_texture ? 16 : 10);
         if (e == nullptr || *e != ':') {
           break;
         }
@@ -148,6 +159,10 @@ CliOptions parse_cli(int argc, char** argv) {
       char* end = nullptr;
       opts.profile_lo = static_cast<std::uint32_t>(std::strtoul(argv[++i], &end, 16));
       opts.profile_hi = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0u;
+    } else if (std::strcmp(argv[i], "--watch-u32") == 0 && i + 1 < argc) {
+      opts.watch_u32 = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 16));
+    } else if (std::strcmp(argv[i], "--screenshot-every") == 0 && i + 1 < argc) {
+      opts.screenshot_every = std::max(4, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
       opts.screenshot = argv[++i];
     } else if (std::strcmp(argv[i], "--dump-audio") == 0 && i + 1 < argc) {
@@ -358,6 +373,9 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(cli.dump_frames_dir, ec);
     gx_fifo.set_decode_textures(true);
   }
+  if (std::any_of(cli.wpad_script.begin(), cli.wpad_script.end(), [](const auto& st) { return st.by_texture; })) {
+    gx_fifo.set_decode_textures(true); // texture triggers need content hashes
+  }
   auto dump_frame = [&cli, &frames_dumped](const mpt::gx::GxFrameSnapshot& snap) {
     if (cli.dump_frames_dir.empty() || snap.frame_index % cli.dump_every != 0u) {
       return;
@@ -376,7 +394,8 @@ int main(int argc, char** argv) {
                    snap.batches.size(), snap.vertices.size(), snap.textures.size(), snap.clear_color[0],
                    snap.clear_color[1], snap.clear_color[2]);
       for (const auto& t : snap.textures) {
-        std::fprintf(f, "tex addr=%08X fmt=%u %ux%u\n", t.address, t.format, t.width, t.height);
+        std::fprintf(f, "tex addr=%08X fmt=%u %ux%u hash=%016llX\n", t.address, t.format, t.width, t.height,
+                     static_cast<unsigned long long>(t.hash));
       }
       for (const auto& b : snap.batches) {
         std::fprintf(f, "prim=%02X n=%u tex=%d wrap=%u/%u z=%d/%u/%d", b.primitive, b.vertex_count, b.texture,
@@ -439,10 +458,12 @@ int main(int argc, char** argv) {
       if (dol.parse(dbytes, &derr) && dol.load_into(mem, dbytes, &derr)) {
         loaded_dol_entry = dol.entry_point();
         const std::uint32_t bss_end = (dol.bss_address() + dol.bss_size() + 31u) & ~31u;
-        mem1_arena_lo = std::max<std::uint32_t>(bss_end, 0x80640000u);
+        // The SDK linker places the main stack after .bss; the arena starts above its top.
+        const std::uint32_t stack_top = mpt::rt::WiiOsRuntime::find_dol_stack_top(mem, loaded_dol_entry);
+        mem1_arena_lo = std::max<std::uint32_t>({bss_end, (stack_top + 31u) & ~31u, 0x80640000u});
         MPT_LOG_INFO(mpt::diag::LogCategory::Disc,
-                     "Loaded DOL '{}' into GuestMemory (entry=0x{:08X}, arena_lo=0x{:08X})",
-                     dol_path.filename().string(), loaded_dol_entry, mem1_arena_lo);
+                     "Loaded DOL '{}' into GuestMemory (entry=0x{:08X}, stack_top=0x{:08X}, arena_lo=0x{:08X})",
+                     dol_path.filename().string(), loaded_dol_entry, stack_top, mem1_arena_lo);
         // Static module symbol table shipped next to the RSOs (names of SDK functions they import).
         const std::filesystem::path sel_path =
             data_dir / "extracted" / "rso" / game_module / "selfile.sel";
@@ -567,6 +588,7 @@ int main(int argc, char** argv) {
     dispatcher.set_call_budget(cli.max_calls);
     dispatcher.set_trace_enabled(cli.trace_calls);
     dispatcher.set_profile_range(cli.profile_lo, cli.profile_hi);
+    dispatcher.set_watch_u32(cli.watch_u32);
     mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold, cli.wpad_pulse);
     if (cli.wpad_ir) {
       mpt::rt::WpadHle pointer;
@@ -579,10 +601,25 @@ int main(int argc, char** argv) {
     }
     start_guest_clock(cli.realtime);
     if (!cli.dump_frames_dir.empty() || cli.max_frames > 0u || !cli.wpad_script.empty()) {
-      gx_fifo.set_xfb_copy_callback([&cli, &dispatcher, &dump_frame](const mpt::gx::GxFrameSnapshot& snap) {
+      gx_fifo.set_xfb_copy_callback([&cli, &dispatcher, &dump_frame,
+                                     applied = std::vector<bool>(cli.wpad_script.size(), false),
+                                     last_press = std::uint64_t{0}](const mpt::gx::GxFrameSnapshot& snap) mutable {
         dump_frame(snap);
-        for (const auto& step : cli.wpad_script) {
-          if (step.frame == snap.frame_index) {
+        const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
+        if (!cli.wpad_script.empty() && presses != last_press) {
+          last_press = presses;
+          MPT_LOG_INFO(mpt::diag::LogCategory::Input, "--wpad-script: press {} at frame {}", presses,
+                       snap.frame_index);
+        }
+        for (std::size_t si = 0; si < cli.wpad_script.size(); ++si) {
+          const auto& step = cli.wpad_script[si];
+          bool due = step.by_press ? presses > step.frame : step.frame == snap.frame_index;
+          if (step.by_texture) {
+            due = std::any_of(snap.textures.begin(), snap.textures.end(),
+                              [&](const mpt::gx::GxTexture& t) { return t.hash == step.frame; });
+          }
+          if (due && !applied[si]) {
+            applied[si] = true;
             mpt::rt::WpadHle pointer;
             mpt::rt::WpadKeyboardMouse km{};
             km.pointer_valid = true;
@@ -1025,6 +1062,22 @@ int main(int argc, char** argv) {
             km.b = km.b || (mb & SDL_BUTTON_RMASK) != 0u;
           }
         }
+        if (cli.wpad_ir || !cli.wpad_script.empty()) {
+          // Scripted pointer (headless smoke runs): --wpad-ir, then --wpad-script steps by guest frame.
+          float px = cli.wpad_ir_x;
+          float py = cli.wpad_ir_y;
+          const std::uint64_t guest_frame = guest_xfb_copies.load(std::memory_order_relaxed);
+          const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
+          for (const auto& step : cli.wpad_script) {
+            if (!step.by_texture && (step.by_press ? presses > step.frame : step.frame <= guest_frame)) {
+              px = step.x;
+              py = step.y;
+            }
+          }
+          km.pointer_valid = true;
+          km.pointer_x = px;
+          km.pointer_y = py;
+        }
         wpad_input.apply_keyboard_mouse(km);
       }
       mpt::rt::SdkHleManager::publish_wpad_input(wpad_input);
@@ -1060,8 +1113,24 @@ int main(int argc, char** argv) {
       if (rendered_frames == cli.smoke_frames / 2) {
         menu.set_open(false, cfg, config_path);
       }
-      if (!cli.screenshot.empty() && rendered_frames == cli.smoke_frames - 3) {
+      if (!cli.screenshot.empty() && cli.screenshot_every == 0 && rendered_frames == cli.smoke_frames - 3) {
         gx_renderer.request_capture();
+      }
+      if (!cli.screenshot.empty() && cli.screenshot_every > 0) {
+        // Capture requested at frame N is read back at N+3, once its frame slot's fence has signalled.
+        if (rendered_frames % cli.screenshot_every == 0) {
+          gx_renderer.request_capture();
+        } else if (rendered_frames % cli.screenshot_every == 3) {
+          mpt::gx::GxRasterImage shot;
+          if (gx_renderer.take_capture(shot.rgb, shot.width, shot.height)) {
+            std::error_code ec;
+            std::filesystem::create_directories(cli.screenshot, ec);
+            char name[48];
+            std::snprintf(name, sizeof(name), "shot_%06llu.ppm",
+                          static_cast<unsigned long long>(guest_xfb_copies.load(std::memory_order_relaxed)));
+            mpt::gx::write_ppm((cli.screenshot / name).string(), shot);
+          }
+        }
       }
       if (rendered_frames >= cli.smoke_frames) {
         running = false;
@@ -1072,7 +1141,7 @@ int main(int argc, char** argv) {
   }
 
   stop_guest();
-  if (!cli.screenshot.empty()) {
+  if (!cli.screenshot.empty() && cli.screenshot_every == 0) {
     vkDeviceWaitIdle(vk.device());
     mpt::gx::GxRasterImage shot;
     if (gx_renderer.take_capture(shot.rgb, shot.width, shot.height) &&

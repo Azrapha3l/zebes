@@ -609,6 +609,12 @@ void SdkHleManager::publish_wpad_input(const WpadHle& input) {
   g_wpad_input = input;
 }
 
+std::uint64_t SdkHleManager::wpad_pulse_presses() noexcept {
+  return g_wpad_forced_pulse.load(std::memory_order_relaxed)
+             ? (g_wpad_reads.load(std::memory_order_relaxed) + 80u) / 100u
+             : 0u;
+}
+
 void SdkHleManager::set_wpad_forced_buttons(std::uint16_t buttons, bool pulse) noexcept {
   g_wpad_forced_buttons.store(buttons, std::memory_order_relaxed);
   g_wpad_forced_pulse.store(pulse, std::memory_order_relaxed);

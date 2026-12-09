@@ -177,6 +177,7 @@ public:
 private:
   struct VtxLayout {
     std::uint32_t size = 0;
+    std::uint32_t nrm_type = 0;
     bool has_pnmtx = false;
     std::uint32_t texmtx_count = 0;
     std::array<std::uint32_t, 12> mode{};   // 0 pos, 1 nrm, 2 clr0, 3 clr1, 4..11 tex0..7
@@ -198,6 +199,9 @@ private:
   void call_display_list(std::uint32_t addr, std::uint32_t size, int depth);
   VtxLayout layout(std::uint8_t vat_idx) const noexcept;
   GxVertex decode_vertex(const VtxLayout& lay, const std::uint8_t* ptr, GxTexCoords* texcoords);
+  // Color channel 0 (XF 0x100E color / 0x1010 alpha): material, ambient and the enabled hardware
+  // lights (XF 0x600 + 16 * i) at the view-space vertex with its view-space normal.
+  void apply_lighting(GxVertex& v, const std::array<float, 3>& normal, bool have_normal) const noexcept;
   std::int32_t texmap_texture(std::uint32_t map, std::uint8_t& wrap_s, std::uint8_t& wrap_t);
   std::int32_t capture_tev();
   bool fetch_attr(std::uint32_t array, std::uint32_t index, std::uint8_t* dst, std::uint32_t size);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace mpt::rt {
 
@@ -87,6 +88,51 @@ std::uint32_t WiiOsRuntime::alloc_mem1_bump(std::uint32_t size, std::uint32_t al
   }
   m_mem1_arena_lo = aligned + size;
   return aligned;
+}
+
+std::uint32_t WiiOsRuntime::find_dol_stack_top(const mpt::mem::GuestMemory& mem, std::uint32_t entry) {
+  // Scans `count` instructions from `start` for r1 = (hi << 16) op lo; collects `bl` targets.
+  auto scan = [&](std::uint32_t start, std::uint32_t count, std::vector<std::uint32_t>* calls) -> std::uint32_t {
+    std::int64_t hi = -1;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const std::uint32_t pc = start + i * 4u;
+      const std::uint32_t ins = mem.read_u32(pc);
+      const std::uint32_t op = ins >> 26;
+      const std::uint32_t rd = (ins >> 21) & 31u;
+      const std::uint32_t ra = (ins >> 16) & 31u;
+      if (op == 15u && rd == 1u && ra == 0u) { // lis r1, hi
+        hi = static_cast<std::int64_t>(ins & 0xFFFFu) << 16;
+      } else if (hi >= 0 && op == 24u && rd == 1u && ra == 1u) { // ori r1, r1, lo
+        return static_cast<std::uint32_t>(hi) | (ins & 0xFFFFu);
+      } else if (hi >= 0 && op == 14u && rd == 1u && ra == 1u) { // addi r1, r1, simm
+        return static_cast<std::uint32_t>(hi) + static_cast<std::uint32_t>(static_cast<std::int16_t>(ins & 0xFFFFu));
+      } else if (op == 18u && (ins & 3u) == 1u && calls != nullptr) { // bl
+        std::int32_t li = static_cast<std::int32_t>(ins & 0x03FFFFFCu);
+        if ((li & 0x02000000) != 0) {
+          li -= 0x04000000;
+        }
+        calls->push_back(pc + static_cast<std::uint32_t>(li));
+      } else if (ins == 0x4E800020u) { // blr
+        break;
+      }
+    }
+    return 0u;
+  };
+  if (entry < 0x80000000u || entry >= 0x81800000u) {
+    return 0u;
+  }
+  std::vector<std::uint32_t> calls;
+  if (const std::uint32_t top = scan(entry, 256u, &calls); top != 0u) {
+    return top;
+  }
+  for (std::size_t i = 0; i < calls.size() && i < 8u; ++i) {
+    if (calls[i] >= 0x80000000u && calls[i] < 0x81800000u) {
+      if (const std::uint32_t top = scan(calls[i], 64u, nullptr); top != 0u) {
+        return top;
+      }
+    }
+  }
+  return 0u;
 }
 
 std::string WiiOsRuntime::read_guest_cstr(const mpt::mem::GuestMemory& mem,

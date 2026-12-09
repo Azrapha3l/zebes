@@ -20,6 +20,7 @@ layout(location = 1) out vec4 v_tc[4];
 
 void main() {
   gl_Position = pc.mvp * vec4(in_pos, 1.0);
+  gl_PointSize = 2.0; // points draw at the EFB scale; ignored for other topologies
   v_color = in_color;
   v_tc[0] = in_tc01;
   v_tc[1] = in_tc23;

@@ -1338,6 +1338,69 @@ MPT_TEST(gx_fifo_gpu_efb_copy_mode_keeps_batches_and_records_copies) {
   MPT_CHECK_EQ(img.rgb.size(), 64u * 48u * 3u);
 }
 
+MPT_TEST(os_finds_dol_initial_stack_top_through_init_registers) {
+  mpt::mem::GuestMemory mem;
+  // __start: bl __init_registers; ... ; __init_registers: lis r1,0x8069; ori r1,r1,0x0EC0; blr
+  mem.write_u32(0x80003100u, 0x48000101u);   // bl +0x100 -> 0x80003200
+  mem.write_u32(0x80003104u, 0x4E800020u);   // blr (end of the scanned entry body)
+  mem.write_u32(0x80003200u, 0x3C208069u);   // lis r1, 0x8069
+  mem.write_u32(0x80003204u, 0x60210EC0u);   // ori r1, r1, 0x0EC0
+  mem.write_u32(0x80003208u, 0x4E800020u);
+  MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::find_dol_stack_top(mem, 0x80003100u), 0x80690EC0u);
+  // lis + addi (negative low half) directly in the entry function.
+  mem.write_u32(0x80004000u, 0x3C20806Au);   // lis r1, 0x806A
+  mem.write_u32(0x80004004u, 0x3821FFF0u);   // addi r1, r1, -16
+  MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::find_dol_stack_top(mem, 0x80004000u), 0x8069FFF0u);
+  MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::find_dol_stack_top(mem, 0x80005000u), 0u);
+}
+
+MPT_TEST(gx_fifo_lights_channel0_with_normals) {
+  mpt::gx::GxFifoProcessor fifo;
+  mpt::gx::GxFrameSnapshot snap{};
+  fifo.set_xfb_copy_callback([&](const mpt::gx::GxFrameSnapshot& s) { snap = s; });
+  auto xf = [&](std::uint32_t addr, std::initializer_list<std::uint32_t> words) {
+    fifo.push_write(1u, 0x10u);
+    fifo.push_write(4u, ((static_cast<std::uint32_t>(words.size()) - 1u) << 16) | addr);
+    for (const std::uint32_t w : words) {
+      fifo.push_write(4u, w);
+    }
+  };
+  auto f = [](float x) { return std::bit_cast<std::uint32_t>(x); };
+  // Identity normal matrix 0, white light 0 at (0,0,10), white material, black ambient.
+  xf(0x400u, {f(1), f(0), f(0), f(0), f(1), f(0), f(0), f(0), f(1)});
+  xf(0x603u, {0xFFFFFFFFu});
+  xf(0x60Au, {f(0), f(0), f(10)});
+  xf(0x100Au, {0x00000000u});
+  xf(0x100Cu, {0xFFFFFFFFu});
+  // Color 0: material from register, lighting on, light 0, diffuse clamp, no attenuation.
+  xf(0x100Eu, {0x2u | 0x4u | (2u << 7)});
+  xf(0x1010u, {0x0u});
+  // VAT 0: direct F32 XYZ positions + direct F32 normals.
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x50u);
+  fifo.push_write(4u, (1u << 9) | (1u << 11));
+  fifo.push_write(1u, 0x08u);
+  fifo.push_write(1u, 0x70u);
+  fifo.push_write(4u, 1u | (4u << 1) | (4u << 10));
+  fifo.push_write(1u, 0x90u);
+  fifo.push_write(2u, 3u);
+  auto vtx = [&](float nx, float ny, float nz) {
+    for (const float c : {0.0f, 0.0f, 0.0f, nx, ny, nz}) {
+      fifo.push_write(4u, f(c));
+    }
+  };
+  vtx(0.0f, 0.0f, 1.0f);  // facing the light
+  vtx(0.0f, 0.0f, -1.0f); // facing away
+  vtx(1.0f, 0.0f, 0.0f);  // perpendicular
+  fifo.push_write(1u, 0x61u);
+  fifo.push_write(4u, 0x52004001u);
+  MPT_CHECK_EQ(snap.vertices.size(), 3u);
+  MPT_CHECK_NEAR(snap.vertices[0].color[0], 1.0f, 0.01f);
+  MPT_CHECK_NEAR(snap.vertices[1].color[1], 0.0f, 0.01f);
+  MPT_CHECK_NEAR(snap.vertices[2].color[2], 0.0f, 0.01f);
+  MPT_CHECK_NEAR(snap.vertices[0].color[3], 1.0f, 0.01f); // alpha: unlit material
+}
+
 MPT_TEST(wii_mmio_ai_scnt_and_dsp_mailbox_task_boot) {
   mpt::mem::GuestMemory mem;
   mpt::rt::WiiHardwareMmio mmio;
@@ -1587,6 +1650,45 @@ MPT_TEST(recomp_analyze_and_emit_relocatable_rso) {
   MPT_CHECK(table.find("kRsoModule") != std::string::npos);
   MPT_CHECK(table.find("mpt_gamelib_tables") == std::string::npos);
   std::filesystem::remove_all(tmp_dir);
+}
+
+MPT_TEST(recomp_rso_function_after_imported_tail_branch) {
+  // Text: [0x80] b <import> (external REL24, tail call); [0x84] li r3,0; [0x88] blr.
+  // Data: [0x90] .long text+4 (internal ADDR32): the second function is reached only through it.
+  std::vector<std::uint8_t> b(0xD0, 0);
+  auto w32 = [&](std::size_t off, std::uint32_t v) { mpt::mem::write_be32(b.data() + off, v); };
+  w32(0x08, 3u);
+  w32(0x0C, 0x58u);
+  w32(0x10, 0xC0u);
+  w32(0x14, 6u);
+  b[0x20] = 1;
+  w32(0x24, 0u);
+  w32(0x30, 0xA0u); // internal relocations
+  w32(0x34, 12u);
+  w32(0x38, 0xACu); // external relocations
+  w32(0x3C, 12u);
+  w32(0x58 + 8, 0x80u);
+  w32(0x58 + 12, 0x0Cu);
+  w32(0x58 + 16, 0x90u);
+  w32(0x58 + 20, 0x04u);
+  w32(0x80, 0x48000000u);
+  w32(0x84, 0x38600000u);
+  w32(0x88, 0x4E800020u);
+  w32(0xA0, 0x90u);
+  w32(0xA4, (1u << 8) | 1u); // ADDR32 -> section 1 + 4
+  w32(0xA8, 0x04u);
+  w32(0xAC, 0x80u);
+  w32(0xB0, (0u << 8) | 10u); // REL24 -> import 0
+  w32(0xB4, 0u);
+  const char name[] = "u.plf";
+  std::copy(std::begin(name), std::end(name), b.begin() + 0xC0);
+  mpt::disc::RsoImage rso;
+  std::string err;
+  MPT_CHECK(rso.parse(b, &err));
+  const auto analysis = mpt::recomp::analyze_rso(rso, b, 0x40000000u);
+  MPT_CHECK(analysis.reloc.sites.at(0x40000080u) == mpt::recomp::RelocSiteKind::ExtBranch);
+  MPT_CHECK(analysis.find_function(0x40000080u) != nullptr);
+  MPT_CHECK(analysis.find_function(0x40000084u) != nullptr); // not merged into the tail call
 }
 
 MPT_TEST(rso_binder_binds_linked_module_and_resolves_veneers) {

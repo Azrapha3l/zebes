@@ -408,8 +408,8 @@ VkPipeline GxVulkanRenderer::create_blit_pipeline(VkFormat color_format) {
   return pipe;
 }
 
-// Pipelines differ only by blend mode (key: bit 0 enable, bits 1..3 source, 4..6 destination);
-// depth test/write/compare are dynamic state.
+// Pipelines differ by blend mode (key: bit 0 enable, bits 1..3 source, 4..6 destination) and
+// topology (bits 8..9: triangles, lines, points); depth test/write/compare are dynamic state.
 VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   if (const auto it = m_gx_pipelines.find(blend_key); it != m_gx_pipelines.end()) {
     return it->second;
@@ -440,7 +440,10 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   vi.pVertexAttributeDescriptions = attrs;
   VkPipelineInputAssemblyStateCreateInfo ia{};
   ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-  ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+  const std::uint32_t topology = (blend_key >> 8) & 3u;
+  ia.topology = topology == 1u   ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                : topology == 2u ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                                 : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
   VkPipelineViewportStateCreateInfo vp{};
   vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
   vp.viewportCount = 1;
@@ -709,7 +712,24 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
         push_vertex(base + q + 3u);
       }
       break;
-    default: // lines and points are not drawn yet
+    case 0xA8u: // LINES
+      for (std::uint32_t l = 0; l + 1u < cnt; l += 2u) {
+        push_vertex(base + l);
+        push_vertex(base + l + 1u);
+      }
+      break;
+    case 0xB0u: // LINESTRIP
+      for (std::uint32_t i = 1; i < cnt; ++i) {
+        push_vertex(base + i - 1u);
+        push_vertex(base + i);
+      }
+      break;
+    case 0xB8u: // POINTS
+      for (std::uint32_t i = 0; i < cnt; ++i) {
+        push_vertex(base + i);
+      }
+      break;
+    default:
       break;
     }
     const std::uint32_t out_count = static_cast<std::uint32_t>(frame->vertices.size()) - out_first;
@@ -724,6 +744,11 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
     d.z_func = batch.z_func;
     d.z_update = batch.z_update;
     d.blend_key = batch.blend ? (1u | ((batch.blend_src & 7u) << 1) | ((batch.blend_dst & 7u) << 4)) : 0u;
+    if (batch.primitive == 0xA8u || batch.primitive == 0xB0u) {
+      d.blend_key |= 1u << 8;
+    } else if (batch.primitive == 0xB8u) {
+      d.blend_key |= 2u << 8;
+    }
     if (batch.tev >= 0 && static_cast<std::size_t>(batch.tev) < snap.tev_states.size() && have_tc) {
       const auto& st = snap.tev_states[static_cast<std::size_t>(batch.tev)];
       d.tev = static_cast<std::uint32_t>(batch.tev);

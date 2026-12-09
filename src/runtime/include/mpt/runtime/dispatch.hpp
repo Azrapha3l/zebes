@@ -61,6 +61,12 @@ public:
     m_profile_hi = hi;
     m_profile_counts.clear();
   }
+  // Diagnostics (--watch-u32): checks a guest word at every call entry and return and logs the
+  // innermost function (or caller body) that changed it, with the guest call stack.
+  void set_watch_u32(std::uint32_t addr) noexcept {
+    m_watch_addr = addr;
+    m_watch_valid = false;
+  }
   const std::unordered_map<std::uint32_t, std::uint64_t>& profile_counts() const noexcept {
     return m_profile_counts;
   }
@@ -128,6 +134,11 @@ private:
   std::uint32_t m_profile_lo = 0;
   std::uint32_t m_profile_hi = 0;
   mutable std::unordered_map<std::uint32_t, std::uint64_t> m_profile_counts;
+  std::uint32_t m_watch_addr = 0;
+  mutable std::uint32_t m_watch_last = 0;
+  mutable bool m_watch_valid = false;
+  mutable std::uint32_t m_watch_reports = 0;
+  void watch_check(mpt::mem::GuestMemory& mem, const PpcContext& ctx, std::uint32_t target, bool on_return) const;
   mutable std::atomic<bool> m_stop_requested{false};
   mutable std::mutex m_stop_mutex;
   mutable std::string m_stop_reason;

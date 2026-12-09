@@ -30,6 +30,10 @@ public:
   std::uint32_t alloc_mem1_bump(std::uint32_t size, std::uint32_t align = 32);
 
   // Read null-terminated guest string safely.
+  // The initial stack pointer an SDK DOL loads in `__init_registers` (`lis r1,hi` + `ori/addi
+  // r1,r1,lo`, in the entry function or a function it calls first). The stack lies after .bss, so
+  // the MEM1 arena must start above it. 0 if not found.
+  static std::uint32_t find_dol_stack_top(const mpt::mem::GuestMemory& mem, std::uint32_t entry);
   static std::string read_guest_cstr(const mpt::mem::GuestMemory& mem,
                                      std::uint32_t addr,
                                      std::size_t max_len = 512);

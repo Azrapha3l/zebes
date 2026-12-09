@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdio>
 #include <functional>
+#include <map>
 #include <optional>
 #include <queue>
 #include <set>
@@ -140,7 +141,10 @@ using DataReader = std::function<std::optional<std::uint32_t>(std::uint32_t)>;
 //   cmplwi rC, N ; bgt default ; lis rA, hi ; ... addi rA, rA, lo ; lwzx rT, rA, rI ; mtctr rT ; bctr
 // The table holds N + 1 text addresses inside the switching function; they must not be taken for
 // function starts (an entry right after a tail-call `b` otherwise looks like one).
-std::set<std::uint32_t> find_switch_table_entries(const AnalysisResult& res, const DataReader& read_data) {
+// `imm_targets` (relocatable modules): instruction address -> full address its ADDR16 relocation
+// materializes, since the unlinked `lis`/`addi` immediates are 0.
+std::set<std::uint32_t> find_switch_table_entries(const AnalysisResult& res, const DataReader& read_data,
+                                                  const std::map<std::uint32_t, std::uint32_t>* imm_targets) {
   std::set<std::uint32_t> entries;
   if (!read_data) {
     return entries;
@@ -172,8 +176,17 @@ std::set<std::uint32_t> find_switch_table_entries(const AnalysisResult& res, con
       std::optional<std::uint32_t> lo;
       std::optional<std::uint32_t> hi;
       std::optional<std::uint32_t> bound;
+      std::optional<std::uint32_t> reloc_table;
       for (int k = lwzx_at - 1; k >= 0 && k >= lwzx_at - kWindow; --k) {
         const PpcInsn insn = decode_ppc(sec.words[static_cast<std::size_t>(k)]);
+        const std::uint32_t at = sec.base_addr + static_cast<std::uint32_t>(k) * 4u;
+        if (imm_targets != nullptr && !reloc_table &&
+            ((insn.op == PpcOp::Addi && insn.rd == ra && insn.ra == ra) ||
+             (insn.op == PpcOp::Addis && insn.rd == ra && insn.ra == 0))) {
+          if (const auto it = imm_targets->find(at); it != imm_targets->end()) {
+            reloc_table = it->second;
+          }
+        }
         if (!lo && insn.op == PpcOp::Addi && insn.rd == ra && insn.ra == ra) {
           lo = static_cast<std::uint32_t>(insn.simm);
         } else if (!hi && insn.op == PpcOp::Addis && insn.rd == ra && insn.ra == 0) {
@@ -184,10 +197,10 @@ std::set<std::uint32_t> find_switch_table_entries(const AnalysisResult& res, con
           break;
         }
       }
-      if (!hi) {
+      if (!hi && !reloc_table) {
         continue;
       }
-      const std::uint32_t table = *hi + lo.value_or(0u);
+      const std::uint32_t table = reloc_table ? *reloc_table : *hi + lo.value_or(0u);
       const std::uint32_t count = bound ? std::min<std::uint32_t>(*bound + 1u, 1024u) : 256u;
       const std::uint32_t bctr_addr = sec.base_addr + static_cast<std::uint32_t>(i * 4u);
       for (std::uint32_t e = 0; e < count; ++e) {
@@ -208,7 +221,8 @@ std::set<std::uint32_t> find_switch_table_entries(const AnalysisResult& res, con
 void analyze_core(AnalysisResult& res,
                   std::set<std::uint32_t> func_starts,
                   const std::vector<std::uint32_t>& raw_data_words,
-                  const DataReader& read_data = {}) {
+                  const DataReader& read_data = {},
+                  const std::map<std::uint32_t, std::uint32_t>* imm_targets = nullptr) {
   std::sort(res.text_sections.begin(), res.text_sections.end(),
             [](const TextSectionData& a, const TextSectionData& b) {
               return a.base_addr < b.base_addr;
@@ -268,7 +282,7 @@ void analyze_core(AnalysisResult& res,
     }
   }
 
-  const std::set<std::uint32_t> switch_entries = find_switch_table_entries(res, read_data);
+  const std::set<std::uint32_t> switch_entries = find_switch_table_entries(res, read_data, imm_targets);
   res.census.switch_table_entries = switch_entries.size();
 
   // Pass 2: Collect all .data pointers into .text and iteratively discover function starts
@@ -360,6 +374,12 @@ void analyze_core(AnalysisResult& res,
               prev.aa ? static_cast<std::uint32_t>(prev.li)
                       : ((ptr - 4u) + static_cast<std::uint32_t>(prev.li));
           if (func_starts.contains(tail_target)) {
+            is_entry = true;
+          }
+          // Relocatable modules: an imported `b` (REL24 to another module) is a tail call out of
+          // the module, so the word after it starts another function.
+          if (const auto site = res.reloc.sites.find(ptr - 4u);
+              res.reloc.enabled && site != res.reloc.sites.end() && site->second == RelocSiteKind::ExtBranch) {
             is_entry = true;
           }
         }
@@ -689,6 +709,8 @@ AnalysisResult analyze_rso(const mpt::disc::RsoImage& rso,
 
   std::set<std::uint32_t> func_starts;
   std::vector<std::uint32_t> raw_ptrs;
+  std::map<std::uint32_t, std::uint32_t> imm_targets;  // lis/addi site -> materialized address
+  std::map<std::uint32_t, std::uint32_t> addr32_words; // data word -> linked value (jump tables)
   for (const auto& [idx, off] : {std::pair{hdr.prolog_section, hdr.prolog_offset},
                                  std::pair{hdr.epilog_section, hdr.epilog_offset},
                                  std::pair{hdr.unresolved_section, hdr.unresolved_offset}}) {
@@ -727,14 +749,20 @@ AnalysisResult analyze_rso(const mpt::disc::RsoImage& rso,
     case mpt::disc::kRsoRelAddr16Ha:
       if (site_in_text || res.is_in_text((site - 2u) & ~3u)) {
         res.reloc.sites[(site - 2u) & ~3u] = RelocSiteKind::Imm16;
+        if (target) {
+          imm_targets[(site - 2u) & ~3u] = *target;
+        }
       }
       if (r.type == mpt::disc::kRsoRelAddr16Lo && target && res.is_in_text(*target)) {
         raw_ptrs.push_back(*target); // address of a function materialized via lis/addi
       }
       break;
     case mpt::disc::kRsoRelAddr32:
+      if (target) {
+        addr32_words[site] = *target;
+      }
       if (target && res.is_in_text(*target)) {
-        raw_ptrs.push_back(*target); // vtables, callback tables, .ctors/.dtors
+        raw_ptrs.push_back(*target); // vtables, callback tables, .ctors/.dtors, jump tables
       }
       break;
     default:
@@ -770,7 +798,14 @@ AnalysisResult analyze_rso(const mpt::disc::RsoImage& rso,
   }
 
   res.entry_point = func_starts.empty() ? res.text_sections.front().base_addr : *func_starts.begin();
-  analyze_core(res, std::move(func_starts), raw_ptrs);
+  // Jump tables: their entries are ADDR32-relocated data words, the table address an ADDR16 pair.
+  const DataReader read_linked = [&addr32_words](std::uint32_t addr) -> std::optional<std::uint32_t> {
+    if (const auto it = addr32_words.find(addr); it != addr32_words.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  };
+  analyze_core(res, std::move(func_starts), raw_ptrs, read_linked, &imm_targets);
   return res;
 }
 
