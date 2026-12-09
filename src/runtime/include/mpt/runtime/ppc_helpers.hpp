@@ -340,6 +340,32 @@ inline std::uint32_t ppc_read_tbl(PpcContext& ctx) noexcept {
   return ctx.tbl;
 }
 
+// Locked L1 cache DMA (mtspr DMA_L with the trigger bit, bit 1). DMA_U holds the physical memory
+// address (bits 31..5) and the length's upper five bits; DMA_L the locked-cache address (bits 31..5),
+// the direction (bit 4: 1 = memory -> cache) and the length's lower two bits, in 32-byte lines
+// (0 = 128). The transfer completes at once, so the DMA queue is always empty (HID2 DMAQL = 0).
+inline void ppc_cache_dma(PpcContext& ctx, mpt::mem::GuestMemory& mem, std::uint32_t dma_l) {
+  ctx.dma_l = dma_l & ~3u; // trigger and flush read back as done
+  if ((dma_l & 2u) == 0u) {
+    return;
+  }
+  std::uint32_t lines = ((ctx.dma_u & 0x1Fu) << 2) | ((dma_l >> 2) & 3u);
+  if (lines == 0u) {
+    lines = 128u;
+  }
+  const std::uint32_t bytes = lines * 32u;
+  const std::uint32_t mem_addr = (ctx.dma_u & 0x1FFFFFE0u) | 0x80000000u;
+  const std::uint32_t lc_addr = dma_l & ~31u;
+  std::uint8_t buf[128u * 32u];
+  if ((dma_l & 0x10u) != 0u) {
+    mem.read_bytes(mem_addr, buf, bytes);
+    mem.write_bytes(lc_addr, buf, bytes);
+  } else {
+    mem.read_bytes(lc_addr, buf, bytes);
+    mem.write_bytes(mem_addr, buf, bytes);
+  }
+}
+
 inline std::uint32_t ppc_read_tbu(PpcContext& ctx) noexcept {
   (void)ppc_read_tbl(ctx);
   return ctx.tbu;

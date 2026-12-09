@@ -75,6 +75,9 @@ private:
     std::uint32_t ksel[8];
     float regs[16];
     float konst[16];
+    std::uint32_t icmd[16];
+    std::uint32_t imtx[12]; // nine used
+    std::uint32_t iref[4];  // RAS1_SS0, RAS1_SS1, RAS1_IREF, indirect stage count
   };
   struct TexRef {
     std::uint64_t hash = 0;

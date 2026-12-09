@@ -1314,6 +1314,9 @@ MPT_TEST(gx_fifo_gpu_efb_copy_mode_keeps_batches_and_records_copies) {
     }
   };
   triangle();
+  bp(0x40000011u); // z enable + update
+  bp(0x41000018u); // color + alpha update
+  bp(0x4F0000FFu); // clear color R = 1
   // EFB -> texture copy of 64x64 at (0,0) to 0x00100000, half size, clearing.
   bp(0x49000000u);
   bp(0x4A000000u | 63u | (63u << 10));
@@ -1323,14 +1326,20 @@ MPT_TEST(gx_fifo_gpu_efb_copy_mode_keeps_batches_and_records_copies) {
   bp(0x52004001u); // to XFB
   MPT_CHECK_EQ(callbacks, 1);
   MPT_CHECK(snap.efb_space);
-  MPT_CHECK_EQ(snap.batches.size(), 2u); // the cleared batch stays for the GPU copy
-  MPT_CHECK_EQ(snap.present_first_batch, 1u);
+  // The clear only covers the copied 64x64 rectangle: a draw between the two triangles.
+  MPT_CHECK_EQ(snap.batches.size(), 3u);
+  MPT_CHECK_EQ(snap.present_first_batch, 0u);
+  MPT_CHECK_EQ(snap.batches[1].vertex_count, 4u);
+  MPT_CHECK(snap.batches[1].z_update);
+  MPT_CHECK_NEAR(snap.vertices[snap.batches[1].first_vertex].color[0], 1.0f, 1e-6f);
+  MPT_CHECK_NEAR(snap.vertices[snap.batches[1].first_vertex + 2u].pos[0], 2.0f * 64.0f / 640.0f - 1.0f, 1e-5f);
+  MPT_CHECK_EQ(fifo.stats().efb_rect_clears, 1u);
   MPT_CHECK_EQ(snap.efb_copies.size(), 1u);
   MPT_CHECK_EQ(snap.efb_copies[0].batch_end, 1u);
   MPT_CHECK_EQ(snap.efb_copies[0].width, 64u);
   MPT_CHECK_EQ(snap.efb_copies[0].dest, 0x00100000u);
   MPT_CHECK(snap.efb_copies[0].half);
-  MPT_CHECK(snap.efb_copies[0].clear);
+  MPT_CHECK(!snap.efb_copies[0].clear); // cleared by the rectangle draw
   MPT_CHECK_EQ(fifo.stats().efb_copies_rendered, 0u); // nothing rasterized on the CPU
   // The CPU rasterizer maps an EFB-space snapshot onto the XFB rectangle itself.
   const auto img = mpt::gx::rasterize_snapshot(snap, 64u, 48u);
@@ -1352,6 +1361,31 @@ MPT_TEST(os_finds_dol_initial_stack_top_through_init_registers) {
   mem.write_u32(0x80004004u, 0x3821FFF0u);   // addi r1, r1, -16
   MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::find_dol_stack_top(mem, 0x80004000u), 0x8069FFF0u);
   MPT_CHECK_EQ(mpt::rt::WiiOsRuntime::find_dol_stack_top(mem, 0x80005000u), 0u);
+}
+
+MPT_TEST(ppc_locked_cache_dma_moves_lines_both_ways) {
+  mpt::mem::GuestMemory mem;
+  mpt::rt::PpcContext ctx;
+  for (std::uint32_t i = 0; i < 64u; ++i) {
+    mem.write_u8(0x80100000u + i, static_cast<std::uint8_t>(i + 1u));
+  }
+  // Load two lines from physical 0x00100000 into the locked cache at 0xE0000040.
+  ctx.dma_u = 0x00100000u | 0u;                       // length high bits 0
+  mpt::rt::ppc_cache_dma(ctx, mem, 0xE0000040u | 0x10u | (2u << 2) | 2u);
+  MPT_CHECK_EQ(mem.read_u8(0xE0000040u), 1u);
+  MPT_CHECK_EQ(mem.read_u8(0xE000007Fu), 64u);
+  MPT_CHECK_EQ(ctx.dma_l & 3u, 0u); // trigger reads back as done
+  // Store one line back to MEM2 (physical 0x10200000).
+  mem.write_u8(0xE0000040u, 0xAAu);
+  ctx.dma_u = 0x10200000u;
+  mpt::rt::ppc_cache_dma(ctx, mem, 0xE0000040u | (1u << 2) | 2u);
+  MPT_CHECK_EQ(mem.read_u8(0x90200000u), 0xAAu);
+  MPT_CHECK_EQ(mem.read_u8(0x9020001Fu), 32u);
+  MPT_CHECK_EQ(mem.read_u8(0x90200020u), 0u); // only one line
+  // Without the trigger bit nothing moves.
+  mem.write_u8(0xE0000040u, 0x55u);
+  mpt::rt::ppc_cache_dma(ctx, mem, 0xE0000040u | (1u << 2));
+  MPT_CHECK_EQ(mem.read_u8(0x90200000u), 0xAAu);
 }
 
 MPT_TEST(gx_fog_amount_follows_bp_fog_registers) {

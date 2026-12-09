@@ -59,6 +59,10 @@ struct PpcContext {
   // Timebase ticks added per mftb read. 64 keeps deterministic runs moving through busy-waits;
   // the real-time clock sets 1 and raises TB to host time itself (see GuestClock).
   std::uint32_t tb_read_step = 64;
+
+  // Locked-cache DMA registers (SPR 922 DMA_U, 923 DMA_L); see ppc_cache_dma.
+  std::uint32_t dma_u = 0;
+  std::uint32_t dma_l = 0;
 };
 
 } // namespace mpt::rt

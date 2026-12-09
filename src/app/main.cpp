@@ -92,6 +92,7 @@ struct CliOptions {
     bool stick = false;      // ",s" suffix: sets the Nunchuk stick instead of the pointer (windowed runs)
   };
   std::vector<PointerStep> wpad_script;
+  std::vector<std::uint32_t> dump_batches; // --dump-batches n1,n2,..: also write each dumped frame cut after n batches
   std::uint32_t profile_hi = 0;
   std::filesystem::path dump_frames_dir; // --dump-frames <dir>: software-rasterized PPMs of XFB copies
   std::filesystem::path dump_audio;      // --dump-audio <file.wav>: record the AI DMA output
@@ -157,6 +158,12 @@ CliOptions parse_cli(int argc, char** argv) {
         }
         opts.wpad_script.push_back(step);
         p = (e != nullptr && *e == ';') ? e + 1 : nullptr;
+      }
+    } else if (std::strcmp(argv[i], "--dump-batches") == 0 && i + 1 < argc) {
+      for (const char* p = argv[++i]; p != nullptr && *p != '\0';) {
+        char* e = nullptr;
+        opts.dump_batches.push_back(static_cast<std::uint32_t>(std::strtoul(p, &e, 10)));
+        p = (e != nullptr && *e == ',') ? e + 1 : nullptr;
       }
     } else if (std::strcmp(argv[i], "--wpad-hold") == 0 && i + 1 < argc) {
       opts.wpad_hold = static_cast<std::uint16_t>(std::strtoul(argv[++i], nullptr, 16));
@@ -391,6 +398,15 @@ int main(int argc, char** argv) {
     if (mpt::gx::write_ppm((cli.dump_frames_dir / name).string(), img)) {
       frames_dumped.fetch_add(1, std::memory_order_relaxed);
     }
+    for (const std::uint32_t cut : cli.dump_batches) {
+      if (cut >= snap.batches.size()) {
+        continue;
+      }
+      mpt::gx::GxFrameSnapshot part = snap;
+      part.batches.resize(cut);
+      std::snprintf(name, sizeof(name), "frame_%06llu_b%u.ppm", static_cast<unsigned long long>(snap.frame_index), cut);
+      mpt::gx::write_ppm((cli.dump_frames_dir / name).string(), mpt::gx::rasterize_snapshot(part));
+    }
     // Batch summary next to the image: primitive, vertex count, texture, z mode, first vertex.
     std::snprintf(name, sizeof(name), "frame_%06llu.txt", static_cast<unsigned long long>(snap.frame_index));
     if (std::FILE* f = std::fopen((cli.dump_frames_dir / name).string().c_str(), "w")) {
@@ -409,6 +425,21 @@ int main(int argc, char** argv) {
           const auto& v = snap.vertices[b.first_vertex];
           std::fprintf(f, " v0=(%.2f,%.2f,%.2f) rgba=(%.2f,%.2f,%.2f,%.2f) uv=(%.3f,%.3f)", v.pos[0], v.pos[1],
                        v.pos[2], v.color[0], v.color[1], v.color[2], v.color[3], v.uv[0], v.uv[1]);
+        }
+        std::fprintf(f, " cm=%04X/%03X", b.cmode0 & 0xFFFFu, b.cmode1 & 0x1FFu);
+        if (b.tev >= 0 && static_cast<std::size_t>(b.tev) < snap.tev_states.size()) {
+          const auto& t = snap.tev_states[static_cast<std::size_t>(b.tev)];
+          std::fprintf(f, " tev=%u", t.num_stages);
+          for (std::uint32_t s = 0; s < t.num_stages && s < 16u; ++s) {
+            std::fprintf(f, " [%06X %06X %03X]", t.color_env[s] & 0xFFFFFFu, t.alpha_env[s] & 0xFFFFFFu,
+                         (t.order[s / 2u] >> ((s & 1u) ? 12u : 0u)) & 0xFFFu);
+          }
+          std::fprintf(f, " maps=%d,%d,%d,%d c0=(%.2f,%.2f,%.2f) k=", t.texture[0], t.texture[1], t.texture[2],
+                       t.texture[3], t.regs[1][0], t.regs[1][1], t.regs[1][2]);
+          for (const auto& k : t.konst) {
+            std::fprintf(f, "(%.2f,%.2f,%.2f,%.2f)", k[0], k[1], k[2], k[3]);
+          }
+          std::fprintf(f, " ksel=%06X,%06X", t.ksel[0] & 0xFFFFFFu, t.ksel[1] & 0xFFFFFFu);
         }
         if (((b.fog[3] >> 21) & 7u) != 0u) {
           std::fprintf(f, " fog=%06X/%06X/%02X/%06X/%06X zr=%.0f far=%.0f", b.fog[0] & 0xFFFFFFu, b.fog[1] & 0xFFFFFFu,

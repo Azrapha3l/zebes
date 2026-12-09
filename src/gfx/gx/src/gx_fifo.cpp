@@ -683,6 +683,21 @@ std::int32_t GxFifoProcessor::capture_tev() {
   st.regs = m_tev_regs;
   st.konst = m_tev_konst;
   st.alpha_compare = m_bp_regs[0xF3u];
+  st.num_ind_stages = std::min<std::uint32_t>((m_bp_regs[0x00u] >> 16) & 7u, 4u);
+  for (std::uint32_t s = 0; s < 16u; ++s) {
+    st.ind_cmd[s] = s < st.num_stages ? m_bp_regs[0x10u + s] & 0x1FFFFFu : 0u;
+  }
+  for (std::uint32_t k = 0; k < 9u; ++k) {
+    st.ind_mtx[k] = m_bp_regs[0x06u + k];
+  }
+  st.ind_scale = {m_bp_regs[0x25u], m_bp_regs[0x26u]};
+  st.ind_ref = m_bp_regs[0x27u];
+  for (std::uint32_t i = 0; i < st.num_ind_stages; ++i) {
+    const std::uint32_t map = (st.ind_ref >> (6u * i)) & 7u;
+    if (st.texture[map] < 0) {
+      st.texture[map] = texmap_texture(map, st.wrap_s[map], st.wrap_t[map]);
+    }
+  }
   for (std::uint32_t s = 0; s < st.num_stages; ++s) {
     const std::uint32_t order = st.order[s / 2u] >> ((s & 1u) ? 12u : 0u);
     const std::uint32_t map = order & 7u;
@@ -850,6 +865,47 @@ void GxFifoProcessor::capture_efb_copy(std::uint32_t copy_cmd) {
   ++m_stats.efb_copies_rendered;
 }
 
+bool GxFifoProcessor::push_clear_rect(std::uint32_t left, std::uint32_t top, std::uint32_t width,
+                                      std::uint32_t height) {
+  const bool color = (m_bp_regs[0x41u] & 0x8u) != 0u;
+  const bool depth = (m_bp_regs[0x40u] & 0x10u) != 0u;
+  if (!color) {
+    // Not expressible as a draw (the renderers always write color): the caller clears the whole EFB.
+    MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Warn, "gx_clear_no_color", 0,
+                  "EFB copy clear with color update off: whole EFB cleared (depth update {})", depth);
+    return false;
+  }
+  // Batch matrices map to the EFB as NDC = 2 * pixel / size - 1 (Vulkan: y down, depth 0..1).
+  const float x0 = 2.0f * static_cast<float>(left) / kEfbWidth - 1.0f;
+  const float x1 = 2.0f * static_cast<float>(left + width) / kEfbWidth - 1.0f;
+  const float y0 = 2.0f * static_cast<float>(top) / kEfbHeight - 1.0f;
+  const float y1 = 2.0f * static_cast<float>(top + height) / kEfbHeight - 1.0f;
+  const float z = static_cast<float>(m_bp_regs[0x51u] & 0xFFFFFFu) / 16777215.0f;
+  GxDrawBatch batch{};
+  batch.primitive = 0xA0u; // triangle fan
+  batch.first_vertex = static_cast<std::uint32_t>(m_pending_vertices.size());
+  batch.vertex_count = 4u;
+  batch.mvp = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+  batch.z_enable = depth;
+  batch.z_func = 7u; // always
+  batch.z_update = depth;
+  batch.cmode0 = 0x18u;
+  const float corners[4][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+  for (const auto& c : corners) {
+    GxVertex v{};
+    v.pos = {c[0], c[1], z};
+    v.color = m_clear_color;
+    v.color1 = m_clear_color;
+    m_pending_vertices.push_back(v);
+    if (m_decode_textures) {
+      m_pending_texcoords.push_back(GxTexCoords{});
+    }
+  }
+  m_pending_batches.push_back(batch);
+  ++m_stats.efb_rect_clears;
+  return true;
+}
+
 void GxFifoProcessor::call_display_list(std::uint32_t addr, std::uint32_t size, int depth) {
   if (depth > 0) {
     return; // nested display lists are ignored by the command processor
@@ -911,6 +967,12 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       // EFB -> texture copy: what was drawn so far became a texture; it only stays in the EFB
       // (and so in the presented frame) when the copy does not clear.
       ++m_stats.efb_texture_copies;
+      MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Info, "gx_efb_copy_dest",
+                    (m_bp_regs[0x4Bu] & 0x00FFFFFFu) << 5,
+                    "EFB copy -> 0x{:08X}: cmd 0x{:06X} (format {}, intensity {}, half {}, clear {}) rect {:X}/{:X} "
+                    "pixel format {}",
+                    (m_bp_regs[0x4Bu] & 0x00FFFFFFu) << 5, val, ((val >> 4) & 7u) | (((val >> 3) & 1u) << 3),
+                    (val >> 15) & 1u, (val >> 9) & 1u, clear, m_bp_regs[0x49u], m_bp_regs[0x4Au], m_bp_regs[0x43u] & 7u);
       if (m_decode_textures && m_gpu_efb_copies) {
         // Recorded for the GPU renderer; every batch stays in the frame, in EFB space.
         const std::uint32_t tl = m_bp_regs[0x49u];
@@ -934,7 +996,14 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
           // sample the new contents through the same texture entry.
           m_pending_efb_copies.push_back(c);
         }
-        if (clear) {
+        const bool had_copy =
+            !m_pending_efb_copies.empty() && m_pending_efb_copies.back().batch_end == m_pending_batches.size();
+        if (clear && push_clear_rect(m_bp_regs[0x49u] & 0x3FFu, (m_bp_regs[0x49u] >> 10) & 0x3FFu,
+                                     (m_bp_regs[0x4Au] & 0x3FFu) + 1u, ((m_bp_regs[0x4Au] >> 10) & 0x3FFu) + 1u)) {
+          if (had_copy) {
+            m_pending_efb_copies.back().clear = false; // cleared by the rectangle draw instead
+          }
+        } else if (clear) {
           m_present_first_batch = static_cast<std::uint32_t>(m_pending_batches.size());
         }
         return;
@@ -942,7 +1011,8 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
       if (m_decode_textures) {
         capture_efb_copy(val);
       }
-      if (clear) {
+      if (clear && !push_clear_rect(m_bp_regs[0x49u] & 0x3FFu, (m_bp_regs[0x49u] >> 10) & 0x3FFu,
+                                    (m_bp_regs[0x4Au] & 0x3FFu) + 1u, ((m_bp_regs[0x4Au] >> 10) & 0x3FFu) + 1u)) {
         m_pending_vertices.clear();
         m_pending_batches.clear();
         m_pending_textures.clear();
@@ -1085,6 +1155,8 @@ std::size_t GxFifoProcessor::process(const std::uint8_t* data, std::size_t avail
       batch.z_func = static_cast<std::uint8_t>((zmode >> 1) & 7u);
       batch.z_update = (zmode & 0x10u) != 0u;
       const std::uint32_t cmode0 = m_bp_regs[0x41u];
+      batch.cmode0 = cmode0 & 0xFFFFFFu;
+      batch.cmode1 = m_bp_regs[0x42u] & 0xFFFFFFu;
       batch.blend = (cmode0 & 1u) != 0u;
       batch.blend_dst = static_cast<std::uint8_t>((cmode0 >> 5) & 7u);
       batch.blend_src = static_cast<std::uint8_t>((cmode0 >> 8) & 7u);

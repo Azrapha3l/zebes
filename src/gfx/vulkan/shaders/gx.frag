@@ -16,6 +16,9 @@ struct Tev {
   uvec4 ksel[2];
   vec4 regs[4];  // PREV, C0, C1, C2
   vec4 konst[4]; // K0..K3
+  uvec4 icmd[4]; // IND_CMD per stage (BP 0x10 + s)
+  uvec4 imtx[3]; // indirect matrices (BP 0x06..0x0E), nine used
+  uvec4 iref;    // x, y: RAS1_SS0/SS1, z: RAS1_IREF, w: indirect stage count
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer TevBuffer {
@@ -94,6 +97,21 @@ vec4 sample_map(uint m, vec2 uv) {
   }
 }
 
+ivec2 map_size(uint m) {
+  switch (m) {
+  case 0u: return textureSize(tex[0], 0);
+  case 1u: return textureSize(tex[1], 0);
+  case 2u: return textureSize(tex[2], 0);
+  case 3u: return textureSize(tex[3], 0);
+  case 4u: return textureSize(tex[4], 0);
+  case 5u: return textureSize(tex[5], 0);
+  case 6u: return textureSize(tex[6], 0);
+  default: return textureSize(tex[7], 0);
+  }
+}
+
+int s11(uint v) { return int(v << 21) >> 21; }
+
 int to8(float v) { return int(round(clamp(v, 0.0, 1.0) * 255.0)); }
 
 bool compare(uint func, int a, int ref) {
@@ -154,6 +172,23 @@ void main() {
   uvec4 ksel2[2] = tevs[pc.tev].ksel;
   uvec4 hdr = tevs[pc.tev].hdr;
 
+  // Indirect texture lookups (s, t, u = alpha, blue, green as 0..255), one per indirect stage.
+  uvec4 iref = tevs[pc.tev].iref;
+  uint num_ind = min(iref.w, 4u);
+  ivec3 iind[4] = ivec3[4](ivec3(0), ivec3(0), ivec3(0), ivec3(0));
+  for (uint i = 0u; i < num_ind; ++i) {
+    uint imap = (iref.z >> (6u * i)) & 7u;
+    uint icoord = (iref.z >> (6u * i + 3u)) & 7u;
+    uint sc = (i < 2u ? iref.x : iref.y) >> (8u * (i & 1u));
+    vec2 uv = coord(icoord) / vec2(float(1u << (sc & 0xFu)), float(1u << ((sc >> 4) & 0xFu)));
+    vec4 c = ((hdr.z >> imap) & 1u) != 0u ? sample_map(imap, uv) : vec4(0.0);
+    iind[i] = ivec3(to8(c.a), to8(c.b), to8(c.g));
+  }
+  uvec4 icmd4[4] = tevs[pc.tev].icmd;
+  uvec4 imtx4[3] = tevs[pc.tev].imtx;
+  ivec2 prev_coord = ivec2(0);
+  int alphabump = 0;
+
   vec4 res = reg[0];
   uint stages = clamp(hdr.x, 1u, 16u);
   for (uint s = 0u; s < stages; ++s) {
@@ -164,10 +199,60 @@ void main() {
     uint ce = w16(cenv, s);
     uint ae = w16(aenv4, s);
 
+    // Texture coordinate, with indirect offsets in fixed point (1/128 texel of this stage's map).
+    uint ic = w16(icmd4, s);
+    vec2 uv_s = coord(tc);
+    if (ic != 0u || num_ind != 0u) {
+      vec2 dims = vec2(max(map_size(map), ivec2(1))) * 128.0;
+      ivec2 fp = ivec2(floor(uv_s * dims));
+      uint bt = ic & 3u;
+      uint fmt = (ic >> 2) & 3u;
+      bool has_ind = bt < num_ind;
+      ivec2 trans = ivec2(0);
+      if (has_ind && ((ic >> 7) & 3u) != 0u) {
+        uint bs = (ic >> 7) & 3u;
+        int ashift = fmt == 0u ? 0 : int(6u - fmt);
+        alphabump = (iind[bt][bs - 1u] << ashift) & 248;
+      }
+      uint midx = (ic >> 9) & 3u;
+      if (has_ind && midx != 0u) {
+        ivec3 crd = iind[bt] >> (fmt == 0u ? 0 : int(2u + fmt));
+        int badd = fmt == 0u ? -128 : 1;
+        if (((ic >> 4) & 1u) != 0u) crd.x += badd;
+        if (((ic >> 5) & 1u) != 0u) crd.y += badd;
+        if (((ic >> 6) & 1u) != 0u) crd.z += badd;
+        uint base = (midx - 1u) * 3u;
+        uint ra = imtx4[base / 4u][base % 4u];
+        uint rb = imtx4[(base + 1u) / 4u][(base + 1u) % 4u];
+        uint rc = imtx4[(base + 2u) / 4u][(base + 2u) % 4u];
+        int scale = int(((ra >> 22) & 3u) | (((rb >> 22) & 3u) << 2) | (((rc >> 22) & 1u) << 4));
+        int wsh = 17 - scale;
+        uint mid = (ic >> 11) & 3u;
+        if (mid == 0u) {
+          trans = ivec2(s11(ra) * crd.x + s11(rb) * crd.y + s11(rc) * crd.z,
+                        s11(ra >> 11) * crd.x + s11(rb >> 11) * crd.y + s11(rc >> 11) * crd.z) >> 3;
+        } else if (mid == 1u) {
+          trans = (fp * crd.xx) >> 8;
+        } else {
+          trans = (fp * crd.yy) >> 8;
+        }
+        trans = wsh >= 0 ? (trans >> wsh) : (trans << (-wsh));
+      }
+      uint sw = (ic >> 13) & 7u;
+      uint tw = (ic >> 16) & 7u;
+      ivec2 wrapped = fp;
+      if (sw >= 6u) wrapped.x = 0; else if (sw != 0u) wrapped.x = fp.x & ((256 >> (sw - 1u)) * 128 - 1);
+      if (tw >= 6u) wrapped.y = 0; else if (tw != 0u) wrapped.y = fp.y & ((256 >> (tw - 1u)) * 128 - 1);
+      ivec2 tcoord = (((ic >> 20) & 1u) != 0u ? prev_coord : ivec2(0)) + wrapped + trans;
+      tcoord = (tcoord << 8) >> 8; // s24
+      prev_coord = tcoord;
+      uv_s = (vec2(tcoord) + 0.5) / dims;
+    }
+
     vec4 t = vec4(1.0);
     if ((ord & 0x40u) != 0u) {
       if (((hdr.z >> map) & 1u) != 0u) {
-        t = sample_map(map, coord(tc));
+        t = sample_map(map, uv_s);
       }
       uint sw = (ae >> 2) & 3u;
       uint lo = ksel2[(sw * 2u) >> 2][(sw * 2u) & 3u];
@@ -181,6 +266,10 @@ void main() {
       uint hi = ksel2[(sw * 2u + 1u) >> 2][(sw * 2u + 1u) & 3u];
       vec4 rc = chan == 0u ? v_color : v_color1;
       ras = vec4(rc[lo & 3u], rc[(lo >> 2) & 3u], rc[hi & 3u], rc[(hi >> 2) & 3u]);
+    } else if (chan == 5u) { // bump alpha (0..248)
+      ras = vec4(float(alphabump) / 255.0);
+    } else if (chan == 6u) { // normalized bump alpha (0..255)
+      ras = vec4(float(alphabump | (alphabump >> 5)) / 255.0);
     }
 
     // Konst selection: stage 2k at bits 4..13 of KSEL k, stage 2k+1 at bits 14..23.

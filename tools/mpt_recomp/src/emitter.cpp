@@ -631,7 +631,9 @@ bool emit_instruction(std::ostringstream& out,
     else if (insn.spr == 27) out << "    " << rd << " = ctx.srr1;\n";
     else if (insn.spr >= 272 && insn.spr <= 275) out << "    " << rd << " = ctx.sprg[" << (insn.spr - 272) << "];\n";
     else if (insn.spr >= 912 && insn.spr <= 919) out << "    " << rd << " = ctx.gqr[" << (insn.spr - 912) << "];\n";
-    else if (insn.spr == 920) out << "    " << rd << " = ctx.hid2;\n";
+    else if (insn.spr == 920) out << "    " << rd << " = ctx.hid2 & ~0xF0u;\n"; // DMAQL: queue always empty
+    else if (insn.spr == 922) out << "    " << rd << " = ctx.dma_u;\n";
+    else if (insn.spr == 923) out << "    " << rd << " = ctx.dma_l;\n";
     else out << "    " << rd << " = 0u; /* spr " << insn.spr << " */\n";
     return true;
   case PpcOp::Mtspr:
@@ -644,6 +646,8 @@ bool emit_instruction(std::ostringstream& out,
     else if (insn.spr >= 272 && insn.spr <= 275) out << "    ctx.sprg[" << (insn.spr - 272) << "] = " << rs << ";\n";
     else if (insn.spr >= 912 && insn.spr <= 919) out << "    ctx.gqr[" << (insn.spr - 912) << "] = " << rs << ";\n";
     else if (insn.spr == 920) out << "    ctx.hid2 = " << rs << ";\n";
+    else if (insn.spr == 922) out << "    ctx.dma_u = " << rs << ";\n";
+    else if (insn.spr == 923) out << "    ppc_cache_dma(ctx, mem, " << rs << ");\n";
     else out << "    /* mtspr " << insn.spr << " */;\n";
     return true;
   case PpcOp::Mftb:

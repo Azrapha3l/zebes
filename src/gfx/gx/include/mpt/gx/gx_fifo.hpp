@@ -49,6 +49,14 @@ struct GxTevState {
   std::array<std::int32_t, 8> texture{-1, -1, -1, -1, -1, -1, -1, -1}; // per texture map
   std::array<std::uint8_t, 8> wrap_s{};
   std::array<std::uint8_t, 8> wrap_t{};
+  // Indirect texturing: IND_CMD per stage (BP 0x10..0x1F), the three matrices (BP 0x06..0x0E),
+  // RAS1_SS0/SS1 coordinate scales (BP 0x25, 0x26), RAS1_IREF (BP 0x27) and the stage count
+  // (GENMODE bits 16..18).
+  std::array<std::uint32_t, 16> ind_cmd{};
+  std::array<std::uint32_t, 9> ind_mtx{};
+  std::array<std::uint32_t, 2> ind_scale{};
+  std::uint32_t ind_ref = 0;
+  std::uint32_t num_ind_stages = 0;
   bool operator==(const GxTevState&) const = default;
 };
 
@@ -84,6 +92,10 @@ struct GxDrawBatch {
   // Fog (BP 0xEE A, 0xEF B magnitude, 0xF0 B shift, 0xF1 C/projection/function, 0xF2 color) and
   // the XF viewport depth mapping (screen z = far_z - z_range * (1 - depth)).
   std::array<std::uint32_t, 5> fog{};
+  // PE control: BP 0x41 (cmode0: blend, logic op, dither, color/alpha update, subtract) and
+  // BP 0x42 (cmode1: constant destination alpha).
+  std::uint32_t cmode0 = 0;
+  std::uint32_t cmode1 = 0;
   float vp_z_range = 16777215.0f;
   float vp_far_z = 16777215.0f;
 };
@@ -147,6 +159,7 @@ struct GxFifoStats {
   std::uint64_t texture_cache_hits = 0; // decodes avoided by the cross-frame cache
   std::uint64_t tlut_loads = 0;
   std::uint64_t efb_copies_rendered = 0;
+  std::uint64_t efb_rect_clears = 0; // clearing EFB copies applied as a rectangle draw
   std::uint64_t pe_finishes = 0;
   std::uint64_t pe_tokens = 0;
   std::uint64_t unknown_opcodes = 0;
@@ -221,6 +234,10 @@ private:
   float xf_float(std::uint16_t addr) const noexcept;
   std::int32_t stage0_texture(std::uint8_t& wrap_s, std::uint8_t& wrap_t);
   void capture_efb_copy(std::uint32_t copy_cmd);
+  // A clearing EFB copy clears only the copied rectangle (color when color update is on, depth when
+  // z update is on): appended as a draw so both renderers keep what lies outside it.
+  // Returns false (nothing appended) when color update is off.
+  bool push_clear_rect(std::uint32_t left, std::uint32_t top, std::uint32_t width, std::uint32_t height);
   void load_tlut(std::uint32_t value);
 
   std::vector<std::uint8_t> m_buffer;

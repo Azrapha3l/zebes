@@ -643,6 +643,12 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
         g.konst[i * 4u + k] = st.konst[i][k];
       }
     }
+    std::copy(st.ind_cmd.begin(), st.ind_cmd.end(), g.icmd);
+    std::copy(st.ind_mtx.begin(), st.ind_mtx.end(), g.imtx);
+    g.iref[0] = st.ind_scale[0];
+    g.iref[1] = st.ind_scale[1];
+    g.iref[2] = st.ind_ref;
+    g.iref[3] = st.num_ind_stages;
     frame->tevs.push_back(g);
   }
 
