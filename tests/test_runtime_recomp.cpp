@@ -626,6 +626,57 @@ MPT_TEST(prime_controls_turn_rates_and_rotation_match_primehack) {
   MPT_CHECK(m[0][3] == 7.0f && m[1][3] == 8.0f && m[2][3] == 9.0f);
 }
 
+MPT_TEST(wpad_hle_relative_menu_pointer_moves_and_stays) {
+  mpt::rt::WpadHle w;
+  // Relative: full right for 0.5 s at 1.6 units/s moves 0.8; letting go keeps the pointer there.
+  for (int i = 0; i < 30; ++i) {
+    w.set_pointer_motion(true, 1.6f, 1.0f / 60.0f);
+    w.update_from_gamepad(0.0f, 0.0f, 1.0f, 0.0f, 0u, true);
+  }
+  MPT_CHECK(std::fabs(w.state().ir_x - 0.8f) < 1e-3f);
+  w.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, 0u, true);
+  MPT_CHECK(std::fabs(w.state().ir_x - 0.8f) < 1e-3f);
+  // Half tilt is a quarter of the speed (square response); the edge clamps at 1.
+  w.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.5f, 0u, true);
+  MPT_CHECK(std::fabs(w.state().ir_y - 0.25f * 1.6f / 60.0f) < 1e-5f);
+  for (int i = 0; i < 60; ++i) {
+    w.update_from_gamepad(0.0f, 0.0f, 1.0f, 0.0f, 0u, true);
+  }
+  MPT_CHECK(w.state().ir_x == 1.0f);
+  // Absolute again: the stick places the pointer and release re-centres it.
+  w.set_pointer_motion(false, 1.6f, 1.0f / 60.0f);
+  w.update_from_gamepad(0.0f, 0.0f, -0.5f, 0.0f, 0u, true);
+  MPT_CHECK(w.state().ir_x == -0.5f);
+  w.update_from_gamepad(0.0f, 0.0f, 0.0f, 0.0f, 0u, true);
+  MPT_CHECK(w.state().ir_x == 0.0f);
+}
+
+MPT_TEST(wii_nand_has_default_wiiconnect24_config) {
+  mpt::rt::WiiHardwareMmio mmio;
+  mmio.reset();
+  for (const char* path : {"/shared2/wc24/nwc24msg.cfg", "/shared2/wc24/nwc24msg.cbk"}) {
+    const auto* cfg = mmio.nand_file(path);
+    MPT_CHECK(cfg != nullptr);
+    if (cfg == nullptr) {
+      continue;
+    }
+    MPT_CHECK_EQ(cfg->size(), 0x400u);
+    const auto be32 = [cfg](std::size_t at) {
+      return (static_cast<std::uint32_t>((*cfg)[at]) << 24) | (static_cast<std::uint32_t>((*cfg)[at + 1u]) << 16) |
+             (static_cast<std::uint32_t>((*cfg)[at + 2u]) << 8) | (*cfg)[at + 3u];
+    };
+    MPT_CHECK_EQ(be32(0x00u), 0x57634366u); // 'WcCf'
+    MPT_CHECK_EQ(be32(0x04u), 8u);
+    std::uint32_t sum = 0;
+    for (std::size_t i = 0; i < 0x3FCu; i += 4u) {
+      sum += be32(i);
+    }
+    MPT_CHECK_EQ(be32(0x3FCu), sum);
+    MPT_CHECK_EQ(sum, 0xB5498815u); // same bytes as Dolphin's NWC24Config::ResetConfig
+  }
+  MPT_CHECK(mmio.nand_dir_exists("/shared2/wc24/mbox"));
+}
+
 MPT_TEST(wpad_hle_prime_layout_maps_play_and_menu_buttons) {
   namespace pm = mpt::rt::pad_mask;
   namespace wb = mpt::rt::wpad_btn;

@@ -93,6 +93,15 @@ public:
   PrimeCtl update_from_gamepad_prime(float lx, float ly, float rx, float ry, std::uint32_t pad_buttons,
                                      bool menu, bool camera);
 
+  // Menu cursor like PrimeHack's: while `relative`, the right stick moves the pointer instead of
+  // placing it (speed grows with the square of the deflection, `units_per_second` at full tilt,
+  // one unit = half the screen) and the pointer stays where it is when the stick is let go. Set it
+  // before update_from_gamepad*() each frame; `dt` is the frame's length in seconds.
+  void set_pointer_motion(bool relative, float units_per_second, float dt) noexcept {
+    m_relative_pointer = relative;
+    m_pointer_step = units_per_second * dt;
+  }
+
   void recenter_ir() noexcept {
     m_state.ir_x = 0.0f;
     m_state.ir_y = 0.0f;
@@ -109,6 +118,8 @@ public:
 private:
   WpadVirtualState m_state{};
   bool m_stick_pointer = false; // the right stick placed the cursor last frame
+  bool m_relative_pointer = false;
+  float m_pointer_step = 0.0f;
 };
 
 } // namespace mpt::rt

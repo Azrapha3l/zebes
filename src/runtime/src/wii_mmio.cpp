@@ -15,6 +15,7 @@ namespace {
 
 std::vector<std::uint8_t> synthesize_sysconf();
 std::vector<std::uint8_t> synthesize_setting_txt();
+std::vector<std::uint8_t> synthesize_nwc24_config();
 
 std::uint32_t extract_be_lane(std::uint32_t word, std::uint32_t addr, std::uint32_t size) noexcept {
   if (size == 4u) {
@@ -98,6 +99,10 @@ void WiiHardwareMmio::reset() {
   // System files every console has.
   m_nand["/shared2/sys/SYSCONF"] = synthesize_sysconf();
   m_nand["/title/00000001/00000002/data/setting.txt"] = synthesize_setting_txt();
+  // WiiConnect24's configuration and its backup. Without them the front-end's NWC24OpenLib fails
+  // and selecting a save slot shows "problem with the Wii system memory ... Error Code: 109020".
+  m_nand["/shared2/wc24/nwc24msg.cfg"] = synthesize_nwc24_config();
+  m_nand["/shared2/wc24/nwc24msg.cbk"] = synthesize_nwc24_config();
   m_nand_writes = 0;
   m_next_ios_fd = 1;
   m_pending_irqs = 0;
@@ -307,7 +312,8 @@ void WiiHardwareMmio::nand_sync_remove(const std::string& path) {
 void WiiHardwareMmio::seed_nand_dirs() {
   const std::string data = title_data_dir();
   for (const std::string& d : {std::string("/"), std::string("/tmp"), std::string("/shared2"), std::string("/shared2/sys"),
-                              std::string("/shared2/menu"), std::string("/shared2/menu/FaceLib"), std::string("/title"),
+                              std::string("/shared2/menu"), std::string("/shared2/menu/FaceLib"),
+                              std::string("/shared2/wc24"), std::string("/shared2/wc24/mbox"), std::string("/title"),
                               std::string("/title/00000001"), std::string("/title/00000001/00000002"),
                               std::string("/title/00000001/00000002/data"), data.substr(0, 15), data.substr(0, 24),
                               data}) {
@@ -358,6 +364,37 @@ std::vector<std::uint8_t> synthesize_sysconf() {
 
 // setting.txt (/title/00000001/00000002/data): console region/model, obfuscated with the
 // rotating-key XOR the system menu uses.
+// /shared2/wc24/nwc24msg.cfg (1 KiB, big-endian), as IOS KD writes it on a console whose
+// WiiConnect24 was never set up (Dolphin NWC24Config::ResetConfig, GPL-2.0-or-later): 'WcCf',
+// version 8, no ID, creation stage 0, e-mail "@wii.com", the five service URLs at 0x7C (0x80 bytes
+// each), booting disabled, and at 0x3FC the sum of the first 255 words.
+std::vector<std::uint8_t> synthesize_nwc24_config() {
+  std::vector<std::uint8_t> d(0x400u, 0u);
+  const auto put32 = [&d](std::size_t at, std::uint32_t v) {
+    d[at] = static_cast<std::uint8_t>(v >> 24);
+    d[at + 1u] = static_cast<std::uint8_t>(v >> 16);
+    d[at + 2u] = static_cast<std::uint8_t>(v >> 8);
+    d[at + 3u] = static_cast<std::uint8_t>(v);
+  };
+  put32(0x00u, 0x57634366u); // 'WcCf'
+  put32(0x04u, 8u);
+  std::memcpy(&d[0x18u], "@wii.com", 8u);
+  static constexpr const char* kUrls[5] = {
+      "https://amw.wc24.wii.com/cgi-bin/account.cgi", "http://rcw.wc24.wii.com/cgi-bin/check.cgi",
+      "http://mtw.wc24.wii.com/cgi-bin/receive.cgi", "http://mtw.wc24.wii.com/cgi-bin/delete.cgi",
+      "http://mtw.wc24.wii.com/cgi-bin/send.cgi"};
+  for (std::size_t i = 0; i < 5u; ++i) {
+    std::memcpy(&d[0x7Cu + i * 0x80u], kUrls[i], std::strlen(kUrls[i]));
+  }
+  std::uint32_t sum = 0;
+  for (std::size_t i = 0; i < 0x3FCu; i += 4u) {
+    sum += (static_cast<std::uint32_t>(d[i]) << 24) | (static_cast<std::uint32_t>(d[i + 1u]) << 16) |
+           (static_cast<std::uint32_t>(d[i + 2u]) << 8) | d[i + 3u];
+  }
+  put32(0x3FCu, sum);
+  return d;
+}
+
 std::vector<std::uint8_t> synthesize_setting_txt() {
   static constexpr const char kSettingTxt[] =
       "AREA=USA\r\n"

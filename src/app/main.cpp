@@ -109,6 +109,8 @@ struct CliOptions {
     bool by_texture = false; // fires on the first frame that uses a texture with that hash
     bool stick = false;      // ",s" suffix: sets the Nunchuk stick instead of the pointer (windowed runs)
     bool look = false;       // ",l" suffix: sets the dual-stick camera stick (Metroid Prime)
+    bool has_buttons = false; // ",b<hex>" suffix: holds these Wii Remote buttons until the next ",b" step
+    std::uint16_t buttons = 0;
   };
   std::vector<PointerStep> wpad_script;
   std::vector<std::uint32_t> dump_batches; // --dump-batches n1,n2,..: also write each dumped frame cut after n batches
@@ -118,6 +120,7 @@ struct CliOptions {
   std::filesystem::path dump_audio;      // --dump-audio <file.wav>: record the AI DMA output
   std::uint32_t watch_u32 = 0;           // --watch-u32 <hex addr>: report every change at call boundaries
   std::filesystem::path screenshot;      // --screenshot <file.ppm>: GPU frame at the end of a smoke test
+  std::uint64_t screenshot_from = 0;     // --screenshot-from N: --screenshot-every starts at guest frame N
   int screenshot_every = 0;              // --screenshot-every N: --screenshot names a directory, one shot per N host frames
   std::uint64_t dump_every = 60;         // --dump-every <n>: dump every n-th XFB copy
   std::uint64_t max_frames = 0;          // --max-frames <n>: end --boot-test after n XFB copies
@@ -186,6 +189,10 @@ CliOptions parse_cli(int argc, char** argv) {
           (e[1] == 's' ? step.stick : step.look) = true;
           e += 2;
         }
+        if (e != nullptr && e[0] == ',' && e[1] == 'b') {
+          step.has_buttons = true;
+          step.buttons = static_cast<std::uint16_t>(std::strtoul(e + 2, &e, 16));
+        }
         opts.wpad_script.push_back(step);
         p = (e != nullptr && *e == ';') ? e + 1 : nullptr;
       }
@@ -203,6 +210,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.profile_hi = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0u;
     } else if (std::strcmp(argv[i], "--watch-u32") == 0 && i + 1 < argc) {
       opts.watch_u32 = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 16));
+    } else if (std::strcmp(argv[i], "--screenshot-from") == 0 && i + 1 < argc) {
+      opts.screenshot_from = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--screenshot-every") == 0 && i + 1 < argc) {
       opts.screenshot_every = std::max(4, std::atoi(argv[++i]));
     } else if (std::strcmp(argv[i], "--screenshot") == 0 && i + 1 < argc) {
@@ -1470,6 +1479,18 @@ int main(int argc, char** argv) {
           gx_fifo.request_replacement_refresh();
         }
       }
+      {
+        // Menus move the pointer with the right stick (PrimeHack's menu cursor): the Trilogy menu,
+        // and Metroid Prime 1/2 menus with the dual-stick layout. Elsewhere the stick places it.
+        static std::uint64_t pointer_ns = 0;
+        const std::uint64_t t = mpt::platform::now_ns();
+        const float dt = pointer_ns == 0u ? 0.0f
+                                          : std::min(static_cast<float>(t - pointer_ns) * 1e-9f, 0.05f);
+        pointer_ns = t;
+        const bool menu_pointer = game_module == "fe" || (prime_layout && prime.menu_active());
+        constexpr float kCursorUnitsPerSecond = 1.6f;
+        wpad_input.set_pointer_motion(menu_pointer, kCursorUnitsPerSecond * cfg.cursor_speed, dt);
+      }
       // SDL stick Y grows downward; WpadHle expects positive = up.
       if (prime_layout) {
         const auto ctl = wpad_input.update_from_gamepad_prime(
@@ -1555,10 +1576,14 @@ int main(int argc, char** argv) {
           float lx = 0.0f;
           float ly = 0.0f;
           bool look = false;
+          std::uint16_t held = 0;
           const std::uint64_t guest_frame = guest_xfb_copies.load(std::memory_order_relaxed);
           const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
           for (const auto& step : cli.wpad_script) {
             if (!step.by_texture && (step.by_press ? presses > step.frame : step.frame <= guest_frame)) {
+              if (step.has_buttons) {
+                held = step.buttons;
+              }
               if (step.look) {
                 lx = step.x;
                 ly = step.y;
@@ -1573,6 +1598,17 @@ int main(int argc, char** argv) {
             km.stick_x = sx;
             km.stick_y = sy;
           }
+          namespace wb = mpt::rt::wpad_btn;
+          km.a = km.a || (held & wb::kA) != 0u;
+          km.b = km.b || (held & wb::kB) != 0u;
+          km.one = km.one || (held & wb::kOne) != 0u;
+          km.two = km.two || (held & wb::kTwo) != 0u;
+          km.plus = km.plus || (held & wb::kPlus) != 0u;
+          km.minus = km.minus || (held & wb::kMinus) != 0u;
+          km.up = km.up || (held & wb::kUp) != 0u;
+          km.down = km.down || (held & wb::kDown) != 0u;
+          km.left = km.left || (held & wb::kLeft) != 0u;
+          km.right = km.right || (held & wb::kRight) != 0u;
           km.pointer_valid = true;
           km.pointer_x = px;
           km.pointer_y = py;
@@ -1612,7 +1648,24 @@ int main(int argc, char** argv) {
       texture_packs.set_enabled(texture_packs_on);
       gx_fifo.request_replacement_refresh();
     }
-    const mpt::diag::FrameStats stats = timer.stats();
+    mpt::diag::FrameStats stats = timer.stats();
+    {
+      // Game frame rate: finished guest frames (XFB copies) over half-second windows.
+      static std::uint64_t fps_t0 = 0;
+      static std::uint64_t fps_c0 = 0;
+      static double game_fps = -1.0;
+      const std::uint64_t t = mpt::platform::now_ns();
+      const std::uint64_t c = guest_xfb_copies.load(std::memory_order_relaxed);
+      if (fps_t0 == 0u) {
+        fps_t0 = t;
+        fps_c0 = c;
+      } else if (t - fps_t0 >= 500'000'000u) {
+        game_fps = run_guest ? static_cast<double>(c - fps_c0) * 1e9 / static_cast<double>(t - fps_t0) : -1.0;
+        fps_t0 = t;
+        fps_c0 = c;
+      }
+      stats.game_fps = game_fps;
+    }
     const bool frame_ok = vk.render_frame(
         [&](VkCommandBuffer cmd, std::uint32_t slot) { gx_renderer.prepare(cmd, slot); },
         [&](VkCommandBuffer cmd, VkExtent2D extent) {
@@ -1663,7 +1716,8 @@ int main(int argc, char** argv) {
       if (!cli.screenshot.empty() && cli.screenshot_every == 0 && rendered_frames == cli.smoke_frames - 3) {
         gx_renderer.request_capture();
       }
-      if (!cli.screenshot.empty() && cli.screenshot_every > 0) {
+      if (!cli.screenshot.empty() && cli.screenshot_every > 0 &&
+          guest_xfb_copies.load(std::memory_order_relaxed) >= cli.screenshot_from) {
         // Capture requested at frame N is read back at N+3, once its frame slot's fence has signalled.
         if (rendered_frames % cli.screenshot_every == 0) {
           gx_renderer.request_capture();

@@ -472,8 +472,6 @@ void ConfigMenu::draw_tab_general(mpt::config::AppConfig& cfg,
                  "Minimum severity written to console, mpt.log, and the diagnostics overlay.", false)) {
     mpt::diag::set_log_level(static_cast<mpt::diag::LogLevel>(cfg.log_level));
   }
-  opt_toggle("Show FPS Overlay", &cfg.show_fps_overlay, false,
-             "Displays a compact live frame-rate readout in the top-right corner.");
   opt_toggle("Show Diagnostics Overlay", &cfg.show_diagnostics_overlay, false,
              "Displays frame timings, Vulkan device stats, and recent log entries.");
 
@@ -515,6 +513,9 @@ void ConfigMenu::draw_tab_video(mpt::config::AppConfig& cfg, mpt::vk::VkContext&
   }
 
   opt_section("Display & Pacing");
+  opt_toggle("FPS Counter", &cfg.show_fps_overlay, false,
+             "Shows the frame rate in the top-right corner, in the Trilogy menu and in every game: the "
+             "game's own frames per second, and how often the window is redrawn with its frame time.");
   static constexpr std::array<const char*, 3> kDispModes = {
       "Windowed", "Borderless Fullscreen", "Fullscreen"};
   int dm = static_cast<int>(cfg.display_mode);
@@ -588,6 +589,9 @@ void ConfigMenu::draw_tab_controls(mpt::config::AppConfig& cfg, mpt::input::Inpu
              "Radial deadzone for camera look / aiming.");
   opt_slider("Camera Sensitivity", &cfg.camera_sensitivity, 0.2f, 3.0f, 0.05f, 1.0f, "%.2fx",
              "Dual-stick camera turn & pitch multiplier.");
+  opt_slider("Menu Cursor Speed", &cfg.cursor_speed, 0.25f, 3.0f, 0.05f, 1.0f, "%.2fx",
+             "How fast the right stick moves the pointer in menus (the Trilogy menu, and the Metroid "
+             "Prime 1 / 2 menus with Dual-Stick Controls). The pointer stays where you leave it.");
   opt_toggle("Dual-Stick Controls", &cfg.dual_stick_controls, true,
              "PrimeHack-style: right stick turns the camera, D-pad picks visors, LB + D-pad picks beams.");
   opt_toggle("Invert Y-Axis", &cfg.invert_y, false,
@@ -665,9 +669,14 @@ void ConfigMenu::draw_fps_overlay(float scale, const mpt::diag::FrameStats& stat
   ImGui::Begin("##fps_overlay", nullptr,
                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
-  ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 1.0f), "%.1f FPS", stats.current_fps);
-  ImGui::SameLine();
-  ImGui::TextDisabled("(%.2f ms)", stats.avg_frame_ms);
+  if (stats.game_fps >= 0.0) {
+    ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 1.0f), "Game %.1f FPS", stats.game_fps);
+    ImGui::TextDisabled("Render %.1f FPS (%.2f ms)", stats.current_fps, stats.avg_frame_ms);
+  } else {
+    ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 1.0f), "%.1f FPS", stats.current_fps);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%.2f ms)", stats.avg_frame_ms);
+  }
   ImGui::End();
 }
 

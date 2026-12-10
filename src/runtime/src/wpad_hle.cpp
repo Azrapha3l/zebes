@@ -29,10 +29,14 @@ void WpadHle::update_from_gamepad(float lx,
 
   const float crx = std::clamp(rx, -1.0f, 1.0f);
   const float cry = std::clamp(ry, -1.0f, 1.0f);
-  // Right stick = pointer position: deflection places the cursor (pushing to the edge turns the
+  // Right stick = pointer position (absolute mode): deflection places the cursor (pushing to the edge turns the
   // view, as pointing at the screen edge does), release re-centres it once. While the stick rests
   // the cursor is left alone, so the mouse can drive it.
-  if (crx != 0.0f || cry != 0.0f) {
+  if (m_relative_pointer) {
+    m_state.ir_x = std::clamp(m_state.ir_x + crx * std::fabs(crx) * m_pointer_step, -1.0f, 1.0f);
+    m_state.ir_y = std::clamp(m_state.ir_y + cry * std::fabs(cry) * m_pointer_step, -1.0f, 1.0f);
+    m_stick_pointer = false;
+  } else if (crx != 0.0f || cry != 0.0f) {
     m_state.ir_x = crx;
     m_state.ir_y = cry;
     m_stick_pointer = true;

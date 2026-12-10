@@ -3,7 +3,7 @@
 > [!NOTE]
 > **AI / Developer Handoff Checkpoint**: This file is updated at the completion of every stage. Read this file first before continuing work.
 
-**Last Updated**: 2026-12-09 (Stage 3T, in progress — PrimeHack Dual-Stick Controls for MP1 and MP2, Mipmaps, Dolphin Texgen/Specular, Constant Destination Alpha)
+**Last Updated**: 2026-12-10 (Stage 3T, in progress — PrimeHack Dual-Stick Controls for MP1 and MP2, Mipmaps, Dolphin Texgen/Specular, Constant Destination Alpha)
 **Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3S verified; Stage 3T in progress — fixes from hands-on play reports, save-slot thumbnails, MP3 landing)
 
 ## 0. Claude / Developer Handoff Summary (Read First)
@@ -65,6 +65,12 @@
 - **Launcher texture packs**: section 3 lists Venomalia's CC0 HD packs (MP1 2.2 GB zip, MP2 1.2 GB 7z, MP3 5.3 GB split 7z, on MediaFire). `Get` opens each part's MediaFire page in the browser (MediaFire's direct links need a browser session behind a Cloudflare check, so the launcher does not fetch them itself); once the archives are in Downloads (or the game folder) with the published size, `Install` joins split parts and extracts with 7-Zip (or Windows `tar.exe`) into `<game folder>/texture-pack/<pack>`. `Install pack from archive...` takes any pack archive. CLI: `--install-texture-packs [--pack-dir D]`, `--install-texture-pack <archive>`.
 - **HD packs installed in `fe_boot`**: all three Venomalia packs (12,908 DDS/PNG textures, 11.7 GB; each declares `R3M`). MP1 intro: the planet and others replaced, guest pacing unchanged (59.9 fps, same guest frame as without packs, 0 validation errors in earlier DDS runs). MP2/MP3 not yet checked in game.
 - **Button prompts**: the games' Wii button icons are replaced by icons of the mapped controller button (Xbox / PlayStation / Nintendo, from F1 > Controls > Button Prompts, `Auto` by default), following the current layout (MP1/MP2 play vs menus). See `ControllerSupport.md`. Seen on the Trilogy save-slot screen; in-game hint screens not yet checked; icons inside font textures not replaced.
+- **Menu cursor (PrimeHack's)**: in the Trilogy menu, and in MP1/MP2 menus with the dual-stick layout, the right stick now moves the pointer (speed grows with the square of the tilt, full tilt 1.6 half-screens per second times F1 > Controls > `Menu Cursor Speed`) and the pointer stays where it is let go; it used to jump to the stick's position and back to the centre on release. Elsewhere (MP3, play) the stick still places the pointer. PrimeHack writes the menu's cursor floats directly; here the same motion goes through the emulated Wii Remote pointer.
+- **WiiConnect24 error on save slots fixed**: picking a save slot showed "There is a problem with the Wii system memory, so WiiConnect24 cannot be used. Error Code: 109020" because the virtual NAND had no `/shared2/wc24/nwc24msg.cfg`. The NAND now starts with the config (and its `.cbk` backup) that IOS writes on a console where WiiConnect24 was never set up (Dolphin's `NWC24Config::ResetConfig` layout); slot selection goes straight to the game list.
+- **FPS counter**: F1 > Video > `FPS Counter` (moved from General) shows the game's frame rate (finished guest frames per half second) and the window's redraw rate and frame time, in the Trilogy menu and every game.
+- **Debug input**: `--wpad-script` steps take `,b<hex>` (hold Wii Remote buttons until the next `,b` step) and `--screenshot-from N` starts `--screenshot-every` at guest frame N.
+- **Pause screen at 4x (reported, not reproduced)**: a headless MP1 run at 4x opening the pause menu (frame-by-frame captures) shows the game's own blurred, ghosted copy of the scene fading into the inventory, with nothing broken; needs the game, the moment and a screenshot from a live session.
+- **Tests**: `88/88` (relative menu pointer, default WiiConnect24 config).
 - **Still open**: a leftover render-to-texture box at the lower left, the MP3 cockpit console, save-slot thumbnails, PrimeHack controls for MP3; the controls and mipmaps still need a hands-on window check.
 
 ### Stage 3S — Frame Pacing: 60 fps in All Three Games

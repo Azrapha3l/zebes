@@ -128,6 +128,8 @@ bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::
         out_config.right_stick_deadzone = std::clamp(parse_float(val, out_config.right_stick_deadzone), 0.0f, 0.50f);
       } else if (key == "camera_sensitivity") {
         out_config.camera_sensitivity = std::clamp(parse_float(val, out_config.camera_sensitivity), 0.1f, 5.0f);
+      } else if (key == "cursor_speed") {
+        out_config.cursor_speed = std::clamp(parse_float(val, out_config.cursor_speed), 0.25f, 3.0f);
       } else if (key == "invert_y") {
         out_config.invert_y = parse_bool(val, out_config.invert_y);
       } else if (key == "invert_x") {
@@ -177,6 +179,7 @@ bool save_config(const std::filesystem::path& path, const AppConfig& config, std
   out << "left_stick_deadzone=" << config.left_stick_deadzone << "\n";
   out << "right_stick_deadzone=" << config.right_stick_deadzone << "\n";
   out << "camera_sensitivity=" << config.camera_sensitivity << "\n";
+  out << "cursor_speed=" << config.cursor_speed << "\n";
   out << "invert_y=" << (config.invert_y ? 1 : 0) << "\n";
   out << "invert_x=" << (config.invert_x ? 1 : 0) << "\n";
   out << "dual_stick_controls=" << (config.dual_stick_controls ? 1 : 0) << "\n";

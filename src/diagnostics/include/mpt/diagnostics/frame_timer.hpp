@@ -11,6 +11,7 @@ struct FrameStats {
   double min_frame_ms = 0.0;
   double max_frame_ms = 0.0;
   std::uint64_t total_frames = 0;
+  double game_fps = -1.0; // frames the guest finished per second (-1: no game running)
 };
 
 class FrameTimer {
