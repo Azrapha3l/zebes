@@ -135,6 +135,21 @@ private:
 
   std::array<FrameSync, kFramesInFlight> m_frames{};
   std::uint32_t m_frame_index = 0;
+
+  // Frame timing, logged as "RenderTiming" every kTimingWindow frames: host time per stage of
+  // render_frame and GPU time per frame (timestamp queries, two per frame slot).
+  static constexpr std::uint32_t kTimingWindow = 300;
+  struct TimingAccum {
+    double fence = 0, acquire = 0, prepass = 0, overlay = 0, submit = 0, present = 0, gpu = 0, gpu_max = 0;
+    std::uint32_t frames = 0, gpu_frames = 0;
+    std::uint64_t start_ns = 0;
+  };
+  TimingAccum m_timing{};
+  VkQueryPool m_timestamp_pool = VK_NULL_HANDLE;
+  float m_timestamp_period_ns = 0.0f;
+  std::array<bool, kFramesInFlight> m_timestamp_written{};
+  void record_gpu_time(std::uint32_t slot);
+  void log_timing_window();
   bool m_imgui_initialized = false;
 
   PFN_vkCmdBeginDebugUtilsLabelEXT m_pfn_begin_label = nullptr;

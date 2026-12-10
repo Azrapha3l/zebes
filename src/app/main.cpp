@@ -74,6 +74,7 @@ struct CliOptions {
   int aspect_ratio = -1;       // --aspect N: 0 16:9, 1 4:3, 2 stretch (this run only)
   int texture_packs = -1;      // --texture-packs 0|1: HD texture packs off/on (this run only)
   int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
+  std::uint64_t hidden_run = 0; // --hidden-run <n>: normal interactive loop in a hidden window, exits after n frames
   int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
   std::uint64_t rescale_at = 0; // --rescale-at F:N: internal resolution N from guest frame F (testing)
   int rescale_to = 0;
@@ -148,6 +149,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.rescale_to = (e != nullptr && *e == ':') ? std::clamp(std::atoi(e + 1), 1, 8) : 0;
     } else if (std::strcmp(argv[i], "--texture-packs") == 0 && i + 1 < argc) {
       opts.texture_packs = std::atoi(argv[++i]) != 0 ? 1 : 0;
+    } else if (std::strcmp(argv[i], "--hidden-run") == 0 && i + 1 < argc) {
+      opts.hidden_run = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--dual-stick") == 0 && i + 1 < argc) {
       opts.dual_stick = std::atoi(argv[++i]) != 0 ? 1 : 0;
     } else if (std::strcmp(argv[i], "--button-prompts") == 0 && i + 1 < argc) {
@@ -1062,7 +1065,7 @@ int main(int argc, char** argv) {
   }
 
   SDL_WindowFlags win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-  if (cli.smoke_test) {
+  if (cli.smoke_test || cli.hidden_run > 0u) {
     win_flags |= SDL_WINDOW_HIDDEN;
   }
 
@@ -1717,6 +1720,9 @@ int main(int argc, char** argv) {
     timer.record_frame(now - last_ns);
     last_ns = now;
     ++rendered_frames;
+    if (cli.hidden_run > 0u && static_cast<std::uint64_t>(rendered_frames) >= cli.hidden_run) {
+      running = false;
+    }
     if (cli.report_at > 0 && (rendered_frames == cli.report_at ||
                               (cli.report_every > 0 && rendered_frames > cli.report_at &&
                                (rendered_frames - cli.report_at) % cli.report_every == 0))) {
@@ -1764,8 +1770,16 @@ int main(int argc, char** argv) {
       if (rendered_frames >= cli.smoke_frames) {
         running = false;
       }
-    } else if (cfg.frame_rate_limit == mpt::config::FrameRateLimit::Fps60 && !cfg.vsync) {
-      mpt::platform::sleep_until_ns(last_ns + 16'666'667ULL);
+    } else if (cfg.frame_rate_limit == mpt::config::FrameRateLimit::Fps60 && !cfg.vsync &&
+               !(run_guest && !menu.is_open())) {
+      // 60 fps cap for the shell and menus, on a fixed start-to-start schedule. While the game runs
+      // the loop already presents once per guest frame, paced by the guest's own video interrupt;
+      // capping on top of that (it used to sleep a whole 16.7 ms after each rendered frame) made
+      // every frame cost its render time plus 16.7 ms (~40 fps at 4x internal resolution).
+      static std::uint64_t next_frame_ns = 0;
+      constexpr std::uint64_t kPeriod = 16'666'667ULL;
+      next_frame_ns = next_frame_ns + kPeriod < last_ns ? last_ns : next_frame_ns + kPeriod;
+      mpt::platform::sleep_until_ns(next_frame_ns);
     }
   }
 

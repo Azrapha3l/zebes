@@ -174,6 +174,10 @@ void VkContext::shutdown() {
   shutdown_imgui_vulkan();
   save_pipeline_cache();
 
+  if (m_timestamp_pool != VK_NULL_HANDLE) {
+    vkDestroyQueryPool(m_device, m_timestamp_pool, nullptr);
+    m_timestamp_pool = VK_NULL_HANDLE;
+  }
   for (auto& f : m_frames) {
     if (f.in_flight != VK_NULL_HANDLE) {
       vkDestroyFence(m_device, f.in_flight, nullptr);
@@ -758,6 +762,25 @@ void VkContext::destroy_swapchain() {
 }
 
 bool VkContext::create_command_and_sync_objects(std::string* error_out) {
+  {
+    // GPU frame timing (optional: skipped if the queue has no timestamps).
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(m_phys, &props);
+    std::uint32_t qf_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(m_phys, &qf_count, nullptr);
+    std::vector<VkQueueFamilyProperties> qfs(qf_count);
+    vkGetPhysicalDeviceQueueFamilyProperties(m_phys, &qf_count, qfs.data());
+    if (m_queue_family < qf_count && qfs[m_queue_family].timestampValidBits != 0u &&
+        props.limits.timestampPeriod > 0.0f) {
+      VkQueryPoolCreateInfo qpci{};
+      qpci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      qpci.queryCount = 2u * kFramesInFlight;
+      if (vkCreateQueryPool(m_device, &qpci, nullptr, &m_timestamp_pool) == VK_SUCCESS) {
+        m_timestamp_period_ns = props.limits.timestampPeriod;
+      }
+    }
+  }
   for (std::uint32_t i = 0; i < kFramesInFlight; ++i) {
     VkCommandPoolCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -881,11 +904,18 @@ bool VkContext::render_frame(const std::function<void(VkCommandBuffer, std::uint
   }
 
   FrameSync& frame = m_frames[m_frame_index];
+  const std::uint64_t t0 = mpt::platform::now_ns();
+  if (m_timing.start_ns == 0u) {
+    m_timing.start_ns = t0;
+  }
   vkWaitForFences(m_device, 1, &frame.in_flight, VK_TRUE, UINT64_MAX);
+  record_gpu_time(m_frame_index);
+  const std::uint64_t t1 = mpt::platform::now_ns();
 
   std::uint32_t image_idx = 0;
   const VkResult acq = vkAcquireNextImageKHR(
       m_device, m_swapchain, UINT64_MAX, frame.image_available, VK_NULL_HANDLE, &image_idx);
+  const std::uint64_t t2 = mpt::platform::now_ns();
   if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
     m_swapchain_dirty = true;
     return true;
@@ -905,9 +935,14 @@ bool VkContext::render_frame(const std::function<void(VkCommandBuffer, std::uint
   vkBeginCommandBuffer(frame.cmd, &cbbi);
 
   begin_debug_label(frame.cmd, "MPT_Frame", 0.16f, 0.72f, 0.88f);
+  if (m_timestamp_pool != VK_NULL_HANDLE) {
+    vkCmdResetQueryPool(frame.cmd, m_timestamp_pool, 2u * m_frame_index, 2u);
+    vkCmdWriteTimestamp(frame.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_timestamp_pool, 2u * m_frame_index);
+  }
   if (prepass) {
     prepass(frame.cmd, m_frame_index);
   }
+  const std::uint64_t t3 = mpt::platform::now_ns();
 
   VkImageMemoryBarrier2 to_color{};
   to_color.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -967,7 +1002,12 @@ bool VkContext::render_frame(const std::function<void(VkCommandBuffer, std::uint
   vkCmdPipelineBarrier2(frame.cmd, &dep_end);
 
   end_debug_label(frame.cmd);
+  if (m_timestamp_pool != VK_NULL_HANDLE) {
+    vkCmdWriteTimestamp(frame.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_timestamp_pool, 2u * m_frame_index + 1u);
+    m_timestamp_written[m_frame_index] = true;
+  }
   vkEndCommandBuffer(frame.cmd);
+  const std::uint64_t t4 = mpt::platform::now_ns();
 
   const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
   VkSubmitInfo submit{};
@@ -995,13 +1035,55 @@ bool VkContext::render_frame(const std::function<void(VkCommandBuffer, std::uint
   pi.pSwapchains = &m_swapchain;
   pi.pImageIndices = &image_idx;
 
+  const std::uint64_t t5 = mpt::platform::now_ns();
   const VkResult pres = vkQueuePresentKHR(m_queue, &pi);
   if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
     m_swapchain_dirty = true;
   }
+  const std::uint64_t t6 = mpt::platform::now_ns();
+
+  const auto ms = [](std::uint64_t a, std::uint64_t b) { return static_cast<double>(b - a) * 1e-6; };
+  m_timing.fence += ms(t0, t1);
+  m_timing.acquire += ms(t1, t2);
+  m_timing.prepass += ms(t2, t3);
+  m_timing.overlay += ms(t3, t4);
+  m_timing.submit += ms(t4, t5);
+  m_timing.present += ms(t5, t6);
+  if (++m_timing.frames >= kTimingWindow) {
+    log_timing_window();
+  }
 
   m_frame_index = (m_frame_index + 1) % kFramesInFlight;
   return true;
+}
+
+void VkContext::record_gpu_time(std::uint32_t slot) {
+  // The slot's fence has signalled, so its timestamps from the previous use are available.
+  if (m_timestamp_pool == VK_NULL_HANDLE || !m_timestamp_written[slot]) {
+    return;
+  }
+  std::uint64_t ts[2] = {0, 0};
+  if (vkGetQueryPoolResults(m_device, m_timestamp_pool, 2u * slot, 2u, sizeof(ts), ts, sizeof(std::uint64_t),
+                            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+      ts[1] >= ts[0]) {
+    const double gpu_ms = static_cast<double>(ts[1] - ts[0]) * static_cast<double>(m_timestamp_period_ns) * 1e-6;
+    m_timing.gpu += gpu_ms;
+    m_timing.gpu_max = std::max(m_timing.gpu_max, gpu_ms);
+    ++m_timing.gpu_frames;
+  }
+}
+
+void VkContext::log_timing_window() {
+  const double n = static_cast<double>(m_timing.frames);
+  const double gn = m_timing.gpu_frames != 0u ? static_cast<double>(m_timing.gpu_frames) : 1.0;
+  const double wall = static_cast<double>(mpt::platform::now_ns() - m_timing.start_ns) * 1e-6 / n;
+  MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan,
+               "RenderTiming: {} frames {}x{}, {:.2f} ms/frame wall; host ms/frame: fence {:.2f}, acquire {:.2f}, prepare {:.2f}, "
+               "draw {:.2f}, submit {:.2f}, present {:.2f}; GPU ms/frame {:.2f} (max {:.2f})",
+               m_timing.frames, m_swapchain_extent.width, m_swapchain_extent.height, wall, m_timing.fence / n,
+               m_timing.acquire / n, m_timing.prepass / n, m_timing.overlay / n, m_timing.submit / n,
+               m_timing.present / n, m_timing.gpu / gn, m_timing.gpu_max);
+  m_timing = TimingAccum{};
 }
 
 const GpuInfo* VkContext::active_gpu() const noexcept {
