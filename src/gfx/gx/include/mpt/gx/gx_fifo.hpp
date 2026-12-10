@@ -273,6 +273,41 @@ private:
     std::array<std::uint32_t, 8> tex_frac{};
   };
 
+  // Vertex transform state read once per draw command (XF/CP registers cannot change inside one):
+  // matrix ids, texgens, color channel controls and the lights they use.
+  struct VtxXform {
+    std::uint32_t mtx = 0;
+    std::array<std::uint32_t, 8> tex_mtx{};
+    std::uint32_t vcd_lo = 0;
+    std::uint32_t gen_count = 1; // texgens evaluated: max(XF 0x103F, 1)
+    bool dual_tex = false;
+    struct Gen {
+      std::uint32_t cfg = 0, type = 0, row = 0, src_gen = 0, post = 0;
+      bool proj = false, ab11 = false;
+    };
+    std::array<Gen, 8> gens{};
+    struct Light {
+      std::array<float, 4> col{};
+      float a0 = 0, a1 = 0, a2 = 0, k0 = 0, k1 = 0, k2 = 0;
+      float nk0 = 0, nk1 = 0, nk2 = 0; // k normalized (specular with a diffuse function)
+      std::array<float, 3> pos{}, dir{};
+    };
+    std::array<Light, 8> lights{};
+    struct Part {
+      bool mat_vtx = false, lit = false, amb_vtx = false;
+      std::uint32_t diffuse_fn = 0, attn_fn = 0, mask = 0;
+    };
+    struct Chan {
+      std::array<float, 4> mat_reg{}, amb_reg{};
+      std::array<Part, 2> part{}; // color, alpha
+    };
+    std::array<Chan, 2> chan{};
+  };
+  VtxXform vtx_xform() const noexcept;
+  GxVertex decode_vertex(const VtxLayout& lay, const VtxXform& xf, const std::uint8_t* ptr, GxTexCoords* texcoords);
+  void light_vertex(GxVertex& v, const VtxXform& xf, const std::array<float, 3>& n, bool have_normal, bool have_clr0,
+                    bool have_clr1) const noexcept;
+
   void try_consume();
   // Executes complete commands from `data`; returns the bytes consumed. `depth` > 0 inside a
   // display list (nested CALL_DL is ignored, as on hardware).
@@ -281,11 +316,6 @@ private:
   void handle_indexed_load(std::uint8_t op, std::uint16_t index, std::uint16_t addr_len);
   void call_display_list(std::uint32_t addr, std::uint32_t size, int depth);
   VtxLayout layout(std::uint8_t vat_idx) const noexcept;
-  GxVertex decode_vertex(const VtxLayout& lay, const std::uint8_t* ptr, GxTexCoords* texcoords);
-  // Color channel 0 (XF 0x100E color / 0x1010 alpha): material, ambient and the enabled hardware
-  // lights (XF 0x600 + 16 * i) at the view-space vertex with its view-space normal.
-  void apply_lighting(GxVertex& v, const std::array<float, 3>& normal, bool have_normal, bool have_clr0,
-                      bool have_clr1) const noexcept;
   std::int32_t texmap_texture(std::uint32_t map, std::uint8_t& wrap_s, std::uint8_t& wrap_t);
   std::int32_t capture_tev();
   bool fetch_attr(std::uint32_t array, std::uint32_t index, std::uint8_t* dst, std::uint32_t size);
