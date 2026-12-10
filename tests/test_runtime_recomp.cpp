@@ -2770,6 +2770,33 @@ MPT_TEST(gx_async_feeder_processes_commands_and_queues_pe_events) {
   MPT_CHECK_EQ(fifo.stats().cp_writes, 6001u);
 }
 
+MPT_TEST(gx_async_feeder_retrace_bounds_worker_lag) {
+  mpt::gx::GxFifoProcessor fifo;
+  mpt::gx::GxAsyncFeeder feeder(fifo, 1u << 20);
+  feeder.set_max_lag_frames(1u);
+  MPT_CHECK_EQ(feeder.max_lag_frames(), 1u);
+  feeder.start();
+  const auto push_cp = [&feeder](int n) {
+    for (int i = 0; i < n; ++i) {
+      feeder.push_write(1u, 0x08u);
+      feeder.push_write(1u, 0x50u);
+      feeder.push_write(4u, static_cast<std::uint32_t>(i));
+    }
+  };
+  push_cp(3000);
+  feeder.retrace(); // first retrace: marks the 3000 writes
+  std::this_thread::sleep_for(std::chrono::milliseconds(12));
+  push_cp(3000);
+  feeder.retrace(); // returns only once the worker has processed everything before the first mark
+  MPT_CHECK(fifo.stats().cp_writes >= 3000u);
+  feeder.sync();
+  MPT_CHECK_EQ(fifo.stats().cp_writes, 6000u);
+  feeder.stop();
+  // 0 turns the bound off (retrace() does nothing).
+  feeder.set_max_lag_frames(0u);
+  MPT_CHECK_EQ(feeder.max_lag_frames(), 0u);
+}
+
 MPT_TEST(gqr_scale_factor_matches_ldexp_for_every_scale) {
   for (std::uint32_t sc = 0; sc < 64u; ++sc) {
     const int exp = (sc & 0x20u) ? static_cast<int>(sc | ~0x3Fu) : static_cast<int>(sc & 0x1Fu);

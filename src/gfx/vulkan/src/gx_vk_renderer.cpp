@@ -1023,21 +1023,25 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
   auto frame = build_frame(snap);
   std::lock_guard<std::mutex> lock(m_mutex);
   m_pending = std::move(frame);
-  m_pending_snap.reset();
+  m_pending_snaps.clear();
   ++m_submitted_frames;
 }
 
 void GxVulkanRenderer::submit_frame(mpt::gx::GxFrameSnapshot&& snap) {
   auto owned = std::make_shared<mpt::gx::GxFrameSnapshot>(std::move(snap));
   std::unique_lock<std::mutex> lock(m_mutex);
-  // Back-pressure: a frame replaced before it is drawn loses its EFB copies (render-to-texture),
+  // Back-pressure: a frame dropped before it is drawn loses its EFB copies (render-to-texture),
   // which later frames sample. Wait (bounded, so a stalled render thread cannot block the guest)
-  // for the render thread to take the previous one.
-  m_taken_cv.wait_for(lock, std::chrono::milliseconds(100), [this]() { return !m_pending_snap && !m_pending; });
-  if (m_pending_snap || m_pending) {
+  // for room in the queue; on time-out the oldest waiting frame is dropped.
+  m_taken_cv.wait_for(lock, std::chrono::milliseconds(100),
+                      [this]() { return m_pending_snaps.size() < kMaxPendingSnaps && !m_pending; });
+  if (m_pending_snaps.size() >= kMaxPendingSnaps || m_pending) {
     m_dropped.fetch_add(1, std::memory_order_relaxed);
+    if (m_pending_snaps.size() >= kMaxPendingSnaps) {
+      m_pending_snaps.pop_front();
+    }
   }
-  m_pending_snap = std::move(owned);
+  m_pending_snaps.push_back(std::move(owned));
   m_pending.reset();
   ++m_submitted_frames;
 }
@@ -1161,7 +1165,10 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     frame = std::move(m_pending);
-    snap = std::move(m_pending_snap);
+    if (!m_pending_snaps.empty()) {
+      snap = std::move(m_pending_snaps.front());
+      m_pending_snaps.pop_front();
+    }
   }
   m_taken_cv.notify_all();
   if (snap) {

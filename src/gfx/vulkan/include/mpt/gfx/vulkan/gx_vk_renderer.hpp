@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -47,6 +48,11 @@ public:
   void submit_frame(mpt::gx::GxFrameSnapshot&& snap);
   // Submitted frames replaced by a newer one before they were drawn.
   std::uint64_t dropped_frames() const noexcept { return m_dropped.load(std::memory_order_relaxed); }
+  // Guest frames submitted but not yet taken by prepare().
+  std::size_t pending_frames() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_pending_snaps.size();
+  }
   // Render thread, outside any rendering: uploads textures and renders the latest submitted frame
   // into the EFB target. `slot` is the frame-in-flight slot whose fence has signalled.
   void prepare(VkCommandBuffer cmd, std::uint32_t slot);
@@ -215,7 +221,11 @@ private:
 
   mutable std::mutex m_mutex;
   std::shared_ptr<Frame> m_pending;
-  std::shared_ptr<mpt::gx::GxFrameSnapshot> m_pending_snap;
+  // Guest frames waiting for the render thread, oldest first (each drawn in order: later frames
+  // sample their EFB copies). Two deep, so the GX worker hands a frame over without waiting for the
+  // render thread's next frame and stays close behind the guest.
+  std::deque<std::shared_ptr<mpt::gx::GxFrameSnapshot>> m_pending_snaps;
+  static constexpr std::size_t kMaxPendingSnaps = 2;
   std::atomic<std::uint64_t> m_dropped{0};
   std::uint32_t m_efb_scale = 2;
   std::uint32_t m_efb_width = 640u * 2u;

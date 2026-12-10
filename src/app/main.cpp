@@ -87,6 +87,7 @@ struct CliOptions {
   int report_at = 0;          // --report-at N: save a problem report (as F12 does) at host frame N
   int report_every = 0;       // --report-every N: and every N host frames after that
   bool gx_sync = false;       // --gx-sync: process GX commands on the guest thread in windowed runs
+  int gx_max_lag = 2;         // --gx-max-lag N: GX worker at most N video frames behind the guest
   std::filesystem::path profile_path; // --profile <file>: sample the guest thread's native stack (~1 kHz)
   int smoke_frames = 8;
   std::uint64_t max_calls = 50000;
@@ -210,6 +211,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.profile_hi = (end && *end == ':') ? static_cast<std::uint32_t>(std::strtoul(end + 1, nullptr, 16)) : 0u;
     } else if (std::strcmp(argv[i], "--watch-u32") == 0 && i + 1 < argc) {
       opts.watch_u32 = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 16));
+    } else if (std::strcmp(argv[i], "--gx-max-lag") == 0 && i + 1 < argc) {
+      opts.gx_max_lag = std::atoi(argv[++i]);
     } else if (std::strcmp(argv[i], "--screenshot-from") == 0 && i + 1 < argc) {
       opts.screenshot_from = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--screenshot-every") == 0 && i + 1 < argc) {
@@ -606,8 +609,9 @@ int main(int argc, char** argv) {
         mpt::rt::GuestThreadSwitcher::deliver_decrementer(disp, ctx, m);
         mpt::rt::SdkHleManager::deliver_deferred_events(disp, ctx, m);
       });
-  dispatcher.set_vi_tick_callback([&mmio, &guest_clock]() {
+  dispatcher.set_vi_tick_callback([&mmio, &guest_clock, &gx_feeder]() {
     if (guest_clock.vi_due(mpt::platform::now_ns())) {
+      gx_feeder.retrace();
       mmio.trigger_vi_retrace_irq();
     }
   });
@@ -1171,7 +1175,7 @@ int main(int argc, char** argv) {
   std::filesystem::path report_cpu_dir;
   std::atomic<bool> report_cpu_pending{false};
   gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame, &write_snapshot, &report_mutex,
-                                 &report_cpu_dir, &report_cpu_pending](mpt::gx::GxFrameSnapshot& snap) {
+                                 &report_cpu_dir, &report_cpu_pending, &gx_feeder](mpt::gx::GxFrameSnapshot& snap) {
     dump_frame(snap);
     if (report_cpu_pending.exchange(false, std::memory_order_acq_rel)) {
       std::filesystem::path dir;
@@ -1203,9 +1207,9 @@ int main(int argc, char** argv) {
     last_ns = t;
     if (++n == 300u) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core,
-                   "Pacing: guest frame {} {:.1f} fps, max {:.1f} ms, >20 ms {}, >40 ms {}, dropped {}", snap_frame,
+                   "Pacing: guest frame {} {:.1f} fps, max {:.1f} ms, >20 ms {}, >40 ms {}, dropped {}, gx waits {}", snap_frame,
                    300.0 * 1e9 / static_cast<double>(t - win_start), static_cast<double>(max_ns) / 1e6, slow,
-                   very_slow, gx_renderer.dropped_frames());
+                   very_slow, gx_renderer.dropped_frames(), gx_feeder.retrace_waits());
       n = 0;
       slow = very_slow = 0;
       max_ns = 0;
@@ -1256,6 +1260,7 @@ int main(int argc, char** argv) {
           profile_target_gx.store(mpt::platform::open_current_thread(), std::memory_order_release);
         });
       }
+      gx_feeder.set_max_lag_frames(static_cast<std::uint32_t>(std::max(0, cli.gx_max_lag)));
       gx_feeder.start();
     }
     MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Starting guest at 0x{:08X} on the guest thread (GX on {}).",
@@ -1637,7 +1642,7 @@ int main(int argc, char** argv) {
     // fixed host-frame count.
     if (run_guest && !cli.smoke_test && !menu.is_open()) {
       const std::uint64_t deadline = mpt::platform::now_ns() + 50'000'000u;
-      while (guest_xfb_copies.load(std::memory_order_relaxed) == last_presented_copies &&
+      while (guest_xfb_copies.load(std::memory_order_relaxed) == last_presented_copies && gx_renderer.pending_frames() == 0u &&
              !guest_finished.load(std::memory_order_acquire) && mpt::platform::now_ns() < deadline) {
         mpt::platform::sleep_until_ns(mpt::platform::now_ns() + 250'000u);
       }

@@ -114,6 +114,30 @@ void GxAsyncFeeder::sync() {
   }
 }
 
+void GxAsyncFeeder::retrace() {
+  if (!m_thread.joinable() || m_max_lag == 0u) {
+    return;
+  }
+  flush();
+  // Retraces the guest clock fires back to back to catch up (after a wait) would mark almost the
+  // same position and shrink the allowed lag to nothing: count at most one per ~10 ms.
+  const auto now = std::chrono::steady_clock::now();
+  if (m_retrace_count != 0u && now - m_last_retrace < std::chrono::milliseconds(10)) {
+    return;
+  }
+  m_last_retrace = now;
+  // Everything pushed before the retrace m_max_lag retraces back must be processed.
+  const std::uint64_t mark = m_retrace_marks[(m_retrace_count + 8u - m_max_lag) % 8u];
+  if (m_retrace_count >= m_max_lag && m_done.load(std::memory_order_acquire) < mark) {
+    m_retrace_waits.fetch_add(1, std::memory_order_relaxed);
+    while (m_done.load(std::memory_order_acquire) < mark) {
+      std::this_thread::yield();
+    }
+  }
+  m_retrace_marks[m_retrace_count % 8u] = m_write.load(std::memory_order_relaxed);
+  ++m_retrace_count;
+}
+
 void GxAsyncFeeder::worker() {
   std::vector<std::uint8_t> chunk;
   chunk.reserve(64u * 1024u);

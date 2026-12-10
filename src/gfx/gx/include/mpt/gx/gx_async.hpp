@@ -2,8 +2,10 @@
 
 #include "mpt/gx/gx_fifo.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -42,6 +44,16 @@ public:
   void flush();
   // Guest thread: block until the worker has processed everything pushed so far.
   void sync();
+  // Guest thread, at each video retrace: wait until the worker has processed everything pushed
+  // before the retrace `max_lag_frames()` retraces ago, then mark this one. Keeps the worker within
+  // a couple of frames of the
+  // guest, as the real GPU is: the worker reads vertex arrays and display lists from guest memory
+  // when it gets to them, and games rewrite per-frame buffers (skinned models) once the frame that
+  // used them has been shown. A worker frames behind drew those draws with the new data.
+  void retrace();
+  void set_max_lag_frames(std::uint32_t frames) noexcept { m_max_lag = std::min<std::uint32_t>(frames, 7u); } // 0 = no bound
+  std::uint32_t max_lag_frames() const noexcept { return m_max_lag; }
+  std::uint64_t retrace_waits() const noexcept { return m_retrace_waits.load(std::memory_order_relaxed); }
 
   // Worker side (processor callbacks).
   void queue_pe_finish();
@@ -67,6 +79,11 @@ private:
   alignas(64) std::atomic<std::uint64_t> m_done{0};
   alignas(64) std::atomic<bool> m_stop{false};
   std::atomic<std::uint64_t> m_stalls{0};
+  std::atomic<std::uint64_t> m_retrace_waits{0};
+  std::array<std::uint64_t, 8> m_retrace_marks{}; // m_write at the last 8 retraces (ring)
+  std::uint32_t m_retrace_count = 0;
+  std::uint32_t m_max_lag = 2;
+  std::chrono::steady_clock::time_point m_last_retrace{};
   std::array<std::uint8_t, 32> m_burst{};
   std::size_t m_burst_len = 0;
   std::thread m_thread;
