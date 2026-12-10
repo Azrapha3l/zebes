@@ -17,6 +17,7 @@ target_link_libraries(mpt_app_runtime PUBLIC
   mpt_input
   mpt_audio
   mpt_gx
+  mpt_texpack
   mpt_vk
   mpt_ui
   SDL3::SDL3
@@ -35,6 +36,7 @@ set(_normal_archives
   "$<TARGET_FILE:mpt_ui>"
   "$<TARGET_FILE:mpt_vk>"
   "$<TARGET_FILE:mpt_gx>"
+  "$<TARGET_FILE:mpt_texpack>"
   "$<TARGET_FILE:mpt_audio>"
   "$<TARGET_FILE:mpt_input>"
   "$<TARGET_FILE:mpt_disc>"
@@ -48,6 +50,8 @@ set(_external_libs
   "$<TARGET_LINKER_FILE:SDL3::SDL3>"
   "$<TARGET_LINKER_FILE:Vulkan::Vulkan>"
   "$<TARGET_LINKER_FILE:${MPT_ZSTD_TARGET}>"
+  "${MPT_PNG_STATIC}"
+  "${MPT_ZLIB_STATIC}"
 )
 if(WIN32)
   set(_sys_flags "-ldbghelp;-lwinmm;-lole32;-luuid;-lshell32;-Wl,--export-all-symbols")
@@ -70,6 +74,7 @@ add_custom_target(mpt_link_kit ALL
     mpt_ui
     mpt_vk
     mpt_gx
+    mpt_texpack
     mpt_audio
     mpt_input
     mpt_disc

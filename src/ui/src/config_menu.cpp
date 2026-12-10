@@ -539,6 +539,28 @@ void ConfigMenu::draw_tab_video(mpt::config::AppConfig& cfg, mpt::vk::VkContext&
     cfg.frame_rate_limit = static_cast<mpt::config::FrameRateLimit>(fr);
   }
 
+  static constexpr std::array<const char*, 3> kAspects = {"16:9 Widescreen", "4:3 Original", "Stretch to Window"};
+  int ar = static_cast<int>(cfg.aspect_ratio);
+  if (opt_choice("Aspect Ratio", &ar, kAspects.data(), 3, 0,
+                 "16:9 has the games render widescreen, shown with side bars on wider screens. The games read "
+                 "16:9 / 4:3 at launch: switching between those two takes effect on the next launch.",
+                 false)) {
+    cfg.aspect_ratio = static_cast<mpt::config::AspectRatio>(ar);
+  }
+
+  static constexpr std::array<const char*, 8> kScales = {"1x Native (480p)", "2x (960p)",  "3x (1440p)",
+                                                         "4x (4K)",          "5x (2400p)", "6x (5K)",
+                                                         "7x (3360p)",       "8x (8K)"};
+  int ir = std::clamp(cfg.internal_resolution, 1, 8) - 1;
+  if (opt_choice("Internal Resolution", &ir, kScales.data(), 8, 1,
+                 "Renders the game at a multiple of the Wii's 640x480 for sharper output. Higher costs GPU time.",
+                 false)) {
+    cfg.internal_resolution = ir + 1;
+  }
+
+  opt_toggle("HD Texture Packs", &cfg.texture_packs, true,
+             "Uses Dolphin/PrimeHack-format HD textures from the texture-pack folder next to the game.");
+
   opt_toggle("Vulkan Validation", &cfg.vulkan_validation, false,
              "Enables VK_LAYER_KHRONOS_validation on next launch for RenderDoc & driver debugging.");
 

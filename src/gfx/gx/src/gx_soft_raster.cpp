@@ -117,12 +117,15 @@ std::uint32_t wrap_coord(float c, std::uint32_t size, std::uint8_t mode) {
 }
 
 Vec4 sample(const GxTexture& tex, float u, float v, std::uint8_t wrap_s, std::uint8_t wrap_t) {
-  if (tex.width == 0u || tex.height == 0u || tex.rgba_size() < static_cast<std::size_t>(tex.width) * tex.height * 4u) {
+  // RGBA8 only (BCn replacements from texture packs draw untextured in the CPU reference).
+  const std::uint32_t w = tex.data_width();
+  const std::uint32_t h = tex.data_height();
+  if (w == 0u || h == 0u || tex.pixel_format != 0u || tex.rgba_size() < static_cast<std::size_t>(w) * h * 4u) {
     return {1.0f, 1.0f, 1.0f, 1.0f};
   }
-  const std::uint32_t tx = wrap_coord(u, tex.width, wrap_s);
-  const std::uint32_t ty = wrap_coord(v, tex.height, wrap_t);
-  const std::uint8_t* t = tex.rgba() + (static_cast<std::size_t>(ty) * tex.width + tx) * 4u;
+  const std::uint32_t tx = wrap_coord(u, w, wrap_s);
+  const std::uint32_t ty = wrap_coord(v, h, wrap_t);
+  const std::uint8_t* t = tex.rgba() + (static_cast<std::size_t>(ty) * tex.data_width() + tx) * 4u;
   return {t[0] / 255.0f, t[1] / 255.0f, t[2] / 255.0f, t[3] / 255.0f};
 }
 

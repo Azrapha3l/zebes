@@ -91,6 +91,10 @@ public:
   // mirrors every change to disk, so saves survive restarts and OSExec reboots. /tmp is emptied, as
   // IOS does at boot. Returns files loaded.
   std::size_t set_nand_root(const std::filesystem::path& root);
+  // Sets the console's TV aspect ratio (SYSCONF IPL.AR: 0 = 4:3, 1 = 16:9) in the loaded SYSCONF.
+  // Games read it at boot; in 16:9 they render anamorphic widescreen into the same 640-wide frame.
+  // Returns false when there is no SYSCONF item to change.
+  bool set_widescreen(bool widescreen);
   // Host path of a NAND path under the root (characters Windows forbids are escaped as %XX).
   static std::filesystem::path nand_host_path(const std::filesystem::path& root, const std::string& nand_path);
   // Title id of the running game (0x00010000 << 32 | disc game id) and its NAND data directory.

@@ -745,6 +745,10 @@ std::uint64_t gx_hash_bytes(const std::uint8_t* data, std::size_t size, std::uin
 }
 
 void GxFifoProcessor::trim_decode_cache() {
+  if (m_replace_refresh.exchange(false, std::memory_order_relaxed)) {
+    m_decode_cache.clear();
+    return;
+  }
   // Every 120 frames, drop textures unused for 600 frames; keep the cache under 4096 entries.
   if (m_frame_counter % 120u != 0u && m_decode_cache.size() < 4096u) {
     return;
@@ -1022,10 +1026,12 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
     key = gx_hash_bytes(pal, std::min(used, entries) * 2u, key ^ (static_cast<std::uint64_t>((tlut >> 10) & 3u) << 60));
   }
   tex.hash = key;
+  DecodedTexture* entry = nullptr;
   if (auto it = m_decode_cache.find(key); it != m_decode_cache.end()) {
     it->second.last_frame = m_frame_counter;
     tex.pixels = it->second.pixels;
     ++m_stats.texture_cache_hits;
+    entry = &it->second;
   } else {
     auto rgba = std::make_shared<std::vector<std::uint8_t>>();
     gx_decode_texture(format, width, height, have ? m_raw_scratch.data() : nullptr, pal, entries, (tlut >> 10) & 3u,
@@ -1042,7 +1048,34 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
     }
     ++m_stats.textures_decoded;
     tex.pixels = rgba;
-    m_decode_cache.emplace(key, DecodedTexture{std::move(rgba), m_frame_counter});
+    entry = &m_decode_cache.emplace(key, DecodedTexture{std::move(rgba), m_frame_counter, GxReplaceResult::Pending, {}}).first->second;
+  }
+  if (m_replacer && have && entry->replace == GxReplaceResult::Pending) {
+    GxTextureSource src;
+    src.format = format;
+    src.width = width;
+    src.height = height;
+    src.mipmaps = ((mode0 >> 5) & 3u) != 0u;
+    src.levels = levels;
+    src.data = m_raw_scratch.data();
+    src.size = size;
+    src.palette = pal;
+    src.palette_bytes = static_cast<std::size_t>(entries) * 2u;
+    src.palette_format = (tlut >> 10) & 3u;
+    entry->replace = m_replacer(src, entry->replacement);
+  } else if (!m_replacer) {
+    entry->replace = GxReplaceResult::None;
+  }
+  if (entry->replace == GxReplaceResult::Ready && entry->replacement.pixels) {
+    // An HD replacement: same GX size for texture coordinates, its own pixels and cache key.
+    const GxReplacement& r = entry->replacement;
+    tex.pixel_width = r.width;
+    tex.pixel_height = r.height;
+    tex.pixel_format = r.pixel_format;
+    tex.levels = r.levels;
+    tex.pixels = r.pixels;
+    tex.hash = key ^ (r.id * 0x9E3779B97F4A7C15ull) ^ 0x5245504Cull;
+    ++m_stats.textures_replaced;
   }
   m_pending_textures.push_back(std::move(tex));
   m_tex_keys.push_back({addr, image0, paletted ? tlut : 0u, gen});

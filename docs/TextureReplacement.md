@@ -30,3 +30,14 @@ From `references/dolphin/Source/Core/VideoCommon/TextureInfo.cpp` and `HiresText
 - **Formats**: `.png` (RGBA8 decode) and `.dds` (direct GPU upload for BC1/BC2/BC3/BC4/BC5/BC7 without CPU decompression!).
 - **Async Streaming & Memory Budget**: Background worker thread loads/decodes replacements into a bounded LRU GPU memory budget; falls back seamlessly to original GX texture while loading or if budget is exceeded.
 - **Texture Dumping & Debugging**: Toggleable texture dumper emitting exact Dolphin-compatible filenames, plus overlay/log diagnostics for alpha transparency, HUD font scaling, and palette-dependent mismatches.
+
+## 5. Implemented (Stage 3T)
+
+- **Folder**: every `tex1_*.png` / `tex1_*.dds` below `<game folder>/texture-pack/` (any subfolders, e.g. a pack's own `R3ME01/` folder) is used; the Trilogy's three games share one game ID, so packs for all three can sit side by side. `_arb` is accepted; duplicate names keep the first file.
+- **Names**: `src/gfx/texpack` computes Dolphin's name for each decoded guest texture (`tex1_<w>x<h>[_m]_<XXH64 of the base level>[_<XXH64 of the used palette range>]_<format>`, including Dolphin's quirk for C14X2 ranges) and tries the exact name, then the palette and texture wildcards.
+- **Formats**: PNG (RGBA8, mip levels box-filtered when the game samples mips) and DDS (BC1/BC2/BC3/BC7 and 32-bit RGBA, uploaded as they are with the file's mip levels; needs `textureCompressionBC`, enabled when the GPU has it).
+- **Loading**: a worker thread loads files on first use; the original texture draws until the replacement is ready, so a new texture never stalls a frame. Loaded images stay under a 2 GiB budget (least recently used dropped).
+- **Rendering**: a replacement keeps the guest texture's GX size for texture coordinates and indirect texturing offsets (TEV `dims`), with its own pixel size, format and GPU cache key.
+- **Settings**: F1 > Video > `HD Texture Packs` (on by default, switches live).
+- **Dumping**: `--dump-textures <dir>` writes each new guest texture once as a Dolphin-named PNG (to make packs or find a texture's name).
+- **Verified**: an MP1 run with a test pack (PNG 1024x1024 and DXT5 DDS) replaced the Tallon IV planet in the intro. Not yet checked against a published Trilogy pack.

@@ -209,6 +209,23 @@ std::filesystem::path WiiHardwareMmio::nand_host_path(const std::filesystem::pat
   return out;
 }
 
+bool WiiHardwareMmio::set_widescreen(bool widescreen) {
+  const auto it = m_nand.find("/shared2/sys/SYSCONF");
+  if (it == m_nand.end()) {
+    return false;
+  }
+  auto& d = it->second;
+  // Item: header byte (type 3 = byte << 5 | name length - 1), "IPL.AR", value byte.
+  static constexpr char kName[] = "IPL.AR";
+  for (std::size_t i = 1; i + 7u < d.size() && i < 0x3FFCu; ++i) {
+    if (d[i - 1u] == ((3u << 5) | 5u) && std::memcmp(&d[i], kName, 6) == 0) {
+      d[i + 6u] = widescreen ? 1u : 0u;
+      return true;
+    }
+  }
+  return false;
+}
+
 std::size_t WiiHardwareMmio::set_nand_root(const std::filesystem::path& root) {
   m_nand_root = root;
   std::error_code ec;

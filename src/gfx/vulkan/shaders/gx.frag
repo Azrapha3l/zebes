@@ -19,6 +19,7 @@ struct Tev {
   uvec4 icmd[4]; // IND_CMD per stage (BP 0x10 + s)
   uvec4 imtx[3]; // indirect matrices (BP 0x06..0x0E), nine used
   uvec4 iref;    // x, y: RAS1_SS0/SS1, z: RAS1_IREF, w: indirect stage count
+  uvec4 dims[2]; // GX size of each map (width | height << 16); 0 = the bound image's size
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer TevBuffer {
@@ -100,7 +101,7 @@ vec4 sample_map(uint m, vec2 uv) {
   }
 }
 
-ivec2 map_size(uint m) {
+ivec2 image_size(uint m) {
   switch (m) {
   case 0u: return textureSize(tex[0], 0);
   case 1u: return textureSize(tex[1], 0);
@@ -111,6 +112,12 @@ ivec2 map_size(uint m) {
   case 6u: return textureSize(tex[6], 0);
   default: return textureSize(tex[7], 0);
   }
+}
+
+// GX size of map m (texel units for indirect offsets): an HD replacement keeps the guest's size.
+ivec2 map_size(uint m) {
+  uint d = tevs[pc.tev].dims[m / 4u][m % 4u];
+  return d != 0u ? ivec2(int(d & 0xFFFFu), int(d >> 16)) : image_size(m);
 }
 
 int s11(uint v) { return int(v << 21) >> 21; }

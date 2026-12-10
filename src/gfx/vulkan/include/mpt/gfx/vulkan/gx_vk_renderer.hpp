@@ -22,16 +22,14 @@ using VmaAllocation = VmaAllocation_T*;
 namespace mpt::vk {
 
 // Draws guest GX frames with Vulkan. Each frame is rendered off screen into an EFB-sized color +
-// depth target (640x528 at kEfbScale), with decoded textures uploaded through a content-hash cache,
+// depth target (640x528 times the internal resolution scale), with decoded textures uploaded through a content-hash cache,
 // TEV evaluated in the fragment shader, the PE blend and z modes, and EFB -> texture copies done on
 // the GPU between draws. The presented XFB rectangle of the EFB is then drawn into the window.
 // Without texture decoding in the snapshot, draws fall back to vertex color (times the stage 0
 // texture when one is present).
 class GxVulkanRenderer {
 public:
-  static constexpr std::uint32_t kEfbScale = 2;
-  static constexpr std::uint32_t kEfbWidth = 640u * kEfbScale;
-  static constexpr std::uint32_t kEfbHeight = 528u * kEfbScale;
+  static constexpr std::uint32_t kMaxInternalScale = 8;
 
   GxVulkanRenderer() = default;
   ~GxVulkanRenderer() = default;
@@ -54,6 +52,17 @@ public:
   void prepare(VkCommandBuffer cmd, std::uint32_t slot);
   // Render thread, inside the swapchain pass: draws the XFB rectangle of the EFB.
   void render(VkCommandBuffer cmd, VkExtent2D extent);
+
+  // Internal resolution: the EFB is 640x528 times `scale` (1 = native Wii, 1..kMaxInternalScale).
+  // Any thread; applied by the render thread before its next frame (EFB copies restart).
+  void set_internal_scale(std::uint32_t scale) noexcept;
+  std::uint32_t internal_scale() const noexcept { return m_efb_scale; }
+  // Presented aspect ratio (width / height): the frame is centred with black bars. 0 stretches it
+  // over the whole window. Any thread.
+  void set_display_aspect(float aspect) noexcept;
+  // The window area the frame was last drawn to, in pixels (x, y, width, height), for mapping the
+  // mouse to the frame.
+  std::array<float, 4> display_rect() const noexcept;
 
   // Copies the presented rectangle of the next rendered frame to host memory (--screenshot).
   void request_capture() noexcept { m_capture_requested = true; }
@@ -85,6 +94,7 @@ private:
     std::uint32_t icmd[16];
     std::uint32_t imtx[12]; // nine used
     std::uint32_t iref[4];  // RAS1_SS0, RAS1_SS1, RAS1_IREF, indirect stage count
+    std::uint32_t dims[8];  // GX size of each map: width | height << 16
   };
   struct TexRef {
     std::uint64_t hash = 0;
@@ -92,6 +102,7 @@ private:
     std::uint32_t address = 0;
     bool efb_copy = false;
     std::uint32_t levels = 1;
+    std::uint8_t pixel_format = 0; // GxTexture::pixel_format
     std::shared_ptr<const std::vector<std::uint8_t>> pixels;
   };
   struct Draw {
@@ -206,6 +217,14 @@ private:
   std::shared_ptr<Frame> m_pending;
   std::shared_ptr<mpt::gx::GxFrameSnapshot> m_pending_snap;
   std::atomic<std::uint64_t> m_dropped{0};
+  std::uint32_t m_efb_scale = 2;
+  std::uint32_t m_efb_width = 640u * 2u;
+  std::uint32_t m_efb_height = 528u * 2u;
+  std::atomic<std::uint32_t> m_requested_scale{2};
+  std::atomic<float> m_display_aspect{0.0f};
+  mutable std::mutex m_display_mutex;
+  std::array<float, 4> m_display_rect{0.0f, 0.0f, 0.0f, 0.0f};
+  bool rescale_efb(std::uint32_t scale);
   std::condition_variable m_taken_cv; // signalled when prepare() takes the pending frame
   std::shared_ptr<Frame> build_frame(const mpt::gx::GxFrameSnapshot& snap) const;
 

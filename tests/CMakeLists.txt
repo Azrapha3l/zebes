@@ -2,6 +2,7 @@ add_executable(mpt_tests
   test_main.cpp
   test_memory.cpp
   test_config.cpp
+  test_texpack.cpp
   test_disc.cpp
   test_diagnostics.cpp
   test_input.cpp
@@ -21,9 +22,11 @@ target_link_libraries(mpt_tests PRIVATE
   mpt_input
   mpt_audio
   mpt_gx
+  mpt_texpack
   mpt_runtime
   mpt_recomp_lib
 )
 mpt_set_warnings(mpt_tests)
 
 add_test(NAME mpt_unit_tests COMMAND mpt_tests)
+target_include_directories(mpt_tests PRIVATE "${MPT_XXHASH_INCLUDE}")

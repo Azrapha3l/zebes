@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -88,6 +89,50 @@ VkBlendFactor blend_factor(std::uint32_t f, bool is_src) {
 // dst factor (GX_BL_* values, see blend_factor), 8-9 topology (set by the caller), 10-12 alpha src
 // factor, 13-15 alpha dst factor, 16 subtract, 17 logic op, 18-21 logic mode, 22 color update,
 // 23 alpha update.
+// Texture pixel layouts (GxTexture::pixel_format): RGBA8 rows or BCn blocks from HD packs.
+VkFormat tex_vk_format(std::uint8_t pixel_format) {
+  switch (pixel_format) {
+  case 1u: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+  case 2u: return VK_FORMAT_BC2_UNORM_BLOCK;
+  case 3u: return VK_FORMAT_BC3_UNORM_BLOCK;
+  case 7u: return VK_FORMAT_BC7_UNORM_BLOCK;
+  default: return VK_FORMAT_R8G8B8A8_UNORM;
+  }
+}
+
+VkDeviceSize tex_level_bytes(std::uint8_t pixel_format, std::uint32_t w, std::uint32_t h) {
+  const VkDeviceSize bw = (w + 3u) / 4u;
+  const VkDeviceSize bh = (h + 3u) / 4u;
+  switch (pixel_format) {
+  case 1u: return bw * bh * 8u;
+  case 2u:
+  case 3u:
+  case 7u: return bw * bh * 16u;
+  default: return static_cast<VkDeviceSize>(w) * h * 4u;
+  }
+}
+
+// Mip levels to upload: all of them when the buffer holds the whole chain, else the base level.
+template <typename T>
+std::uint32_t tex_upload_levels(const T& t) {
+  const std::uint32_t want = std::min<std::uint32_t>(std::max(t.levels, 1u), 16u);
+  VkDeviceSize chain = 0;
+  for (std::uint32_t l = 0; l < want; ++l) {
+    chain += tex_level_bytes(t.pixel_format, std::max(t.width >> l, 1u), std::max(t.height >> l, 1u));
+  }
+  return t.pixels->size() >= chain ? want : 1u;
+}
+
+template <typename T>
+VkDeviceSize tex_upload_bytes(const T& t) {
+  VkDeviceSize bytes = 0;
+  const std::uint32_t levels = tex_upload_levels(t);
+  for (std::uint32_t l = 0; l < levels; ++l) {
+    bytes += tex_level_bytes(t.pixel_format, std::max(t.width >> l, 1u), std::max(t.height >> l, 1u));
+  }
+  return bytes;
+}
+
 std::uint32_t pe_pipeline_key(const mpt::gx::GxDrawBatch& b, bool logic_op_supported) {
   const std::uint32_t cm = b.cmode0;
   const bool target_has_alpha = b.pixel_format == 1u;
@@ -303,10 +348,13 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   }
 
   // EFB targets and a 1x1 white texture for unbound maps.
-  if (!create_image(kEfbColorFormat, kEfbWidth, kEfbHeight,
+  m_efb_scale = m_requested_scale.load(std::memory_order_relaxed);
+  m_efb_width = 640u * m_efb_scale;
+  m_efb_height = 528u * m_efb_scale;
+  if (!create_image(kEfbColorFormat, m_efb_width, m_efb_height,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, m_efb_color) ||
-      !create_image(kEfbDepthFormat, kEfbWidth, kEfbHeight,
+      !create_image(kEfbDepthFormat, m_efb_width, m_efb_height,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     VK_IMAGE_ASPECT_DEPTH_BIT, m_efb_depth) ||
       !create_image(kEfbColorFormat, 1u, 1u, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -368,7 +416,7 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   }
 
   MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan,
-               "Initialized GxVulkanRenderer (EFB {}x{}, TEV in shaders, GPU EFB copies)", kEfbWidth, kEfbHeight);
+               "Initialized GxVulkanRenderer (EFB {}x{}, TEV in shaders, GPU EFB copies)", m_efb_width, m_efb_height);
   return true;
 }
 
@@ -775,11 +823,12 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
   for (const auto& t : snap.textures) {
     TexRef r;
     r.hash = t.hash;
-    r.width = t.width;
-    r.height = t.height;
+    r.width = t.data_width(); // pixel size (an HD replacement can be larger than the GX size)
+    r.height = t.data_height();
     r.address = t.address;
     r.efb_copy = t.format == mpt::gx::kGxFormatGpuEfbCopy;
     r.levels = std::max(t.levels, 1u);
+    r.pixel_format = t.pixel_format;
     r.pixels = t.pixels;
     frame->textures.push_back(std::move(r));
   }
@@ -790,6 +839,8 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     for (std::uint32_t m = 0; m < 8u; ++m) {
       if (st.texture[m] >= 0 && static_cast<std::size_t>(st.texture[m]) < snap.textures.size()) {
         mask |= 1u << m;
+        const auto& t = snap.textures[static_cast<std::size_t>(st.texture[m])];
+        g.dims[m] = (t.width & 0xFFFFu) | (t.height << 16);
       }
     }
     g.hdr[0] = st.num_stages;
@@ -1008,15 +1059,15 @@ void GxVulkanRenderer::begin_efb(VkCommandBuffer cmd, bool clear, const std::arr
   depth_att.clearValue.depthStencil = {1.0f, 0u};
   VkRenderingInfo ri{};
   ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-  ri.renderArea = {{0, 0}, {kEfbWidth, kEfbHeight}};
+  ri.renderArea = {{0, 0}, {m_efb_width, m_efb_height}};
   ri.layerCount = 1;
   ri.colorAttachmentCount = 1;
   ri.pColorAttachments = &color_att;
   ri.pDepthAttachment = &depth_att;
   vkCmdBeginRendering(cmd, &ri);
-  VkViewport vp{0.0f, 0.0f, static_cast<float>(kEfbWidth), static_cast<float>(kEfbHeight), 0.0f, 1.0f};
+  VkViewport vp{0.0f, 0.0f, static_cast<float>(m_efb_width), static_cast<float>(m_efb_height), 0.0f, 1.0f};
   vkCmdSetViewport(cmd, 0, 1, &vp);
-  VkRect2D sc{{0, 0}, {kEfbWidth, kEfbHeight}};
+  VkRect2D sc{{0, 0}, {m_efb_width, m_efb_height}};
   vkCmdSetScissor(cmd, 0, 1, &sc);
 }
 
@@ -1091,6 +1142,11 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     return;
   }
   ++m_frame_counter;
+  if (const std::uint32_t want = m_requested_scale.load(std::memory_order_relaxed); want != m_efb_scale) {
+    if (!rescale_efb(want)) {
+      m_requested_scale.store(m_efb_scale, std::memory_order_relaxed);
+    }
+  }
   // Images retired more than a full ring of frames ago are no longer referenced by the GPU.
   std::erase_if(m_graveyard, [&](auto& entry) {
     if (entry.first + VkContext::kFramesInFlight + 1u < m_frame_counter) {
@@ -1149,15 +1205,9 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   std::vector<std::size_t> uploads;
   for (std::size_t i = 0; i < frame->textures.size(); ++i) {
     const TexRef& t = frame->textures[i];
-    if (t.efb_copy || !t.pixels || t.pixels->size() < static_cast<std::size_t>(t.width) * t.height * 4u) {
+    if (t.efb_copy || !t.pixels || t.pixels->size() < tex_level_bytes(t.pixel_format, t.width, t.height)) {
       continue;
     }
-    // Mip chain size; a short buffer uploads the base level only.
-    std::size_t chain = 0;
-    for (std::uint32_t l = 0; l < t.levels; ++l) {
-      chain += static_cast<std::size_t>(std::max(t.width >> l, 1u)) * std::max(t.height >> l, 1u) * 4u;
-    }
-    const bool mips = t.levels > 1u && t.pixels->size() >= chain;
     if (auto it = m_textures.find(t.hash); it != m_textures.end()) {
       it->second.last_used = m_frame_counter;
       continue;
@@ -1167,22 +1217,16 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
       continue;
     }
     uploads.push_back(i);
-    staging_bytes += mips ? static_cast<VkDeviceSize>(chain) : static_cast<VkDeviceSize>(t.width) * t.height * 4u;
+    staging_bytes += static_cast<VkDeviceSize>(tex_upload_bytes(t)) + 16u; // + offset alignment
   }
   if (!uploads.empty() && ensure_buffer(slot.staging, staging_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) {
     VkDeviceSize off = 0;
     for (const std::size_t i : uploads) {
       const TexRef& t = frame->textures[i];
       GpuImage img;
-      std::uint32_t levels = 1u;
-      std::size_t chain = 0;
-      for (std::uint32_t l = 0; l < t.levels; ++l) {
-        chain += static_cast<std::size_t>(std::max(t.width >> l, 1u)) * std::max(t.height >> l, 1u) * 4u;
-      }
-      if (t.levels > 1u && t.pixels->size() >= chain) {
-        levels = t.levels;
-      }
-      if (!create_image(kEfbColorFormat, t.width, t.height,
+      const std::uint32_t levels = tex_upload_levels(t);
+      off = (off + 15u) & ~VkDeviceSize{15u}; // BCn copies need block-aligned offsets
+      if (!create_image(tex_vk_format(t.pixel_format), t.width, t.height,
                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, img,
                         levels)) {
         continue;
@@ -1195,7 +1239,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
         regions[l].bufferOffset = off + bytes;
         regions[l].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
         regions[l].imageExtent = {lw, lh, 1u};
-        bytes += static_cast<VkDeviceSize>(lw) * lh * 4u;
+        bytes += tex_level_bytes(t.pixel_format, lw, lh);
       }
       std::memcpy(static_cast<std::uint8_t*>(slot.staging.mapped) + off, t.pixels->data(), bytes);
       image_barrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -1230,8 +1274,8 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   for (const CopyPass& cp : frame->copies) {
     const std::uint32_t w = cp.copy.half ? std::max(cp.copy.width / 2u, 1u) : cp.copy.width;
     const std::uint32_t h = cp.copy.half ? std::max(cp.copy.height / 2u, 1u) : cp.copy.height;
-    const std::uint32_t sw = w * kEfbScale;
-    const std::uint32_t sh = h * kEfbScale;
+    const std::uint32_t sw = w * m_efb_scale;
+    const std::uint32_t sh = h * m_efb_scale;
     auto it = m_copy_images.find(cp.copy.dest);
     if (it != m_copy_images.end() && (it->second.width != sw || it->second.height != sh)) {
       m_graveyard.emplace_back(m_frame_counter, it->second);
@@ -1401,9 +1445,9 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     if (d.scissor[2] == 0u || d.scissor[3] == 0u) {
       continue; // an empty GX scissor draws nothing
     }
-    // GX scissor is in EFB pixels; the EFB target is kEfbScale times larger.
-    const VkRect2D dsc{{static_cast<std::int32_t>(d.scissor[0] * kEfbScale), static_cast<std::int32_t>(d.scissor[1] * kEfbScale)},
-                       {d.scissor[2] * kEfbScale, d.scissor[3] * kEfbScale}};
+    // GX scissor is in EFB pixels; the EFB target is m_efb_scale times larger.
+    const VkRect2D dsc{{static_cast<std::int32_t>(d.scissor[0] * m_efb_scale), static_cast<std::int32_t>(d.scissor[1] * m_efb_scale)},
+                       {d.scissor[2] * m_efb_scale, d.scissor[3] * m_efb_scale}};
     vkCmdSetScissor(cmd, 0, 1, &dsc);
     vkCmdSetDepthTestEnable(cmd, d.z_enable ? VK_TRUE : VK_FALSE);
     vkCmdSetDepthWriteEnable(cmd, d.z_enable && d.z_update ? VK_TRUE : VK_FALSE);
@@ -1427,14 +1471,14 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
                     (frame->xfb_rect[0] + frame->xfb_rect[2]) / 640.0f,
                     (frame->xfb_rect[1] + frame->xfb_rect[3]) / 528.0f};
   if (m_capture_requested &&
-      ensure_buffer(m_readback, static_cast<VkDeviceSize>(kEfbWidth) * kEfbHeight * 4u,
+      ensure_buffer(m_readback, static_cast<VkDeviceSize>(m_efb_width) * m_efb_height * 4u,
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
     image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                   kColorAccess, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {kEfbWidth, kEfbHeight, 1u};
+    region.imageExtent = {m_efb_width, m_efb_height, 1u};
     vkCmdCopyImageToBuffer(cmd, m_efb_color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_readback.buffer, 1,
                            &region);
     image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -1462,17 +1506,17 @@ bool GxVulkanRenderer::take_capture(std::vector<std::uint8_t>& rgb, std::uint32_
     return false;
   }
   vmaInvalidateAllocation(m_vma, m_readback.alloc, 0, VK_WHOLE_SIZE);
-  const auto x0 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[0], 0.0f, 1.0f) * kEfbWidth);
-  const auto y0 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[1], 0.0f, 1.0f) * kEfbHeight);
-  const auto x1 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[2], 0.0f, 1.0f) * kEfbWidth);
-  const auto y1 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[3], 0.0f, 1.0f) * kEfbHeight);
+  const auto x0 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[0], 0.0f, 1.0f) * m_efb_width);
+  const auto y0 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[1], 0.0f, 1.0f) * m_efb_height);
+  const auto x1 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[2], 0.0f, 1.0f) * m_efb_width);
+  const auto y1 = static_cast<std::uint32_t>(std::clamp(m_capture_rect[3], 0.0f, 1.0f) * m_efb_height);
   width = x1 > x0 ? x1 - x0 : 1u;
   height = y1 > y0 ? y1 - y0 : 1u;
   rgb.resize(static_cast<std::size_t>(width) * height * 3u);
   const auto* src = static_cast<const std::uint8_t*>(m_readback.mapped);
   for (std::uint32_t y = 0; y < height; ++y) {
     for (std::uint32_t x = 0; x < width; ++x) {
-      const std::uint8_t* p = src + ((static_cast<std::size_t>(y0 + y) * kEfbWidth) + x0 + x) * 4u;
+      const std::uint8_t* p = src + ((static_cast<std::size_t>(y0 + y) * m_efb_width) + x0 + x) * 4u;
       std::uint8_t* d = &rgb[(static_cast<std::size_t>(y) * width + x) * 3u];
       d[0] = p[0];
       d[1] = p[1];
@@ -1483,11 +1527,97 @@ bool GxVulkanRenderer::take_capture(std::vector<std::uint8_t>& rgb, std::uint32_
   return true;
 }
 
+void GxVulkanRenderer::set_internal_scale(std::uint32_t scale) noexcept {
+  m_requested_scale.store(std::clamp<std::uint32_t>(scale, 1u, kMaxInternalScale), std::memory_order_relaxed);
+}
+
+void GxVulkanRenderer::set_display_aspect(float aspect) noexcept {
+  m_display_aspect.store(aspect, std::memory_order_relaxed);
+}
+
+std::array<float, 4> GxVulkanRenderer::display_rect() const noexcept {
+  const std::lock_guard<std::mutex> lock(m_display_mutex);
+  return m_display_rect;
+}
+
+bool GxVulkanRenderer::rescale_efb(std::uint32_t scale) {
+  // Rare (a settings change): wait for the GPU, so the EFB images and the descriptor sets that
+  // name them are free, then rebuild them at the new size. EFB copies are dropped and restart.
+  vkDeviceWaitIdle(m_device);
+  for (auto& [frame, img] : m_graveyard) {
+    destroy_image(img);
+  }
+  m_graveyard.clear();
+  for (auto& [addr, img] : m_copy_images) {
+    destroy_image(img);
+  }
+  m_copy_images.clear();
+  destroy_image(m_efb_color);
+  destroy_image(m_efb_depth);
+  for (std::uint32_t s : {scale, 2u, 1u}) {
+    m_efb_scale = s;
+    m_efb_width = 640u * s;
+    m_efb_height = 528u * s;
+    if (create_image(kEfbColorFormat, m_efb_width, m_efb_height,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT, m_efb_color) &&
+        create_image(kEfbDepthFormat, m_efb_width, m_efb_height,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_DEPTH_BIT, m_efb_depth)) {
+      break;
+    }
+    destroy_image(m_efb_color);
+    destroy_image(m_efb_depth);
+  }
+  if (m_efb_color.image == VK_NULL_HANDLE || m_efb_depth.image == VK_NULL_HANDLE) {
+    MPT_LOG_ERROR(mpt::diag::LogCategory::Vulkan, "Could not create the EFB at any internal resolution");
+    return false;
+  }
+  VkDescriptorImageInfo ii{m_linear_clamp, m_efb_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkDescriptorImageInfo di{m_nearest_clamp, m_efb_depth.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  VkWriteDescriptorSet w[2]{};
+  for (int i = 0; i < 2; ++i) {
+    w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[i].descriptorCount = 1;
+    w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  }
+  w[0].dstSet = m_efb_set;
+  w[0].pImageInfo = &ii;
+  w[1].dstSet = m_efb_depth_set;
+  w[1].pImageInfo = &di;
+  vkUpdateDescriptorSets(m_device, 2, w, 0, nullptr);
+  m_efb_ready = false; // the next frame starts the new images from UNDEFINED
+  MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "Internal resolution {}x ({}x{})", m_efb_scale, m_efb_width,
+               m_efb_height);
+  return m_efb_scale == scale;
+}
+
 void GxVulkanRenderer::render(VkCommandBuffer cmd, VkExtent2D extent) {
   if (!m_efb_ready || m_present_pipeline == VK_NULL_HANDLE || extent.width == 0u || extent.height == 0u) {
     return;
   }
-  VkViewport vp{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+  // Centre the frame at the display aspect ratio, with black bars (pillarbox/letterbox).
+  float x = 0.0f, y = 0.0f;
+  float w = static_cast<float>(extent.width), h = static_cast<float>(extent.height);
+  if (const float aspect = m_display_aspect.load(std::memory_order_relaxed); aspect > 0.0f) {
+    if (w / h > aspect) {
+      x = std::floor((w - h * aspect) * 0.5f);
+      w = std::round(h * aspect);
+    } else {
+      y = std::floor((h - w / aspect) * 0.5f);
+      h = std::round(w / aspect);
+    }
+    VkClearAttachment ca{};
+    ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    ca.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    const VkClearRect cr{{{0, 0}, extent}, 0, 1};
+    vkCmdClearAttachments(cmd, 1, &ca, 1, &cr);
+  }
+  {
+    const std::lock_guard<std::mutex> lock(m_display_mutex);
+    m_display_rect = {x, y, w, h};
+  }
+  VkViewport vp{x, y, w, h, 0.0f, 1.0f};
   vkCmdSetViewport(cmd, 0, 1, &vp);
   VkRect2D sc{{0, 0}, extent};
   vkCmdSetScissor(cmd, 0, 1, &sc);

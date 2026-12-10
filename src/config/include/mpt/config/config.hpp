@@ -18,6 +18,12 @@ enum class FrameRateLimit : int {
   Uncapped = 2,
 };
 
+enum class AspectRatio : int {
+  Widescreen = 0, // the games render 16:9 (Wii TV setting), shown at 16:9 with side bars
+  Standard = 1,   // the games render 4:3 (Wii TV setting), shown at 4:3
+  Stretch = 2,    // 16:9 games stretched over the whole window
+};
+
 enum class ButtonPromptStyle : int {
   Auto = 0,
   Xbox = 1,
@@ -41,6 +47,9 @@ struct AppConfig {
   bool vsync = true;
   FrameRateLimit frame_rate_limit = FrameRateLimit::Fps60;
   bool vulkan_validation = false;
+  AspectRatio aspect_ratio = AspectRatio::Widescreen;
+  int internal_resolution = 2; // EFB scale: 1 = native Wii (640x528), up to 8
+  bool texture_packs = true;   // load HD texture packs from <game folder>/texture-pack
 
   // Controls
   float left_stick_deadzone = 0.15f;

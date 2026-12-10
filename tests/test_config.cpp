@@ -27,6 +27,8 @@ MPT_TEST(config_save_and_load_roundtrip) {
   saved.invert_y = true;
   saved.invert_x = true;
   saved.dual_stick_controls = false;
+  saved.aspect_ratio = mpt::config::AspectRatio::Stretch;
+  saved.internal_resolution = 4;
   saved.vibration_enabled = false;
   saved.button_prompt_style = mpt::config::ButtonPromptStyle::PlayStation;
   saved.verbose_logging = true;
@@ -54,6 +56,8 @@ MPT_TEST(config_save_and_load_roundtrip) {
   MPT_CHECK_EQ(loaded.invert_y, true);
   MPT_CHECK_EQ(loaded.invert_x, true);
   MPT_CHECK_EQ(loaded.dual_stick_controls, false);
+  MPT_CHECK_EQ(static_cast<int>(loaded.aspect_ratio), 2);
+  MPT_CHECK_EQ(loaded.internal_resolution, 4);
   MPT_CHECK_EQ(loaded.vibration_enabled, false);
   MPT_CHECK_EQ(static_cast<int>(loaded.button_prompt_style), 2);
   MPT_CHECK_EQ(loaded.verbose_logging, true);
@@ -72,6 +76,8 @@ MPT_TEST(config_clamps_invalid_values) {
         << "gpu_uuid=NOT_HEX\n"
         << "display_mode=99\n"
         << "window_width=10\n"
+        << "internal_resolution=40\n"
+        << "aspect_ratio=-3\n"
         << "[Controls]\n"
         << "left_stick_deadzone=9.0\n";
   }
@@ -81,6 +87,8 @@ MPT_TEST(config_clamps_invalid_values) {
   MPT_CHECK(loaded.gpu_uuid.empty());
   MPT_CHECK_EQ(static_cast<int>(loaded.display_mode), 2);
   MPT_CHECK_EQ(loaded.window_width, 640);
+  MPT_CHECK_EQ(loaded.internal_resolution, 8);
+  MPT_CHECK_EQ(static_cast<int>(loaded.aspect_ratio), 0);
   MPT_CHECK_NEAR(loaded.left_stick_deadzone, 0.50f, 1e-5f);
 
   std::filesystem::remove_all(temp_dir);

@@ -455,6 +455,9 @@ bool VkContext::create_logical_device(bool headless, std::string* error_out) {
   features2.features.shaderClipDistance = VK_TRUE;
   features2.features.depthClamp = supported.depthClamp;
   m_depth_clamp = supported.depthClamp == VK_TRUE;
+  // BC1-BC7 textures from HD texture packs (DDS) are sampled as they are.
+  features2.features.textureCompressionBC = supported.textureCompressionBC;
+  m_bc_textures = supported.textureCompressionBC == VK_TRUE;
 
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;

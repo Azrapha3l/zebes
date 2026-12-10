@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -23,8 +24,12 @@ struct GxVertex {
 // are shared and immutable: the decode cache hands the same buffer to every frame that uses the
 // texture, and `hash` identifies the contents (host renderers cache uploads by it).
 struct GxTexture {
-  std::uint32_t width = 0;
+  std::uint32_t width = 0;  // GX size (texel units for texture coordinates and indirect offsets)
   std::uint32_t height = 0;
+  // Size of the base level in `pixels` when it differs from the GX size (HD replacement); 0 = same.
+  std::uint32_t pixel_width = 0;
+  std::uint32_t pixel_height = 0;
+  std::uint8_t pixel_format = 0; // 0 RGBA8; 1/2/3/7 = BC1/BC2/BC3/BC7 blocks (HD replacements)
   std::uint32_t format = 0;
   std::uint32_t address = 0; // physical
   std::uint64_t hash = 0;
@@ -32,7 +37,34 @@ struct GxTexture {
   std::shared_ptr<const std::vector<std::uint8_t>> pixels; // RGBA8 levels, row-major, back to back
   const std::uint8_t* rgba() const noexcept { return pixels ? pixels->data() : nullptr; }
   std::size_t rgba_size() const noexcept { return pixels ? pixels->size() : 0u; }
+  std::uint32_t data_width() const noexcept { return pixel_width != 0u ? pixel_width : width; }
+  std::uint32_t data_height() const noexcept { return pixel_height != 0u ? pixel_height : height; }
 };
+
+// A guest texture as read from memory, for texture replacement (HD packs).
+struct GxTextureSource {
+  std::uint32_t format = 0;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  bool mipmaps = false; // TX_SETMODE0 mip filter on (Dolphin's "_m")
+  std::uint32_t levels = 1;
+  const std::uint8_t* data = nullptr; // all levels
+  std::size_t size = 0;
+  const std::uint8_t* palette = nullptr; // TMEM at the TLUT offset, big-endian entries
+  std::size_t palette_bytes = 0;
+  std::uint32_t palette_format = 0; // TLUT format (IA8, RGB565, RGB5A3)
+};
+
+struct GxReplacement {
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::uint32_t levels = 1;
+  std::uint8_t pixel_format = 0; // as GxTexture::pixel_format
+  std::uint64_t id = 0;
+  std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+};
+
+enum class GxReplaceResult : std::uint8_t { None, Pending, Ready };
 
 // 64-bit content hash used for texture caching.
 std::uint64_t gx_hash_bytes(const std::uint8_t* data, std::size_t size, std::uint64_t seed) noexcept;
@@ -168,6 +200,7 @@ struct GxFifoStats {
   std::uint64_t array_read_failures = 0;
   std::uint64_t textures_decoded = 0;
   std::uint64_t texture_cache_hits = 0; // decodes avoided by the cross-frame cache
+  std::uint64_t textures_replaced = 0;  // texture uses drawn with an HD pack replacement
   std::uint64_t tlut_loads = 0;
   std::uint64_t efb_copies_rendered = 0;
   std::uint64_t efb_copies_invalidated = 0; // copies dropped: memory rewritten or overlapped by a newer copy
@@ -199,6 +232,16 @@ public:
   void set_xfb_copy_callback(XfbCopyCallback cb) { m_xfb_copy_cb = std::move(cb); }
   // Needed for display lists (CALL_DL), indexed XF loads and indexed vertex attributes.
   void set_memory_reader(MemoryReadFn fn) { m_mem_read = std::move(fn); }
+  // Texture replacement (HD packs): asked for each decoded texture until it answers None or
+  // Ready; Pending asks again on later uses. Called on the processing thread.
+  using TextureReplacer = std::function<GxReplaceResult(const GxTextureSource&, GxReplacement&)>;
+  void set_texture_replacer(TextureReplacer fn) {
+    m_replacer = std::move(fn);
+    m_decode_cache.clear();
+  }
+  // Asks the replacer again for every texture from the next frame (packs switched on or off).
+  // Any thread.
+  void request_replacement_refresh() noexcept { m_replace_refresh.store(true, std::memory_order_relaxed); }
   // Decode the TEV stage 0 texture of every draw into the frame snapshot (costly; for frame dumps).
   void set_decode_textures(bool on) { m_decode_textures = on; }
   // EFB -> texture copies are performed by a GPU renderer from markers in the snapshot instead of
@@ -317,7 +360,11 @@ private:
   struct DecodedTexture {
     std::shared_ptr<const std::vector<std::uint8_t>> pixels;
     std::uint64_t last_frame = 0;
+    GxReplaceResult replace = GxReplaceResult::Pending; // Pending: ask the replacer (again)
+    GxReplacement replacement;
   };
+  TextureReplacer m_replacer;
+  std::atomic<bool> m_replace_refresh{false};
   std::unordered_map<std::uint64_t, DecodedTexture> m_decode_cache;
   void trim_decode_cache();
   std::vector<std::uint8_t> m_raw_scratch;

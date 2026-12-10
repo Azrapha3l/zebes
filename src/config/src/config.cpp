@@ -113,6 +113,13 @@ bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::
         out_config.frame_rate_limit = static_cast<FrameRateLimit>(fr);
       } else if (key == "vulkan_validation") {
         out_config.vulkan_validation = parse_bool(val, out_config.vulkan_validation);
+      } else if (key == "aspect_ratio") {
+        out_config.aspect_ratio =
+            static_cast<AspectRatio>(std::clamp(parse_int(val, static_cast<int>(out_config.aspect_ratio)), 0, 2));
+      } else if (key == "internal_resolution") {
+        out_config.internal_resolution = std::clamp(parse_int(val, out_config.internal_resolution), 1, 8);
+      } else if (key == "texture_packs") {
+        out_config.texture_packs = parse_bool(val, out_config.texture_packs);
       }
     } else if (section == "Controls") {
       if (key == "left_stick_deadzone") {
@@ -161,7 +168,10 @@ bool save_config(const std::filesystem::path& path, const AppConfig& config, std
   out << "window_height=" << config.window_height << "\n";
   out << "vsync=" << (config.vsync ? 1 : 0) << "\n";
   out << "frame_rate_limit=" << static_cast<int>(config.frame_rate_limit) << "\n";
-  out << "vulkan_validation=" << (config.vulkan_validation ? 1 : 0) << "\n\n";
+  out << "vulkan_validation=" << (config.vulkan_validation ? 1 : 0) << "\n";
+  out << "aspect_ratio=" << static_cast<int>(config.aspect_ratio) << "\n";
+  out << "internal_resolution=" << config.internal_resolution << "\n";
+  out << "texture_packs=" << (config.texture_packs ? 1 : 0) << "\n\n";
 
   out << "[Controls]\n";
   out << "left_stick_deadzone=" << config.left_stick_deadzone << "\n";

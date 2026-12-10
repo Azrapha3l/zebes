@@ -29,6 +29,8 @@
 #include "mpt/runtime/prime_controls.hpp"
 #include "mpt/runtime/wpad_hle.hpp"
 #include "mpt/ui/config_menu.hpp"
+#include "mpt/gx/gx_texture.hpp"
+#include "mpt/texpack/texture_pack.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -48,6 +50,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #ifndef MPT_GAMELIB_ID
@@ -66,6 +69,10 @@ struct CliOptions {
   bool console = false;
   bool verbose = false;
   bool vk_validation = false;
+  int internal_resolution = 0; // --internal-resolution N (this run only; 0 = config)
+  int aspect_ratio = -1;       // --aspect N: 0 16:9, 1 4:3, 2 stretch (this run only)
+  std::uint64_t rescale_at = 0; // --rescale-at F:N: internal resolution N from guest frame F (testing)
+  int rescale_to = 0;
   bool smoke_test = false;
   bool boot_test = false;
   bool trace_calls = false;
@@ -105,6 +112,7 @@ struct CliOptions {
   std::vector<std::uint32_t> dump_batches; // --dump-batches n1,n2,..: also write each dumped frame cut after n batches
   std::uint32_t profile_hi = 0;
   std::filesystem::path dump_frames_dir; // --dump-frames <dir>: software-rasterized PPMs of XFB copies
+  std::filesystem::path dump_textures_dir; // --dump-textures <dir>: each new texture as a Dolphin-named PNG
   std::filesystem::path dump_audio;      // --dump-audio <file.wav>: record the AI DMA output
   std::uint32_t watch_u32 = 0;           // --watch-u32 <hex addr>: report every change at call boundaries
   std::filesystem::path screenshot;      // --screenshot <file.ppm>: GPU frame at the end of a smoke test
@@ -124,6 +132,14 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.verbose = true;
     } else if (std::strcmp(argv[i], "--vk-validation") == 0) {
       opts.vk_validation = true;
+    } else if (std::strcmp(argv[i], "--internal-resolution") == 0 && i + 1 < argc) {
+      opts.internal_resolution = std::clamp(std::atoi(argv[++i]), 1, 8);
+    } else if (std::strcmp(argv[i], "--rescale-at") == 0 && i + 1 < argc) {
+      char* e = nullptr;
+      opts.rescale_at = std::strtoull(argv[++i], &e, 10);
+      opts.rescale_to = (e != nullptr && *e == ':') ? std::clamp(std::atoi(e + 1), 1, 8) : 0;
+    } else if (std::strcmp(argv[i], "--aspect") == 0 && i + 1 < argc) {
+      opts.aspect_ratio = std::clamp(std::atoi(argv[++i]), 0, 2);
     } else if (std::strcmp(argv[i], "--smoke-test") == 0) {
       opts.smoke_test = true;
     } else if (std::strcmp(argv[i], "--boot-test") == 0) {
@@ -189,6 +205,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.screenshot = argv[++i];
     } else if (std::strcmp(argv[i], "--dump-audio") == 0 && i + 1 < argc) {
       opts.dump_audio = argv[++i];
+    } else if (std::strcmp(argv[i], "--dump-textures") == 0 && i + 1 < argc) {
+      opts.dump_textures_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--dump-frames") == 0 && i + 1 < argc) {
       opts.dump_frames_dir = argv[++i];
     } else if (std::strcmp(argv[i], "--max-frames") == 0 && i + 1 < argc) {
@@ -327,6 +345,12 @@ int main(int argc, char** argv) {
   if (cli.vk_validation) {
     cfg.vulkan_validation = true;
   }
+  if (cli.internal_resolution > 0) {
+    cfg.internal_resolution = cli.internal_resolution;
+  }
+  if (cli.aspect_ratio >= 0) {
+    cfg.aspect_ratio = static_cast<mpt::config::AspectRatio>(cli.aspect_ratio);
+  }
 
   mpt::diag::init_logging(
       log_path,
@@ -374,6 +398,9 @@ int main(int argc, char** argv) {
   mmio.attach(mem);
   // The console's NAND (saves, SYSCONF) lives next to the game data and persists across runs.
   mmio.set_nand_root(data_dir / "nand");
+  // The games read the TV aspect ratio once at boot (16:9 = anamorphic widescreen).
+  const bool boot_widescreen = cfg.aspect_ratio != mpt::config::AspectRatio::Standard;
+  mmio.set_widescreen(boot_widescreen);
   mmio.set_wgp_callback([&gx_feeder](std::uint32_t size, std::uint32_t value) {
     gx_feeder.push_write(size, value);
   });
@@ -1041,6 +1068,7 @@ int main(int argc, char** argv) {
   }
 
   mpt::vk::GxVulkanRenderer gx_renderer;
+  gx_renderer.set_internal_scale(static_cast<std::uint32_t>(cfg.internal_resolution));
   std::string gx_vk_err;
   if (!gx_renderer.init(vk, &gx_vk_err)) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::Vulkan, "GX Vulkan renderer init failed: {}", gx_vk_err);
@@ -1056,6 +1084,53 @@ int main(int argc, char** argv) {
   // frames) and performs EFB -> texture copies itself.
   gx_fifo.set_decode_textures(true);
   gx_fifo.set_gpu_efb_copies(true);
+  // HD texture packs (Dolphin/PrimeHack format) from <game folder>/texture-pack, and texture dumps
+  // with the same names (--dump-textures) for making packs and finding textures.
+  mpt::texpack::TexturePackManager texture_packs;
+  texture_packs.set_bc_supported(vk.bc_textures());
+  texture_packs.scan(data_dir / "texture-pack");
+  texture_packs.set_enabled(cfg.texture_packs);
+  bool texture_packs_on = cfg.texture_packs;
+  std::unordered_set<std::string> dumped_textures; // GX thread only
+  if (!texture_packs.empty() || !cli.dump_textures_dir.empty()) {
+    if (!cli.dump_textures_dir.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(cli.dump_textures_dir, ec);
+    }
+    gx_fifo.set_texture_replacer([&](const mpt::gx::GxTextureSource& src,
+                                     mpt::gx::GxReplacement& out) -> mpt::gx::GxReplaceResult {
+      mpt::texpack::TextureName name;
+      if (!mpt::texpack::compute_texture_name(src.format, src.width, src.height, src.mipmaps, src.data, src.size,
+                                              src.palette, src.palette_bytes, name)) {
+        return mpt::gx::GxReplaceResult::None;
+      }
+      if (!cli.dump_textures_dir.empty() && dumped_textures.insert(name.full()).second) {
+        std::vector<std::uint8_t> rgba;
+        mpt::gx::gx_decode_texture(src.format, src.width, src.height, src.data, src.palette,
+                                   static_cast<std::uint32_t>(src.palette_bytes / 2u), src.palette_format, rgba);
+        mpt::texpack::write_png_rgba(cli.dump_textures_dir / (name.full() + ".png"), src.width, src.height,
+                                     rgba.data());
+      }
+      if (!texture_packs.enabled()) {
+        return mpt::gx::GxReplaceResult::None;
+      }
+      const std::string key = texture_packs.find(name);
+      if (key.empty()) {
+        return mpt::gx::GxReplaceResult::None;
+      }
+      auto img = texture_packs.get(key, src.levels);
+      if (!img) {
+        return mpt::gx::GxReplaceResult::Pending;
+      }
+      out.width = img->width;
+      out.height = img->height;
+      out.levels = img->levels;
+      out.pixel_format = static_cast<std::uint8_t>(img->format);
+      out.id = img->id;
+      out.pixels = std::shared_ptr<const std::vector<std::uint8_t>>(img, &img->rgba);
+      return mpt::gx::GxReplaceResult::Ready;
+    });
+  }
   // Guest XFB copies arrive on the guest thread; the renderer copies them under its own lock and
   // the main thread presents the latest one each host frame.
   std::atomic<std::uint64_t> guest_xfb_copies{0};
@@ -1397,6 +1472,16 @@ int main(int argc, char** argv) {
           int ww = 0;
           int wh = 0;
           SDL_GetWindowSize(window, &ww, &wh);
+          // The frame's area inside the window (side bars excluded), from pixels to window units.
+          int pw = 0;
+          int ph = 0;
+          SDL_GetWindowSizeInPixels(window, &pw, &ph);
+          const auto dr = gx_renderer.display_rect();
+          const float px_scale = pw > 0 && ww > 0 ? static_cast<float>(ww) / static_cast<float>(pw) : 1.0f;
+          const float fx = dr[2] > 0.0f ? dr[0] * px_scale : 0.0f;
+          const float fy = dr[3] > 0.0f ? dr[1] * px_scale : 0.0f;
+          const float fw = dr[2] > 0.0f ? dr[2] * px_scale : static_cast<float>(ww);
+          const float fh = dr[3] > 0.0f ? dr[3] * px_scale : static_cast<float>(wh);
           const bool moved = mx != last_mouse_x || my != last_mouse_y;
           last_mouse_x = mx;
           last_mouse_y = my;
@@ -1406,11 +1491,10 @@ int main(int argc, char** argv) {
           if (pad.right_stick.x != 0.0f || pad.right_stick.y != 0.0f) {
             mouse_pointer = false;
           }
-          if (mouse_pointer && ww > 0 && wh > 0 && mx >= 0.0f && my >= 0.0f && mx < static_cast<float>(ww) &&
-              my < static_cast<float>(wh)) {
+          if (mouse_pointer && fw > 0.0f && fh > 0.0f && mx >= fx && my >= fy && mx < fx + fw && my < fy + fh) {
             km.pointer_valid = true;
-            km.pointer_x = mx / static_cast<float>(ww) * 2.0f - 1.0f;
-            km.pointer_y = 1.0f - my / static_cast<float>(wh) * 2.0f;
+            km.pointer_x = (mx - fx) / fw * 2.0f - 1.0f;
+            km.pointer_y = 1.0f - (my - fy) / fh * 2.0f;
             km.a = km.a || (mb & SDL_BUTTON_LMASK) != 0u;
             km.b = km.b || (mb & SDL_BUTTON_RMASK) != 0u;
           }
@@ -1476,10 +1560,22 @@ int main(int argc, char** argv) {
       }
       last_presented_copies = guest_xfb_copies.load(std::memory_order_relaxed);
     }
+    if (cfg.texture_packs != texture_packs_on) {
+      texture_packs_on = cfg.texture_packs;
+      texture_packs.set_enabled(texture_packs_on);
+      gx_fifo.request_replacement_refresh();
+    }
     const mpt::diag::FrameStats stats = timer.stats();
     const bool frame_ok = vk.render_frame(
         [&](VkCommandBuffer cmd, std::uint32_t slot) { gx_renderer.prepare(cmd, slot); },
         [&](VkCommandBuffer cmd, VkExtent2D extent) {
+      if (cli.rescale_to > 0 && guest_xfb_copies.load(std::memory_order_relaxed) >= cli.rescale_at) {
+        cfg.internal_resolution = cli.rescale_to;
+      }
+      gx_renderer.set_internal_scale(static_cast<std::uint32_t>(cfg.internal_resolution));
+      gx_renderer.set_display_aspect(cfg.aspect_ratio == mpt::config::AspectRatio::Stretch
+                                         ? 0.0f
+                                         : (boot_widescreen ? 16.0f / 9.0f : 4.0f / 3.0f));
       gx_renderer.render(cmd, extent);
       menu.render(cmd, extent, cfg, config_path, vk, input, stats);
     });
@@ -1570,6 +1666,13 @@ int main(int argc, char** argv) {
   game_mod.unload();
   SDL_DestroyWindow(window);
   SDL_Quit();
+  // Run-only command-line overrides are not saved.
+  if (cli.internal_resolution > 0 || cli.rescale_to > 0) {
+    cfg.internal_resolution = saved_cfg.internal_resolution;
+  }
+  if (cli.aspect_ratio >= 0) {
+    cfg.aspect_ratio = saved_cfg.aspect_ratio;
+  }
   mpt::config::save_config(config_path, cfg);
 
   MPT_LOG_INFO(mpt::diag::LogCategory::Core,

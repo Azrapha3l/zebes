@@ -79,6 +79,7 @@ public:
   bool logic_op_enabled() const noexcept { return m_logic_op; }
   // Depth clamping plus clip distances (GX depth ranges past the far plane clamp, not clip).
   bool depth_clamp_enabled() const noexcept { return m_depth_clamp; }
+  bool bc_textures() const noexcept { return m_bc_textures; }
   VkPhysicalDevice physical() const noexcept { return m_phys; }
 
   void begin_debug_label(VkCommandBuffer cmd, const char* name, float r = 0.22f, float g = 0.85f, float b = 0.96f);
@@ -117,6 +118,7 @@ private:
   VkQueue m_queue = VK_NULL_HANDLE;
   bool m_logic_op = false;
   bool m_depth_clamp = false;
+  bool m_bc_textures = false;
   std::uint32_t m_queue_family = 0;
 
   VmaAllocator m_vma = nullptr;
