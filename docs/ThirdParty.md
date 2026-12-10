@@ -12,6 +12,7 @@
 | **libpng** | System (`MSYS2 UCRT64`, static) | **libpng License (PNG Reference Library License v2)** | Texture pack PNGs and texture dumps | `src/gfx/texpack` |
 | **zlib** | System (`MSYS2 UCRT64`, static) | **zlib** | Used by libpng | `src/gfx/texpack` |
 | **xxHash** | System (`MSYS2 UCRT64`, header-only) | **BSD-2-Clause** | XXH64 texture hashes matching Dolphin's texture pack names | `src/gfx/texpack` |
+| **Venomalia HD texture packs** (not bundled) | 2024-02-23 (MediaFire) | **CC0-1.0** | Optional HD textures the launcher installs from archives the user downloads | `tools/mpt_launcher/texture_packs.cpp` (URLs and sizes only) |
 | **Dear ImGui** | `v1.91.9` (`97428e8ac99e339ce05eee531cf55b77b29ea709`) | **MIT** | F1 Visor configuration menu & diagnostic overlays | `third_party/imgui/` |
 
 ## 2. Reference Repositories (External, Read-Only in `C:\Projects\MPT\references\`)

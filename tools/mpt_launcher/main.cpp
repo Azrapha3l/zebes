@@ -1,3 +1,4 @@
+#include "texture_packs.hpp"
 #include "tool_protocol.hpp"
 
 #include "mpt/platform/platform.hpp"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -177,6 +179,7 @@ struct BuildUiState {
   std::vector<std::string> log_lines;
   std::string pending_dialog_path;
   bool dialog_path_ready = false;
+  std::string pending_pack_archive; // "Install from archive..." result
 
   void append_log(std::string line) {
     std::lock_guard lk(mtx);
@@ -195,6 +198,15 @@ void SDLCALL on_file_dialog_result(void* userdata, const char* const* filelist, 
   std::lock_guard lk(state->mtx);
   state->pending_dialog_path = filelist[0];
   state->dialog_path_ready = true;
+}
+
+void SDLCALL on_pack_dialog_result(void* userdata, const char* const* filelist, int) {
+  auto* state = static_cast<BuildUiState*>(userdata);
+  if (!state || !filelist || !filelist[0]) {
+    return;
+  }
+  std::lock_guard lk(state->mtx);
+  state->pending_pack_archive = filelist[0];
 }
 
 bool run_tool_streaming(const std::vector<std::string>& args,
@@ -412,6 +424,9 @@ struct CliOpts {
   std::filesystem::path game_source;
   std::string target = "fe";
   std::string game_mod = "fe";
+  bool install_texture_packs = false;               // all known packs found in --pack-dir / Downloads
+  std::vector<std::filesystem::path> pack_archives; // --install-texture-pack <archive>
+  std::filesystem::path pack_dir;
 };
 
 CliOpts parse_cli(int argc, char** argv) {
@@ -438,8 +453,46 @@ CliOpts parse_cli(int argc, char** argv) {
     } else if (a.starts_with("--game=")) {
       o.game_source = a.substr(7);
     } else if (a == "--target" && i + 1 < argc) o.target = argv[++i];
+    else if (a == "--install-texture-packs") o.install_texture_packs = true;
+    else if (a == "--install-texture-pack" && i + 1 < argc) o.pack_archives.emplace_back(argv[++i]);
+    else if (a == "--pack-dir" && i + 1 < argc) o.pack_dir = argv[++i];
   }
   return o;
+}
+
+// Folders searched for downloaded pack archives.
+std::vector<std::filesystem::path> pack_search_folders(const std::filesystem::path& data_dir,
+                                                       const std::filesystem::path& extra) {
+  std::vector<std::filesystem::path> f;
+  if (!extra.empty()) {
+    f.push_back(extra);
+  }
+  if (const char* dl = SDL_GetUserFolder(SDL_FOLDER_DOWNLOADS)) {
+    f.emplace_back(reinterpret_cast<const char8_t*>(dl));
+  }
+  f.push_back(data_dir);
+  f.push_back(data_dir / "texture-pack");
+  return f;
+}
+
+int cmd_install_texture_packs(const std::filesystem::path& data_dir, const CliOpts& cli) {
+  auto log = [](std::string_view l) { std::printf("%.*s\n", static_cast<int>(l.size()), l.data()); };
+  bool ok = true;
+  for (const auto& a : cli.pack_archives) {
+    ok = mpt::launcher::install_pack_archive(data_dir, a, log) && ok;
+  }
+  if (cli.install_texture_packs) {
+    const auto folders = pack_search_folders(data_dir, cli.pack_dir);
+    for (const auto& pack : mpt::launcher::known_packs()) {
+      const auto parts = mpt::launcher::find_pack_archives(pack, folders);
+      if (parts.empty()) {
+        std::printf("%s: archive not found (get it from %s)\n", pack.title, pack.parts.front().page_url);
+        continue;
+      }
+      ok = mpt::launcher::install_pack(data_dir, pack, parts, log) && ok;
+    }
+  }
+  return ok ? 0 : 1;
 }
 
 } // namespace
@@ -452,7 +505,8 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  if (cli.console || cli.prepare || cli.prepare_shaders || cli.smoke_test) {
+  const bool pack_cli = cli.install_texture_packs || !cli.pack_archives.empty();
+  if (cli.console || cli.prepare || cli.prepare_shaders || cli.smoke_test || pack_cli) {
     mpt::platform::attach_or_open_console();
   }
 
@@ -485,6 +539,10 @@ int main(int argc, char** argv) {
     return cmd_play(data_dir, cli.game_mod);
   }
 
+  if (pack_cli) {
+    return cmd_install_texture_packs(data_dir, cli);
+  }
+
   // GUI / Smoke-test mode (SDL3 2D Renderer + ImGui — NO Vulkan)
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
     std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -497,7 +555,7 @@ int main(int argc, char** argv) {
   }
 
   SDL_Window* window = SDL_CreateWindow(
-      "Metroid Prime Trilogy — Launcher & Setup", 860, 560, win_flags);
+      "Metroid Prime Trilogy — Launcher & Setup", 860, 660, win_flags);
   SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
   if (!window || !renderer) {
     std::fprintf(stderr, "SDL window/renderer creation failed: %s\n", SDL_GetError());
@@ -584,6 +642,46 @@ int main(int argc, char** argv) {
     if (!running) break;
 
     join_worker_if_finished();
+
+    // Start a background job (pack installs) with the shared progress/log display.
+    auto start_job = [&](std::string title, std::function<void()> job) {
+      join_worker_if_finished();
+      {
+        std::lock_guard lk(ui_state.mtx);
+        ui_state.running = true;
+        ui_state.stage_title = std::move(title);
+        ui_state.activity.clear();
+        ui_state.progress = 0.0;
+        ui_state.log_lines.clear();
+        ui_state.error_message.clear();
+      }
+      worker = std::thread([&, job = std::move(job)]() {
+        job();
+        std::lock_guard lk(ui_state.mtx);
+        ui_state.running = false;
+        ui_state.progress = 1.0;
+      });
+    };
+    auto pack_log = [&](std::string_view l) {
+      std::lock_guard lk(ui_state.mtx);
+      ui_state.activity = std::string(l);
+      ui_state.log_lines.emplace_back(l);
+    };
+    {
+      std::string archive;
+      {
+        std::lock_guard lk(ui_state.mtx);
+        archive.swap(ui_state.pending_pack_archive);
+      }
+      if (!archive.empty()) {
+        start_job("Installing texture pack", [&, archive]() {
+          if (!mpt::launcher::install_pack_archive(data_dir, std::filesystem::path(reinterpret_cast<const char8_t*>(archive.c_str())), pack_log)) {
+            std::lock_guard lk(ui_state.mtx);
+            ui_state.error_message = "Texture pack install failed (see details).";
+          }
+        });
+      }
+    }
 
     // Handle Browse dialog result
     {
@@ -733,6 +831,82 @@ int main(int argc, char** argv) {
       std::lock_guard lk(ui_state.mtx);
       ui_state.show_details = show_details;
     }
+
+    // HD texture packs: "Get" opens the pack's download page in the browser; once the archive is in
+    // Downloads (or the game folder) "Install" extracts it into <game folder>/texture-pack.
+    ImGui::Spacing();
+    ImGui::Text("3. HD Texture Packs (optional, loaded from the game folder's texture-pack):");
+    if (ImGui::BeginTable("packs", 3, ImGuiTableFlags_SizingStretchProp)) {
+      // Folder checks every second, not every frame.
+      struct PackStatus {
+        bool installed = false;
+        std::vector<std::filesystem::path> archives;
+      };
+      static std::vector<PackStatus> status;
+      static int status_frame = -1000;
+      const auto& packs = mpt::launcher::known_packs();
+      if (frames - status_frame >= 60 || status.size() != packs.size()) {
+        status_frame = frames;
+        status.assign(packs.size(), {});
+        const auto folders = pack_search_folders(data_dir, {});
+        for (std::size_t k = 0; k < packs.size(); ++k) {
+          status[k].installed = mpt::launcher::pack_installed(data_dir, packs[k]);
+          if (!status[k].installed) status[k].archives = mpt::launcher::find_pack_archives(packs[k], folders);
+        }
+      }
+      int row = 0;
+      for (const auto& pack : packs) {
+        const bool installed = status[static_cast<std::size_t>(row)].installed;
+        const auto archives = status[static_cast<std::size_t>(row)].archives;
+        ImGui::PushID(row++);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::TextUnformatted(pack.title);
+        ImGui::TableNextColumn();
+        if (installed) {
+          ImGui::TextColored(ImVec4(0.32f, 0.90f, 0.56f, 1.0f), "Installed");
+        } else if (!archives.empty()) {
+          ImGui::TextColored(ImVec4(0.90f, 0.80f, 0.45f, 1.0f), "Downloaded, ready to install");
+        } else {
+          std::uint64_t bytes = 0;
+          for (const auto& part : pack.parts) bytes += part.size;
+          ImGui::TextDisabled("Not downloaded (%.1f GB%s)", static_cast<double>(bytes) / 1e9,
+                              pack.parts.size() > 1u ? ", all parts" : "");
+        }
+        ImGui::TableNextColumn();
+        ImGui::BeginDisabled(busy);
+        if (ImGui::SmallButton("Get")) {
+          for (const auto& part : pack.parts) {
+            SDL_OpenURL(part.page_url);
+          }
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(archives.empty());
+        if (ImGui::SmallButton(installed ? "Installed" : "Install")) {
+          start_job(std::string("Installing ") + pack.title, [&, &pack = pack, archives]() {
+            if (!mpt::launcher::install_pack(data_dir, pack, archives, pack_log)) {
+              std::lock_guard lk(ui_state.mtx);
+              ui_state.error_message = "Texture pack install failed (see details).";
+            }
+          });
+        }
+        ImGui::EndDisabled();
+        ImGui::EndDisabled();
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("Install pack from archive...")) {
+      static const SDL_DialogFileFilter pack_filters[] = {
+          {"Texture pack archive", "zip;7z;001"},
+          {"All Files", "*"},
+      };
+      SDL_ShowOpenFileDialog(on_pack_dialog_result, &ui_state, window, pack_filters, 2, nullptr, false);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled("Packs: Venomalia's HD pack (CC0), forums.dolphin-emu.org");
 
     ImGui::Spacing();
     ImGui::Text("Stage: %s   %s", stage.c_str(), activity.c_str());

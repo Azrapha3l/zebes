@@ -1,5 +1,6 @@
 add_executable(MPT-Launcher
   main.cpp
+  texture_packs.cpp
 )
 target_include_directories(MPT-Launcher PRIVATE
   "${CMAKE_SOURCE_DIR}/tools/common"

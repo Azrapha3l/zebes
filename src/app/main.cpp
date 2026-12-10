@@ -1675,6 +1675,10 @@ int main(int argc, char** argv) {
   }
   mpt::config::save_config(config_path, cfg);
 
+  if (texture_packs.size() != 0u) {
+    MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "Texture packs: {} guest textures replaced this run",
+                 gx_fifo.stats().textures_replaced);
+  }
   MPT_LOG_INFO(mpt::diag::LogCategory::Core,
                "Shutdown clean. Frames={}, GuestXfbCopies={}, VulkanValidationErrors={}",
                rendered_frames, guest_xfb_copies.load(std::memory_order_relaxed), val_errors);

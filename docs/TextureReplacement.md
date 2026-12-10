@@ -40,4 +40,5 @@ From `references/dolphin/Source/Core/VideoCommon/TextureInfo.cpp` and `HiresText
 - **Rendering**: a replacement keeps the guest texture's GX size for texture coordinates and indirect texturing offsets (TEV `dims`), with its own pixel size, format and GPU cache key.
 - **Settings**: F1 > Video > `HD Texture Packs` (on by default, switches live).
 - **Dumping**: `--dump-textures <dir>` writes each new guest texture once as a Dolphin-named PNG (to make packs or find a texture's name).
-- **Verified**: an MP1 run with a test pack (PNG 1024x1024 and DXT5 DDS) replaced the Tallon IV planet in the intro. Not yet checked against a published Trilogy pack.
+- **Verified**: an MP1 run with a test pack (PNG 1024x1024 and DXT5 DDS) replaced the Tallon IV planet in the intro; with Venomalia's packs installed (12,908 textures, 540 duplicate names across the three packs ignored) the MP1 intro draws HD textures at unchanged pacing.
+- **Launcher**: section 3 of MPT-Launcher installs the known packs (Venomalia, CC0) from their downloaded archives, or any pack archive; see `Status.md`.
