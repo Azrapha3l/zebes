@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -43,15 +44,20 @@ public:
 
   // Guest thread: converts a snapshot into GPU-ready draw data; the latest one is rendered.
   void submit_frame(const mpt::gx::GxFrameSnapshot& snap);
-  // Takes the snapshot over; it is converted on the render thread in prepare(), keeping that
-  // work off the thread that decodes GX commands.
+  // Takes the snapshot over; a converter thread turns it into GPU-ready draw data (build_frame),
+  // keeping that work off both the thread that decodes GX commands and the render thread.
   void submit_frame(mpt::gx::GxFrameSnapshot&& snap);
   // Submitted frames replaced by a newer one before they were drawn.
   std::uint64_t dropped_frames() const noexcept { return m_dropped.load(std::memory_order_relaxed); }
-  // Guest frames submitted but not yet taken by prepare().
+  // Guest frames submitted but not yet taken by prepare() (waiting, converting or converted).
   std::size_t pending_frames() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_pending_snaps.size();
+    return m_pending_snaps.size() + (m_building ? 1u : 0u) + m_ready_frames.size() + (m_pending ? 1u : 0u);
+  }
+  // Converted frames ready for prepare().
+  std::size_t ready_frames() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_ready_frames.size() + (m_pending ? 1u : 0u);
   }
   // Render thread, outside any rendering: uploads textures and renders the latest submitted frame
   // into the EFB target. `slot` is the frame-in-flight slot whose fence has signalled.
@@ -128,6 +134,7 @@ private:
     std::array<float, 4> clip_z{};
     std::array<std::uint16_t, 4> scissor{0, 0, 640, 528};
     std::uint32_t dst_alpha = 0; // GxPush::dst_alpha
+    std::uint32_t set_index = 0; // Frame::set_first_draw entry with this draw's textures and wraps
   };
   struct CopyPass {
     std::uint32_t draw_end = 0;
@@ -139,6 +146,9 @@ private:
     std::vector<GpuTev> tevs;
     std::vector<TexRef> textures;
     std::vector<CopyPass> copies;
+    // One entry per distinct (textures, wraps) tuple, the first draw that uses it: one texture
+    // descriptor set each.
+    std::vector<std::uint32_t> set_first_draw;
     std::array<float, 4> clear_color{};
     std::array<float, 4> xfb_rect{0.0f, 0.0f, 640.0f, 480.0f}; // EFB pixels
     bool efb_space = false;
@@ -226,6 +236,14 @@ private:
   // render thread's next frame and stays close behind the guest.
   std::deque<std::shared_ptr<mpt::gx::GxFrameSnapshot>> m_pending_snaps;
   static constexpr std::size_t kMaxPendingSnaps = 2;
+  // Converter thread: snapshots -> Frames, in order (m_pending_snaps -> m_ready_frames).
+  std::deque<std::shared_ptr<Frame>> m_ready_frames;
+  bool m_building = false;
+  bool m_build_stop = false;
+  std::condition_variable m_build_cv;
+  std::thread m_build_thread;
+  void build_loop();
+  void stop_build_thread();
   std::atomic<std::uint64_t> m_dropped{0};
   std::uint32_t m_efb_scale = 2;
   std::uint32_t m_efb_width = 640u * 2u;

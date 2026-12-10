@@ -1204,7 +1204,7 @@ int main(int argc, char** argv) {
                    snap.batches.size(), dir.string());
     }
     const std::uint64_t snap_frame = snap.frame_index;
-    gx_renderer.submit_frame(std::move(snap)); // converted on the render thread
+    gx_renderer.submit_frame(std::move(snap)); // converted on the renderer's converter thread
     guest_xfb_copies.fetch_add(1, std::memory_order_relaxed);
     // Pacing: guest frame intervals (host clock), summarized every 300 guest frames.
     static std::uint64_t last_ns = 0;
@@ -1372,7 +1372,6 @@ int main(int argc, char** argv) {
   std::uint64_t last_ns = mpt::platform::now_ns();
   bool running = true;
   int rendered_frames = 0;
-  std::uint64_t last_presented_copies = 0;
   // The mouse drives the pointer only after it moves (or a button is held), so a cursor resting
   // over the window does not pin the pointer the right stick is moving.
   float last_mouse_x = -1.0f;
@@ -1663,16 +1662,15 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Present once per new guest frame (even pacing on variable-refresh displays, no duplicate
-    // redraws). Time out so the UI keeps running while the guest is idle; smoke tests keep a
-    // fixed host-frame count.
+    // Present once per new guest frame, once the converter thread has built it (even pacing on
+    // variable-refresh displays, no duplicate redraws). Time out so the UI keeps running while the
+    // guest is idle; smoke tests keep a fixed host-frame count.
     if (run_guest && !cli.smoke_test && !menu.is_open()) {
       const std::uint64_t deadline = mpt::platform::now_ns() + 50'000'000u;
-      while (guest_xfb_copies.load(std::memory_order_relaxed) == last_presented_copies && gx_renderer.pending_frames() == 0u &&
-             !guest_finished.load(std::memory_order_acquire) && mpt::platform::now_ns() < deadline) {
+      while (gx_renderer.ready_frames() == 0u && !guest_finished.load(std::memory_order_acquire) &&
+             mpt::platform::now_ns() < deadline) {
         mpt::platform::sleep_until_ns(mpt::platform::now_ns() + 250'000u);
       }
-      last_presented_copies = guest_xfb_copies.load(std::memory_order_relaxed);
     }
     if (cfg.texture_packs != texture_packs_on) {
       texture_packs_on = cfg.texture_packs;

@@ -1,5 +1,6 @@
 #include "mpt/gfx/vulkan/gx_vk_renderer.hpp"
 #include "mpt/diagnostics/log.hpp"
+#include "mpt/platform/platform.hpp"
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -719,6 +720,7 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
 }
 
 void GxVulkanRenderer::shutdown(VkContext& vk) {
+  stop_build_thread();
   VkDevice dev = (m_device != VK_NULL_HANDLE) ? m_device : vk.device();
   if (dev == VK_NULL_HANDLE) {
     return;
@@ -1016,7 +1018,65 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
   // Batches cleared away by a copy are still drawn (copies need them); the final clearing copy
   // leaves only what follows it in the EFB, as on hardware.
 
+  // Group draws by (textures, wraps): prepare() writes one texture descriptor set per group.
+  struct KeyHash {
+    std::size_t operator()(const std::array<std::uint32_t, 8>& k) const noexcept {
+      std::uint64_t h = 1469598103934665603ull;
+      for (const std::uint32_t v : k) {
+        h = (h ^ v) * 1099511628211ull;
+      }
+      return static_cast<std::size_t>(h);
+    }
+  };
+  std::unordered_map<std::array<std::uint32_t, 8>, std::uint32_t, KeyHash> groups;
+  groups.reserve(256);
+  for (std::size_t di = 0; di < frame->draws.size(); ++di) {
+    Draw& d = frame->draws[di];
+    std::array<std::uint32_t, 8> key{};
+    for (std::size_t m = 0; m < 8u; ++m) {
+      key[m] = (static_cast<std::uint32_t>(d.tex[m] + 1) << 4) | d.wrap[m];
+    }
+    const auto [it, added] = groups.try_emplace(key, static_cast<std::uint32_t>(frame->set_first_draw.size()));
+    if (added) {
+      frame->set_first_draw.push_back(static_cast<std::uint32_t>(di));
+    }
+    d.set_index = it->second;
+  }
   return frame;
+}
+
+void GxVulkanRenderer::build_loop() {
+  std::unique_lock<std::mutex> lock(m_mutex);
+  for (;;) {
+    m_build_cv.wait(lock, [this]() { return m_build_stop || !m_pending_snaps.empty(); });
+    if (m_build_stop) {
+      return;
+    }
+    auto snap = std::move(m_pending_snaps.front());
+    m_pending_snaps.pop_front();
+    m_building = true;
+    lock.unlock();
+    auto frame = build_frame(*snap);
+    snap.reset();
+    lock.lock();
+    m_building = false;
+    m_ready_frames.push_back(std::move(frame));
+  }
+}
+
+void GxVulkanRenderer::stop_build_thread() {
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_build_stop = true;
+  }
+  m_build_cv.notify_all();
+  if (m_build_thread.joinable()) {
+    m_build_thread.join();
+  }
+  std::lock_guard<std::mutex> lock(m_mutex);
+  m_pending_snaps.clear();
+  m_ready_frames.clear();
+  m_building = false;
 }
 
 void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
@@ -1030,20 +1090,30 @@ void GxVulkanRenderer::submit_frame(const mpt::gx::GxFrameSnapshot& snap) {
 void GxVulkanRenderer::submit_frame(mpt::gx::GxFrameSnapshot&& snap) {
   auto owned = std::make_shared<mpt::gx::GxFrameSnapshot>(std::move(snap));
   std::unique_lock<std::mutex> lock(m_mutex);
+  if (!m_build_thread.joinable()) {
+    m_build_stop = false;
+    m_build_thread = std::thread([this]() { build_loop(); });
+  }
   // Back-pressure: a frame dropped before it is drawn loses its EFB copies (render-to-texture),
   // which later frames sample. Wait (bounded, so a stalled render thread cannot block the guest)
-  // for room in the queue; on time-out the oldest waiting frame is dropped.
+  // for room: at most kMaxPendingSnaps frames waiting for the render thread, plus the one being
+  // converted. On time-out the oldest waiting frame is dropped.
+  const auto backlog = [this]() { return m_pending_snaps.size() + (m_building ? 1u : 0u) + m_ready_frames.size(); };
   m_taken_cv.wait_for(lock, std::chrono::milliseconds(100),
-                      [this]() { return m_pending_snaps.size() < kMaxPendingSnaps && !m_pending; });
-  if (m_pending_snaps.size() >= kMaxPendingSnaps || m_pending) {
+                      [&]() { return backlog() <= kMaxPendingSnaps && !m_pending; });
+  if (backlog() > kMaxPendingSnaps || m_pending) {
     m_dropped.fetch_add(1, std::memory_order_relaxed);
-    if (m_pending_snaps.size() >= kMaxPendingSnaps) {
+    if (!m_ready_frames.empty()) {
+      m_ready_frames.pop_front();
+    } else if (!m_pending_snaps.empty()) {
       m_pending_snaps.pop_front();
     }
   }
   m_pending_snaps.push_back(std::move(owned));
   m_pending.reset();
   ++m_submitted_frames;
+  lock.unlock();
+  m_build_cv.notify_one();
 }
 
 void GxVulkanRenderer::begin_efb(VkCommandBuffer cmd, bool clear, const std::array<float, 4>& color) {
@@ -1161,19 +1231,15 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   });
 
   std::shared_ptr<Frame> frame;
-  std::shared_ptr<mpt::gx::GxFrameSnapshot> snap;
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     frame = std::move(m_pending);
-    if (!m_pending_snaps.empty()) {
-      snap = std::move(m_pending_snaps.front());
-      m_pending_snaps.pop_front();
+    if (!frame && !m_ready_frames.empty()) {
+      frame = std::move(m_ready_frames.front());
+      m_ready_frames.pop_front();
     }
   }
   m_taken_cv.notify_all();
-  if (snap) {
-    frame = build_frame(*snap);
-  }
   const bool first_use = !m_efb_ready;
   if (first_use) {
     // The white fallback texture and the initial EFB state.
@@ -1360,42 +1426,36 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     const auto it = m_textures.find(t.hash);
     return it != m_textures.end() ? it->second.view : m_white.view;
   };
-  std::map<std::array<std::uint32_t, 8>, VkDescriptorSet> sets;
+  std::vector<VkDescriptorSet> group_sets(frame->set_first_draw.size(), VK_NULL_HANDLE);
+  for (std::size_t g = 0; g < group_sets.size() && g < kMaxTexSets; ++g) {
+    const Draw& d = frame->draws[frame->set_first_draw[g]];
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = slot.pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &m_tex_set_layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(m_device, &ai, &set) != VK_SUCCESS) {
+      break;
+    }
+    std::array<VkDescriptorImageInfo, 8> infos{};
+    for (std::size_t m = 0; m < 8u; ++m) {
+      infos[m] = {texture_sampler(d.wrap[m], d.mode0[m], d.mode1[m]), texture_view(d.tex[m]),
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.descriptorCount = 8;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = infos.data();
+    vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+    group_sets[g] = set;
+  }
   std::vector<VkDescriptorSet> draw_sets(frame->draws.size(), VK_NULL_HANDLE);
   VkDescriptorSet last_set = VK_NULL_HANDLE;
   for (std::size_t di = 0; di < frame->draws.size(); ++di) {
-    const Draw& d = frame->draws[di];
-    std::array<std::uint32_t, 8> key{};
-    for (std::size_t m = 0; m < 8u; ++m) {
-      key[m] = (static_cast<std::uint32_t>(d.tex[m] + 1) << 4) | d.wrap[m];
-    }
-    if (const auto it = sets.find(key); it != sets.end()) {
-      draw_sets[di] = it->second;
-      continue;
-    }
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    if (sets.size() < kMaxTexSets) {
-      VkDescriptorSetAllocateInfo ai{};
-      ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-      ai.descriptorPool = slot.pool;
-      ai.descriptorSetCount = 1;
-      ai.pSetLayouts = &m_tex_set_layout;
-      if (vkAllocateDescriptorSets(m_device, &ai, &set) == VK_SUCCESS) {
-        std::array<VkDescriptorImageInfo, 8> infos{};
-        for (std::size_t m = 0; m < 8u; ++m) {
-          infos[m] = {texture_sampler(d.wrap[m], d.mode0[m], d.mode1[m]), texture_view(d.tex[m]),
-                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        }
-        VkWriteDescriptorSet w{};
-        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w.dstSet = set;
-        w.descriptorCount = 8;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        w.pImageInfo = infos.data();
-        vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
-        sets.emplace(key, set);
-      }
-    }
+    VkDescriptorSet set = group_sets[frame->draws[di].set_index];
     if (set == VK_NULL_HANDLE) {
       set = last_set; // pool exhausted: reuse the previous set rather than drop the draw
     }
