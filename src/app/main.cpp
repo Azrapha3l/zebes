@@ -74,6 +74,7 @@ struct CliOptions {
   int aspect_ratio = -1;       // --aspect N: 0 16:9, 1 4:3, 2 stretch (this run only)
   int texture_packs = -1;      // --texture-packs 0|1: HD texture packs off/on (this run only)
   bool cpu_transform = false;  // --cpu-transform: GX vertex transform on the CPU (comparisons)
+  bool mute = false;           // --mute: no sound output (--dump-audio still records)
   int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
   std::uint64_t hidden_run = 0; // --hidden-run <n>: normal interactive loop in a hidden window, exits after n frames
   int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
@@ -152,6 +153,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.texture_packs = std::atoi(argv[++i]) != 0 ? 1 : 0;
     } else if (std::strcmp(argv[i], "--cpu-transform") == 0) {
       opts.cpu_transform = true;
+    } else if (std::strcmp(argv[i], "--mute") == 0) {
+      opts.mute = true;
     } else if (std::strcmp(argv[i], "--hidden-run") == 0 && i + 1 < argc) {
       opts.hidden_run = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--dual-stick") == 0 && i + 1 < argc) {
@@ -1086,7 +1089,7 @@ int main(int argc, char** argv) {
 
   mpt::input::InputManager input;
   input.init();
-  if (!cli.smoke_test) {
+  if (!cli.smoke_test && !cli.mute) {
     audio.init(32000);
   }
 
@@ -1197,7 +1200,7 @@ int main(int argc, char** argv) {
   std::filesystem::path report_cpu_dir;
   std::atomic<bool> report_cpu_pending{false};
   gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame, &write_snapshot, &report_mutex,
-                                 &report_cpu_dir, &report_cpu_pending, &gx_feeder](mpt::gx::GxFrameSnapshot& snap) {
+                                 &report_cpu_dir, &report_cpu_pending, &gx_feeder, &mmio](mpt::gx::GxFrameSnapshot& snap) {
     dump_frame(snap);
     if (report_cpu_pending.exchange(false, std::memory_order_acq_rel)) {
       std::filesystem::path dir;
@@ -1233,6 +1236,16 @@ int main(int argc, char** argv) {
                    "Pacing: guest frame {} {:.1f} fps, max {:.1f} ms, >20 ms {}, >40 ms {}, dropped {}, gx waits {}", snap_frame,
                    300.0 * 1e9 / static_cast<double>(t - win_start), static_cast<double>(max_ns) / 1e6, slow,
                    very_slow, gx_renderer.dropped_frames(), gx_feeder.retrace_waits());
+      // Each AI DMA plays one buffer the AX microcode wrote; fewer AX frames than DMAs in a
+      // window means stale buffers were replayed (heard as stutter or a repeating fragment).
+      static std::uint64_t last_ai = 0;
+      static std::uint64_t last_ax = 0;
+      const std::uint64_t ai = mmio.ai_dma_blocks();
+      const std::uint64_t ax = mmio.ax_stats().frames_output;
+      MPT_LOG_INFO(mpt::diag::LogCategory::Audio, "Audio: {} AI DMAs, {} AX frames, {} AX command lists", ai - last_ai,
+                   ax - last_ax, mmio.ax_stats().command_lists);
+      last_ai = ai;
+      last_ax = ax;
       n = 0;
       slow = very_slow = 0;
       max_ns = 0;
@@ -1776,15 +1789,22 @@ int main(int argc, char** argv) {
       if (rendered_frames >= cli.smoke_frames) {
         running = false;
       }
-    } else if (cfg.frame_rate_limit == mpt::config::FrameRateLimit::Fps60 && !cfg.vsync &&
+    } else if (cfg.frame_rate_limit != mpt::config::FrameRateLimit::Uncapped && !cfg.vsync &&
                !(run_guest && !menu.is_open())) {
-      // 60 fps cap for the shell and menus, on a fixed start-to-start schedule. While the game runs
-      // the loop already presents once per guest frame, paced by the guest's own video interrupt;
-      // capping on top of that (it used to sleep a whole 16.7 ms after each rendered frame) made
-      // every frame cost its render time plus 16.7 ms (~40 fps at 4x internal resolution).
+      // Frame cap for the shell and menus (60, or the display's refresh rate), on a fixed
+      // start-to-start schedule. While the game runs the loop already presents once per guest
+      // frame, paced by the guest's own video interrupt (60 a second); capping on top of that (it
+      // used to sleep a whole 16.7 ms after each rendered frame) made every frame cost its render
+      // time plus 16.7 ms (~40 fps at 4x internal resolution).
+      std::uint64_t period = 16'666'667ULL;
+      if (cfg.frame_rate_limit == mpt::config::FrameRateLimit::MonitorRefresh) {
+        const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+        if (mode != nullptr && mode->refresh_rate > 1.0f) {
+          period = static_cast<std::uint64_t>(1e9 / static_cast<double>(mode->refresh_rate));
+        }
+      }
       static std::uint64_t next_frame_ns = 0;
-      constexpr std::uint64_t kPeriod = 16'666'667ULL;
-      next_frame_ns = next_frame_ns + kPeriod < last_ns ? last_ns : next_frame_ns + kPeriod;
+      next_frame_ns = next_frame_ns + period < last_ns ? last_ns : next_frame_ns + period;
       mpt::platform::sleep_until_ns(next_frame_ns);
     }
   }

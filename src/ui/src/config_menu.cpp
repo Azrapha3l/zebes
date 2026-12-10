@@ -536,7 +536,8 @@ void ConfigMenu::draw_tab_video(mpt::config::AppConfig& cfg, mpt::vk::VkContext&
       "60 FPS", "Monitor Refresh", "Uncapped"};
   int fr = static_cast<int>(cfg.frame_rate_limit);
   if (opt_choice("Frame Rate Limit", &fr, kFpsLimits.data(), 3, 0,
-                 "Caps host frame pacing. 60 FPS preserves Metroid Prime Trilogy's native target timing.", false)) {
+                 "Caps the menus and the game list at 60 FPS, at the display's refresh rate, or not at all. "
+                 "In play the games show one frame per game frame: all three run at 60 FPS.", false)) {
     cfg.frame_rate_limit = static_cast<mpt::config::FrameRateLimit>(fr);
   }
 

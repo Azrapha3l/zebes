@@ -838,6 +838,19 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     if (dev == "/dev/stm/eventhook" && arg0 == 0x1000u) {
       // Eventhook blocks until Power/Reset event; only acknowledge X1 submission (Y2), do not reply (Y1).
       send_reply = false;
+    } else if (cmd == 6u && (dev == "/dev/net/kd/request" || dev == "/dev/net/kd/time")) {
+      // KD (WiiConnect24) answers in the first word of the output buffer: the NWC24 library reads
+      // its result there, not in the IPC return value. Write NWC24_OK (0) for every request, as
+      // Dolphin's NetKDRequest does for the scheduler and mail requests (nothing is ever sent or
+      // received), instead of relying on the buffer already holding 0; /dev/net/kd/time also
+      // reports OK without changing the clock. (The games call the scheduler suspend/resume
+      // pair, ioctls 2 and 3, around their disc reads: that traffic is normal.)
+      const std::uint32_t out_phys = m_mem->read_u32(va + 24u);
+      const std::uint32_t out_len = m_mem->read_u32(va + 28u);
+      if (out_phys != 0u && out_len >= 4u) {
+        m_mem->write_u32(out_phys | 0x80000000u, 0u);
+      }
+      result = 0;
     } else if (dev == "/dev/di") {
       std::uint32_t in_va = 0;
       std::uint32_t in_len = 0;
