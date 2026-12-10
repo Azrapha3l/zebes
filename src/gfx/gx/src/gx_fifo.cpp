@@ -775,11 +775,15 @@ std::array<float, 16> GxFifoProcessor::efb_mvp() const noexcept {
   // Based on Dolphin Source/Core/VideoCommon/VertexShaderGen.cpp (GPL-2.0-or-later).
   float vp[4][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 1}, {0, 0, 0, 1}};
   const float z_range = xf_float(0x101C), far_z = xf_float(0x101F);
-  if (z_range != 0.0f || far_z != 0.0f) {
+  const float sx = xf_float(0x101A), sy = xf_float(0x101B);
+  // GXSetViewport writes all six registers at once, so a set x/y scale means the depth range is
+  // set too, even when it is zero: a zero range with far 0 puts every pixel at depth 0 (MP1's map
+  // legend: depth-tested against the near-depth mask quad drawn before it). Only a viewport that
+  // was never set keeps the raw clip z.
+  if (z_range != 0.0f || far_z != 0.0f || sx != 0.0f || sy != 0.0f) {
     vp[2][2] = z_range / 16777215.0f;
     vp[2][3] = far_z / 16777215.0f;
   }
-  const float sx = xf_float(0x101A), sy = xf_float(0x101B);
   const float ox = xf_float(0x101D), oy = xf_float(0x101E);
   if (sx != 0.0f || sy != 0.0f) {
     vp[0][0] = 2.0f * sx / kEfbWidth;

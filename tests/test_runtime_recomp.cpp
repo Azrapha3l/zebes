@@ -735,6 +735,11 @@ MPT_TEST(wpad_hle_prime_layout_maps_play_and_menu_buttons) {
   MPT_CHECK_EQ(w.state().buttons, static_cast<std::uint16_t>(wb::kA | wb::kUp | wb::kTwo));
   MPT_CHECK_EQ(ctl.visor_ctl, 0u);
   MPT_CHECK(std::fabs(w.state().ir_x - 0.5f) < 1e-6f);
+  // Menu (the map): LB = -, RB = + (zoom); Y stays missile/Down.
+  w.update_from_gamepad_prime(0.0f, 0.0f, 0.0f, 0.0f, pm::kLb, true, false);
+  MPT_CHECK_EQ(w.state().buttons, wb::kMinus);
+  w.update_from_gamepad_prime(0.0f, 0.0f, 0.0f, 0.0f, pm::kRb | pm::kY, true, false);
+  MPT_CHECK_EQ(w.state().buttons, static_cast<std::uint16_t>(wb::kPlus | wb::kDown));
 }
 
 namespace {

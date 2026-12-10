@@ -83,8 +83,16 @@ WpadHle::PrimeCtl WpadHle::update_from_gamepad_prime(float lx, float ly, float r
   if (on(pm::kRt)) btn |= wpad_btn::kA;
   if (on(pm::kLt)) btn |= wpad_btn::kZ;
   if (on(pm::kX)) btn |= wpad_btn::kC;
-  if (on(pm::kRb) || on(pm::kY)) btn |= wpad_btn::kDown;
   if (on(pm::kGuide)) btn |= wpad_btn::kHome;
+  if (menu) {
+    // Menus (the map, pause screens): the bumpers are - and +, the map's zoom out / zoom in and
+    // the pause screens' page switch. Missile (Down) stays on the D-pad and Y.
+    if (lb) btn |= wpad_btn::kMinus;
+    if (on(pm::kRb)) btn |= wpad_btn::kPlus;
+    if (on(pm::kY)) btn |= wpad_btn::kDown;
+  } else if (on(pm::kRb) || on(pm::kY)) {
+    btn |= wpad_btn::kDown;
+  }
   if (lb) {
     if (on(pm::kBack)) btn |= wpad_btn::kMinus;
     if (on(pm::kStart)) btn |= wpad_btn::kPlus;

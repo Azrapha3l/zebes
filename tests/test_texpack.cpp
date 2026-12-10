@@ -146,6 +146,9 @@ MPT_TEST(button_prompts_map_and_draw_icons) {
   MPT_CHECK(play[static_cast<int>(WiiGlyph::B)] == PadButton::South);
   MPT_CHECK(menu[static_cast<int>(WiiGlyph::A)] == PadButton::South);
   MPT_CHECK(menu[static_cast<int>(WiiGlyph::B)] == PadButton::East);
+  MPT_CHECK(menu[static_cast<int>(WiiGlyph::Plus)] == PadButton::RB);
+  MPT_CHECK(menu[static_cast<int>(WiiGlyph::Minus)] == PadButton::LB);
+  MPT_CHECK(play[static_cast<int>(WiiGlyph::Minus)] == PadButton::Back);
   MPT_CHECK(mpt::texpack::ButtonPrompts::known_texture_count() >= 30u);
 
   mpt::texpack::ButtonPrompts prompts;

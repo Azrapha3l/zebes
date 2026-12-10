@@ -180,13 +180,13 @@ PromptMap standard_prompt_map() noexcept {
 
 PromptMap prime_prompt_map(bool menu) noexcept {
   // WpadHle::update_from_gamepad_prime: RT A (South in menus), South B (East in menus), Back 1,
-  // Start 2, LB+Start +, LB+Back -, West C, LT Z.
+  // Start 2, LB+Start + (RB in menus), LB+Back - (LB in menus), West C, LT Z.
   return {menu ? PadButton::South : PadButton::RT,
           menu ? PadButton::East : PadButton::South,
           PadButton::Back,
           PadButton::Start,
-          PadButton::Start,
-          PadButton::Back,
+          menu ? PadButton::RB : PadButton::Start,
+          menu ? PadButton::LB : PadButton::Back,
           PadButton::West,
           PadButton::LT};
 }

@@ -75,6 +75,7 @@ struct CliOptions {
   int texture_packs = -1;      // --texture-packs 0|1: HD texture packs off/on (this run only)
   bool cpu_transform = false;  // --cpu-transform: GX vertex transform on the CPU (comparisons)
   bool mute = false;           // --mute: no sound output (--dump-audio still records)
+  std::uint64_t wpad_pulse_until = 0; // --wpad-pulse-until <guest frame>: stop --wpad-pulse there
   int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
   std::uint64_t hidden_run = 0; // --hidden-run <n>: normal interactive loop in a hidden window, exits after n frames
   int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
@@ -155,6 +156,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.cpu_transform = true;
     } else if (std::strcmp(argv[i], "--mute") == 0) {
       opts.mute = true;
+    } else if (std::strcmp(argv[i], "--wpad-pulse-until") == 0 && i + 1 < argc) {
+      opts.wpad_pulse_until = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--hidden-run") == 0 && i + 1 < argc) {
       opts.hidden_run = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--dual-stick") == 0 && i + 1 < argc) {
@@ -1629,6 +1632,9 @@ int main(int argc, char** argv) {
           std::uint16_t held = 0;
           const std::uint64_t guest_frame = guest_xfb_copies.load(std::memory_order_relaxed);
           const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
+          if (cli.wpad_pulse && cli.wpad_pulse_until != 0u && guest_frame >= cli.wpad_pulse_until) {
+            mpt::rt::SdkHleManager::set_wpad_forced_buttons(0u, false); // release, not hold
+          }
           for (const auto& step : cli.wpad_script) {
             if (!step.by_texture && (step.by_press ? presses > step.frame : step.frame <= guest_frame)) {
               if (step.has_buttons) {
