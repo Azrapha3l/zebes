@@ -20,6 +20,11 @@ struct PrimeControlInput {
   // Bits 4/5 = next/previous.
   std::uint8_t beam_ctl = 0;
   std::uint8_t visor_ctl = 0;
+  // Metroid Prime 3: grapple lasso (throw while held, pull on release), jump (also the Wii Remote
+  // shake), and whether the move stick is pushed forward or back (grapple voltage).
+  bool grapple = false;
+  bool jump = false;
+  bool forward_back = false;
 };
 
 struct PrimeControlSettings {
@@ -29,14 +34,14 @@ struct PrimeControlSettings {
   bool invert_y = false;
 };
 
-// PrimeHack-style first-person controls for Metroid Prime 1 and 2 (Trilogy, NTSC-U), ported from
+// PrimeHack-style first-person controls for Metroid Prime 1, 2 and 3 (Trilogy, NTSC-U), ported from
 // PrimeHack Source/Core/Core/PrimeHack/Mods/FpsControls.cpp (GPL-2.0-or-later): the runtime owns
 // the camera yaw/pitch and writes them into the player each input sample, beams and visors are
 // picked directly, and the recompile-time code patches (code_patches.hpp) are switched on. The
 // game state is read at PrimeHack's addresses (AddressDBInit.cpp, "Prime 1 Trilogy").
 class PrimeControls {
 public:
-  enum class Game : std::uint8_t { None, Mp1, Mp2 };
+  enum class Game : std::uint8_t { None, Mp1, Mp2, Mp3 };
 
   static PrimeControls& instance();
 
@@ -56,10 +61,18 @@ public:
   // Code patch hook (patch_hook::kMp1BeamChange).
   static void mp1_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
   static void mp2_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem); // patch_hook::kMp2BeamChange
+  // Metroid Prime 3 hooks (patch_hook::kMp3*).
+  static void mp3_control_state_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp3_shake_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp3_lasso_hand_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp3_lasso_state_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp3_lasso_anim_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp3_trigger_grapple_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
 
 private:
   PrimeControls() = default;
   void run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt, std::uint32_t r13);
+  void run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt);
   void apply_patch_groups(bool enabled);
 };
 
@@ -70,6 +83,15 @@ namespace prime_math {
 float yaw_rate(float stick, float sensitivity) noexcept;
 float pitch_rate(float stick, float sensitivity) noexcept;
 float wrap_yaw(float yaw) noexcept;
+// PrimeHack mp3_handle_lasso (hold mode), one 1/60 s step scaled by `frames`: while the lasso is
+// out (`active`), releasing the button pulls; the hand position reaches 1 to complete the pull.
+struct LassoState {
+  float hand = 0.0f;
+  float force = 0.0f;
+  bool button = false;
+};
+// Returns the ProcessGrappleLasso result: 0 (no lasso), 2 (holding) or 4 (pull complete).
+std::uint32_t lasso_step(LassoState& s, bool active, bool holding, float frames) noexcept;
 // Writes PrimeHack's Transform::build_rotation(yaw) into the 3x3 rotation of a row-major 3x4.
 void build_yaw_rotation(float yaw, float m[3][4]) noexcept;
 } // namespace prime_math

@@ -531,14 +531,14 @@ MPT_TEST(recomp_emits_halt_for_infinite_self_loop) {
   std::filesystem::remove_all(tmp_dir);
 }
 
-MPT_TEST(code_patch_lists_cover_mp1_and_mp2_with_their_own_groups) {
+MPT_TEST(code_patch_lists_cover_each_prime_with_its_own_groups) {
   namespace pg = mpt::rt::patch_group;
   const auto mp1 = mpt::recomp::code_patches_for("mpt_mp1");
   const auto mp2 = mpt::recomp::code_patches_for("mpt_mp2");
   MPT_CHECK_EQ(mp1.size(), 12u);
   MPT_CHECK_EQ(mp2.size(), 15u);
   MPT_CHECK(mpt::recomp::code_patches_for("mpt_mp1_some_rso").empty());
-  MPT_CHECK(mpt::recomp::code_patches_for("mpt_mp3").empty());
+  MPT_CHECK(mpt::recomp::code_patches_for("mpt_mp3_some_rso").empty());
   for (const auto& p : mp1) {
     MPT_CHECK(p.group >= pg::kMp1Fps && p.group <= pg::kMp1BeamChange);
   }
@@ -552,6 +552,18 @@ MPT_TEST(code_patch_lists_cover_mp1_and_mp2_with_their_own_groups) {
     }
   }
   MPT_CHECK_EQ(hooks, 1u);
+  const auto mp3 = mpt::recomp::code_patches_for("mpt_mp3");
+  MPT_CHECK_EQ(mp3.size(), 32u);
+  hooks = 0;
+  for (const auto& p : mp3) {
+    MPT_CHECK(p.group >= pg::kMp3Fps && p.group <= pg::kMp3LassoAnim && p.group < pg::kCount);
+    if (p.kind == mpt::recomp::CodePatch::Kind::Hook) {
+      ++hooks;
+      MPT_CHECK(p.hook >= mpt::rt::patch_hook::kMp3ControlState && p.hook < mpt::rt::patch_hook::kCount);
+      MPT_CHECK(p.resume > p.addr);
+    }
+  }
+  MPT_CHECK_EQ(hooks, 6u);
 }
 
 MPT_TEST(recomp_emits_code_patches_behind_runtime_groups) {
@@ -624,6 +636,29 @@ MPT_TEST(prime_controls_turn_rates_and_rotation_match_primehack) {
   MPT_CHECK(std::fabs(std::atan2(m[1][1], m[0][1]) - 0.3f) < 1e-5f);
   MPT_CHECK(m[2][1] == 0.0f && m[2][2] == 1.0f);
   MPT_CHECK(m[0][3] == 7.0f && m[1][3] == 8.0f && m[2][3] == 9.0f);
+}
+
+MPT_TEST(prime_controls_mp3_lasso_holds_then_pulls_on_release) {
+  namespace pm = mpt::rt::prime_math;
+  pm::LassoState s;
+  // No lasso out: everything resets and the game sees state 0.
+  MPT_CHECK_EQ(pm::lasso_step(s, false, true, 1.0f), 0u);
+  // Lasso out and the button held: the hand stays at 0 (state 2, holding).
+  for (int i = 0; i < 10; ++i) {
+    MPT_CHECK_EQ(pm::lasso_step(s, true, true, 1.0f), 2u);
+  }
+  MPT_CHECK(s.hand == 0.0f);
+  // Released: the hand climbs 0.045 a frame and completes the pull (state 4) within 23 frames.
+  std::uint32_t r = 0;
+  int frames = 0;
+  while (r != 4u && frames < 40) {
+    r = pm::lasso_step(s, true, false, 1.0f);
+    ++frames;
+  }
+  MPT_CHECK_EQ(r, 4u);
+  MPT_CHECK(frames == 23);
+  MPT_CHECK_EQ(pm::lasso_step(s, false, false, 1.0f), 0u);
+  MPT_CHECK(s.hand == 0.0f && s.force == 0.0f);
 }
 
 MPT_TEST(wpad_hle_relative_menu_pointer_moves_and_stays) {

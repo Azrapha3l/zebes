@@ -89,6 +89,59 @@ std::vector<CodePatch> mp2_trilogy_patches() {
   };
 }
 
+// Metroid Prime Trilogy (R3ME01) rs5mp3_p.dol, from PrimeHack FpsControls::init_mod_mp3 (NTSC-U;
+// GPL-2.0-or-later); the original words were checked against the DOL. PrimeHack's guest variables
+// (grapple_hand_x/y, grapple_lasso_state, trigger_grapple) and its two VMCALL-style detours are
+// native hooks here, so no guest memory is taken.
+std::vector<CodePatch> mp3_trilogy_patches() {
+  return {
+      // Player camera pitch interpolation: fmuls f0, f0, f1 -> fmuls f0, f1, f1.
+      replace(0x80080AC0u, 0xEC000072u, 0xEC010072u, pg::kMp3Fps),
+      // First-person pitch from the floor angle and other writers of the camera pitch.
+      replace(0x8014E094u, 0xD01E0784u, kNop, pg::kMp3Fps),
+      replace(0x8014E06Cu, 0xD01E0784u, kNop, pg::kMp3Fps),
+      replace(0x80134328u, 0x901F0174u, kNop, pg::kMp3Fps),
+      replace(0x80133970u, 0x901F0174u, kNop, pg::kMp3Fps),
+      replace(0x80080D44u, 0x4BFFE9A5u, kNop, pg::kMp3Fps),
+      replace(0x8007FDC8u, 0x418200E4u, 0x480000E4u, pg::kMp3Fps),
+      replace(0x8017F88Cu, 0x4BE8C4E5u, kNop, pg::kMp3Fps),
+      // The player's control state is not overwritten (add_control_state_hook_mp3; PrimeHack's
+      // `bl 0x80005880` at 0x8000AB58).
+      hook(0x8000AB58u, 0x90C30078u, 0x8000AB5Cu, ph::kMp3ControlState, pg::kMp3Fps),
+      // Steps over the reticle bounds check.
+      replace(0x80016F48u, 0x40810018u, 0x48000120u, pg::kMp3Fps),
+      // Grapple slide: the player is moved along the new origin itself (add_grapple_slide_code_mp3
+      // at 0x8017F2A0).
+      replace(0x8017F2A0u, 0x3861010Cu, kNop, pg::kMp3Fps),
+      replace(0x8017F2A4u, 0x38810240u, kNop, pg::kMp3Fps),
+      replace(0x8017F2A8u, 0x38A10228u, kNop, pg::kMp3Fps),
+      replace(0x8017F2ACu, 0x4BED45C1u, 0xC0010240u, pg::kMp3Fps), // lfs f0, 0x240(r1)
+      replace(0x8017F2B0u, 0x7FC6F378u, 0xD01F0048u, pg::kMp3Fps), // stfs f0, 0x48(r31)
+      replace(0x8017F2B4u, 0x386102D0u, 0xC0010244u, pg::kMp3Fps), // lfs f0, 0x244(r1)
+      replace(0x8017F2B8u, 0x38810240u, 0xD01F0058u, pg::kMp3Fps), // stfs f0, 0x58(r31)
+      replace(0x8017F2BCu, 0x38A1010Cu, 0xC0010248u, pg::kMp3Fps), // lfs f0, 0x248(r1)
+      replace(0x8017F2C0u, 0x4825D601u, 0xD01F0068u, pg::kMp3Fps), // stfs f0, 0x68(r31)
+      replace(0x8017F2C8u, 0x388102D0u, 0x389F003Cu, pg::kMp3Fps), // addi r4, r31, 0x3c
+      // Wii Remote shake (spring ball) from the jump button (PrimeHack's wiimote_shake_override).
+      hook(0x800A8FC0u, 0x3B400000u, 0x800A8FC4u, ph::kMp3Shake, pg::kMp3Fps),
+      // The arm cannon XF update behaves as in orbit mode, and shots go where the camera aims.
+      replace(0x80183734u, 0x41820010u, 0x48000498u, pg::kMp3GunMove),
+      replace(0x80184E98u, 0x40800014u, kNop, pg::kMp3GunMove),
+      // Visor menu (held -) off: visors are picked directly.
+      replace(0x800614D0u, 0x40810014u, kNop, pg::kMp3VisorMenu),
+      // Grapple lasso (add_grapple_lasso_code_mp3: 0x800DDE64, 0x80170CF0, 0x80171AD8). The game's
+      // pull checks are skipped and the runtime sets the tension, the result and the throw.
+      replace(0x800DDE6Cu, 0x40800050u, 0x40800158u, pg::kMp3Lasso),
+      hook(0x800DDE70u, 0xC043000Cu, 0x800DDE74u, ph::kMp3LassoHand, pg::kMp3Lasso),
+      replace(0x800DDE7Cu, 0x40810040u, 0x40810148u, pg::kMp3Lasso),
+      replace(0x800DDEB8u, 0x48000050u, 0x4800010Cu, pg::kMp3Lasso),
+      hook(0x800DDFC4u, 0x881F0004u, 0x800DDFD0u, ph::kMp3LassoState, pg::kMp3Lasso),
+      hook(0x80170CF0u, 0xEC432028u, 0x80170D0Cu, ph::kMp3LassoAnim, pg::kMp3LassoAnim),
+      hook(0x80171AD8u, 0x80840028u, 0x80171ADCu, ph::kMp3TriggerGrapple, pg::kMp3Lasso),
+      replace(0x80171ADCu, 0x7C651B78u, 0x4E800020u, pg::kMp3Lasso), // blr
+  };
+}
+
 } // namespace
 
 std::vector<CodePatch> code_patches_for(std::string_view module_prefix) {
@@ -97,6 +150,9 @@ std::vector<CodePatch> code_patches_for(std::string_view module_prefix) {
   }
   if (module_prefix == "mpt_mp2") {
     return mp2_trilogy_patches();
+  }
+  if (module_prefix == "mpt_mp3") {
+    return mp3_trilogy_patches();
   }
   return {};
 }

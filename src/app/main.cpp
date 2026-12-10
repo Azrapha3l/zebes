@@ -72,6 +72,8 @@ struct CliOptions {
   bool vk_validation = false;
   int internal_resolution = 0; // --internal-resolution N (this run only; 0 = config)
   int aspect_ratio = -1;       // --aspect N: 0 16:9, 1 4:3, 2 stretch (this run only)
+  int texture_packs = -1;      // --texture-packs 0|1: HD texture packs off/on (this run only)
+  int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
   int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
   std::uint64_t rescale_at = 0; // --rescale-at F:N: internal resolution N from guest frame F (testing)
   int rescale_to = 0;
@@ -144,6 +146,10 @@ CliOptions parse_cli(int argc, char** argv) {
       char* e = nullptr;
       opts.rescale_at = std::strtoull(argv[++i], &e, 10);
       opts.rescale_to = (e != nullptr && *e == ':') ? std::clamp(std::atoi(e + 1), 1, 8) : 0;
+    } else if (std::strcmp(argv[i], "--texture-packs") == 0 && i + 1 < argc) {
+      opts.texture_packs = std::atoi(argv[++i]) != 0 ? 1 : 0;
+    } else if (std::strcmp(argv[i], "--dual-stick") == 0 && i + 1 < argc) {
+      opts.dual_stick = std::atoi(argv[++i]) != 0 ? 1 : 0;
     } else if (std::strcmp(argv[i], "--button-prompts") == 0 && i + 1 < argc) {
       opts.button_prompts = std::clamp(std::atoi(argv[++i]), 0, 4);
     } else if (std::strcmp(argv[i], "--aspect") == 0 && i + 1 < argc) {
@@ -369,6 +375,12 @@ int main(int argc, char** argv) {
   }
   if (cli.button_prompts >= 0) {
     cfg.button_prompt_style = static_cast<mpt::config::ButtonPromptStyle>(cli.button_prompts);
+  }
+  if (cli.texture_packs >= 0) {
+    cfg.texture_packs = cli.texture_packs != 0;
+  }
+  if (cli.dual_stick >= 0) {
+    cfg.dual_stick_controls = cli.dual_stick != 0;
   }
 
   mpt::diag::init_logging(
@@ -753,10 +765,11 @@ int main(int argc, char** argv) {
     const std::uint32_t entry =
         loaded_dol_entry != 0u ? loaded_dol_entry : game_mod.tables()->dol_entry_point;
     os_runtime.init_context_defaults(ppc_ctx, entry);
-    if (game_module == "mp1" || game_module == "mp2") {
+    if (game_module == "mp1" || game_module == "mp2" || game_module == "mp3") {
       // PrimeHack-style controls; the windowed runtime enables them from the config.
-      mpt::rt::PrimeControls::instance().attach(
-          dispatcher, game_module == "mp1" ? mpt::rt::PrimeControls::Game::Mp1 : mpt::rt::PrimeControls::Game::Mp2);
+      mpt::rt::PrimeControls::instance().attach(dispatcher, game_module == "mp1"   ? mpt::rt::PrimeControls::Game::Mp1
+                                                            : game_module == "mp2" ? mpt::rt::PrimeControls::Game::Mp2
+                                                                                   : mpt::rt::PrimeControls::Game::Mp3);
     }
   } else {
     MPT_LOG_WARN(mpt::diag::LogCategory::Core,
@@ -1457,7 +1470,9 @@ int main(int argc, char** argv) {
       pad_buttons |= pad.left_stick_click ? pm::kLs : 0u;
       pad_buttons |= pad.right_stick_click ? pm::kRs : 0u;
       auto& prime = mpt::rt::PrimeControls::instance();
-      const bool prime_layout = cfg.dual_stick_controls && (game_module == "mp1" || game_module == "mp2");
+      const bool prime_mp3 = game_module == "mp3";
+      const bool prime_layout =
+          cfg.dual_stick_controls && (game_module == "mp1" || game_module == "mp2" || prime_mp3);
       prime.set_settings({prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y});
       {
         // Icons follow the controller in use and the layout the buttons are on right now.
@@ -1486,7 +1501,7 @@ int main(int argc, char** argv) {
       }
       {
         // Menus move the pointer with the right stick (PrimeHack's menu cursor): the Trilogy menu,
-        // and Metroid Prime 1/2 menus with the dual-stick layout. Elsewhere the stick places it.
+        // and Metroid Prime menus with the dual-stick layout. Elsewhere the stick places it.
         static std::uint64_t pointer_ns = 0;
         const std::uint64_t t = mpt::platform::now_ns();
         const float dt = pointer_ns == 0u ? 0.0f
@@ -1498,9 +1513,14 @@ int main(int argc, char** argv) {
       }
       // SDL stick Y grows downward; WpadHle expects positive = up.
       if (prime_layout) {
+        // Metroid Prime 3: Y throws and pulls the grapple lasso (PrimeHack's grapple bind) in play.
+        const bool in_play = !menu.is_open() && !prime.menu_active();
+        const bool grapple = prime_mp3 && in_play && (pad_buttons & pm::kY) != 0u;
+        const std::uint32_t game_buttons =
+            menu.is_open() ? 0u : (prime_mp3 && in_play ? pad_buttons & ~pm::kY : pad_buttons);
         const auto ctl = wpad_input.update_from_gamepad_prime(
-            pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x, -pad.right_stick.y,
-            menu.is_open() ? 0u : pad_buttons, prime.menu_active(), prime.camera_active());
+            pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x, -pad.right_stick.y, game_buttons,
+            prime.menu_active(), prime.camera_active());
         mpt::rt::PrimeControlInput look{};
         if (!menu.is_open()) {
           look.look_x = pad.right_stick.x;
@@ -1508,6 +1528,9 @@ int main(int argc, char** argv) {
           look.recentre_pitch = ctl.recentre_pitch;
           look.beam_ctl = ctl.beam_ctl;
           look.visor_ctl = ctl.visor_ctl;
+          look.grapple = grapple;
+          look.jump = in_play && (pad_buttons & pm::kA) != 0u;
+          look.forward_back = std::abs(pad.left_stick.y) > 0.5f;
         }
         prime.publish_input(look);
       } else {
@@ -1781,6 +1804,12 @@ int main(int argc, char** argv) {
   }
   if (cli.button_prompts >= 0) {
     cfg.button_prompt_style = saved_cfg.button_prompt_style;
+  }
+  if (cli.texture_packs >= 0) {
+    cfg.texture_packs = saved_cfg.texture_packs;
+  }
+  if (cli.dual_stick >= 0) {
+    cfg.dual_stick_controls = saved_cfg.dual_stick_controls;
   }
   mpt::config::save_config(config_path, cfg);
 

@@ -24,7 +24,7 @@ enum class PromptFamily : std::uint8_t { Xbox, PlayStation, Nintendo };
 using PromptMap = std::array<PadButton, static_cast<std::size_t>(WiiGlyph::Count)>;
 
 // The controller button each Wii button is on: the standard layout (MP3 and the Trilogy menu),
-// and the dual-stick Prime layout of MP1/MP2 in play and in menus (see ControllerSupport.md).
+// and the dual-stick Prime layout of MP1-MP3 in play and in menus (see ControllerSupport.md).
 PromptMap standard_prompt_map() noexcept;
 PromptMap prime_prompt_map(bool menu) noexcept;
 

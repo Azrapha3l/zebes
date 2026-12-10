@@ -21,6 +21,12 @@ inline constexpr unsigned kMp2GunMove = 7;
 inline constexpr unsigned kMp2BeamMenu = 8;
 inline constexpr unsigned kMp2VisorMenu = 9;
 inline constexpr unsigned kMp2BeamChange = 10;
+// Metroid Prime 3: Corruption (Trilogy, NTSC-U).
+inline constexpr unsigned kMp3Fps = 11;        // camera, reticle, control state, grapple slide
+inline constexpr unsigned kMp3GunMove = 12;    // arm cannon follows the camera without lag
+inline constexpr unsigned kMp3VisorMenu = 13;  // no visor menu: visors are picked directly
+inline constexpr unsigned kMp3Lasso = 14;      // grapple lasso thrown and pulled from a button
+inline constexpr unsigned kMp3LassoAnim = 15;  // lasso pull animation from the runtime
 inline constexpr unsigned kCount = 16;
 } // namespace patch_group
 
@@ -28,7 +34,13 @@ namespace patch_hook {
 inline constexpr unsigned kNone = 0;
 inline constexpr unsigned kMp1BeamChange = 1;
 inline constexpr unsigned kMp2BeamChange = 2;
-inline constexpr unsigned kCount = 8;
+inline constexpr unsigned kMp3ControlState = 3; // player control state left to the runtime
+inline constexpr unsigned kMp3Shake = 4;        // Wii Remote shake from the jump button
+inline constexpr unsigned kMp3LassoHand = 5;    // lasso tension (f2)
+inline constexpr unsigned kMp3LassoState = 6;   // ProcessGrappleLasso result (r30)
+inline constexpr unsigned kMp3LassoAnim = 7;    // pull animation (f0, f2)
+inline constexpr unsigned kMp3TriggerGrapple = 8; // grapple throw (r3)
+inline constexpr unsigned kCount = 16;
 } // namespace patch_hook
 
 } // namespace mpt::rt

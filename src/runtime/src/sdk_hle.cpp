@@ -346,6 +346,54 @@ void wpad_probe_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   }
 }
 
+// WPADGetInfo(s32 chan, WPADInfo* info) / WPADGetInfoAsync(chan, info, WPADCallback cb): with the
+// Bluetooth stack bypassed nothing fills the cached status report, so the guest read an empty
+// battery (MP2: "Warning: Wii Remote Batteries Are Low"). Channel 0 reports a full battery (level 4
+// of 4); WPADInfo is dpd, speaker, attach, lowBat, nearempty (BOOLs), then battery, led, protocol,
+// firmware (u8). The async completion runs from the deferred-event pump.
+struct WpadInfoState {
+  std::uint32_t pending_cb = 0;
+  std::uint32_t pending_chan = 0;
+  bool cb_pending = false;
+  std::uint32_t requests = 0;
+};
+WpadInfoState g_wpad_info;
+
+std::uint32_t fill_wpad_info(std::uint32_t chan, std::uint32_t info, mpt::mem::GuestMemory& mem) {
+  ++g_wpad_info.requests;
+  if (chan != 0u) {
+    return kWpadErrNoController;
+  }
+  if (info != 0u) {
+    mem.write_u32(info + 0x00u, g_wpad_dpd.dpd_mode[0] != 0u ? 1u : 0u);
+    mem.write_u32(info + 0x04u, 0u);
+    mem.write_u32(info + 0x08u, 1u);
+    mem.write_u32(info + 0x0Cu, 0u);
+    mem.write_u32(info + 0x10u, 0u);
+    mem.write_u8(info + 0x14u, 4u);
+    mem.write_u8(info + 0x15u, 1u); // player 1 LED
+    mem.write_u8(info + 0x16u, 0u);
+    mem.write_u8(info + 0x17u, 0u);
+  }
+  return kWpadErrNone;
+}
+
+void wpad_get_info_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  ctx.gpr[3] = fill_wpad_info(ctx.gpr[3], ctx.gpr[4], mem);
+}
+
+void wpad_get_info_async_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const std::uint32_t chan = ctx.gpr[3];
+  const std::uint32_t cb = ctx.gpr[5];
+  const std::uint32_t result = fill_wpad_info(chan, ctx.gpr[4], mem);
+  if (result == kWpadErrNone && cb != 0u) {
+    g_wpad_info.pending_cb = cb;
+    g_wpad_info.pending_chan = chan;
+    g_wpad_info.cb_pending = true;
+  }
+  ctx.gpr[3] = result;
+}
+
 void log_guest_text(std::string_view prefix, std::string text) {
   while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
     text.pop_back();
@@ -586,6 +634,12 @@ void SdkHleManager::deliver_deferred_events(const RuntimeDispatcher& disp,
     return;
   }
 
+  if (g_wpad_info.cb_pending) {
+    g_wpad_info.cb_pending = false;
+    run_callback(g_wpad_info.pending_cb, g_wpad_info.pending_chan, kWpadErrNone);
+    return;
+  }
+
   if (g_wpad_dpd.cb_pending) {
     g_wpad_dpd.cb_pending = false;
     run_callback(g_wpad_dpd.pending_cb, g_wpad_dpd.pending_chan, kWpadErrNone);
@@ -637,6 +691,7 @@ void SdkHleManager::reset_wpad_emulation() noexcept {
   const std::lock_guard<std::mutex> lock(g_wpad_input_mutex);
   g_wpad_input = WpadHle{};
   g_wpad_dpd = WpadDpdState{};
+  g_wpad_info = WpadInfoState{};
 }
 
 // WPADSetSamplingCallback is not imported by any RSO (absent from selfile.sel); it is the function
@@ -827,6 +882,15 @@ void SdkHleManager::install_static_symbol_overrides(RuntimeDispatcher& disp) {
     MPT_LOG_INFO(mpt::diag::LogCategory::OS,
                  "  SDK override: WPADProbe @ 0x{:08X} (static module symbol) -> channel 0 Wii Remote + Nunchuk",
                  *probe);
+  }
+  if (const auto info = static_symbol("WPADGetInfo")) {
+    disp.register_hle_override(*info, &wpad_get_info_hle);
+    m_summary.symbols["WPADGetInfo"] = *info;
+  }
+  if (const auto info_async = static_symbol("WPADGetInfoAsync")) {
+    disp.register_hle_override(*info_async, &wpad_get_info_async_hle);
+    m_summary.symbols["WPADGetInfoAsync"] = *info_async;
+    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "  SDK override: WPADGetInfo/WPADGetInfoAsync -> full battery");
   }
 }
 

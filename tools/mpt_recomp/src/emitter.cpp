@@ -947,6 +947,8 @@ bool emit_cpp_module(const AnalysisResult& analysis,
           const PpcInsn r = decode_ppc(p.replacement);
           if (r.op == PpcOp::B) {
             jump = (r.lk || r.aa) ? 0xFFFFFFFFu : p.addr + static_cast<std::uint32_t>(r.li);
+          } else if (r.op == PpcOp::Bc && !r.lk) {
+            jump = r.aa ? 0xFFFFFFFFu : p.addr + static_cast<std::uint32_t>(r.bd);
           }
         }
         const bool jump_ok = jump == 0u || (jump >= fn->entry_addr && jump < fn->end_addr && (jump & 3u) == 0u);

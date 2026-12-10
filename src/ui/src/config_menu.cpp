@@ -591,9 +591,11 @@ void ConfigMenu::draw_tab_controls(mpt::config::AppConfig& cfg, mpt::input::Inpu
              "Dual-stick camera turn & pitch multiplier.");
   opt_slider("Menu Cursor Speed", &cfg.cursor_speed, 0.25f, 3.0f, 0.05f, 1.0f, "%.2fx",
              "How fast the right stick moves the pointer in menus (the Trilogy menu, and the Metroid "
-             "Prime 1 / 2 menus with Dual-Stick Controls). The pointer stays where you leave it.");
+             "Prime menus and Corruption's ship with Dual-Stick Controls). The pointer stays where you "
+             "leave it.");
   opt_toggle("Dual-Stick Controls", &cfg.dual_stick_controls, true,
-             "PrimeHack-style: right stick turns the camera, D-pad picks visors, LB + D-pad picks beams.");
+             "PrimeHack-style, all three games: right stick turns the camera, D-pad picks visors, LB + "
+             "D-pad picks beams (Prime 1 / 2). In Corruption, Y throws the grapple lasso; let go to pull.");
   opt_toggle("Invert Y-Axis", &cfg.invert_y, false,
              "Inverts vertical camera look direction.");
   opt_toggle("Invert X-Axis", &cfg.invert_x, false,

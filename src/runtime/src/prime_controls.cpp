@@ -1,6 +1,6 @@
 // PrimeHack-style first-person controls. The camera, beam and visor logic is ported from PrimeHack
 // Source/Core/Core/PrimeHack/Mods/FpsControls.cpp (FpsControls::run_mod_mp1, run_mod_mp2,
-// calculate_pitchyaw_delta, update_pitchyaw_locked, handle_beam_visor_switch), PrimeUtils.cpp
+// run_mod_mp3, mp3_handle_lasso, calculate_pitchyaw_delta, update_pitchyaw_locked, handle_beam_visor_switch), PrimeUtils.cpp
 // (get_beam_switch, get_visor_switch) and Transform.cpp (build_rotation); the addresses are from
 // AddressDBInit.cpp ("Prime 1 Trilogy", NTSC-U). PrimeHack is GPL-2.0-or-later
 // (https://github.com/shiiion/dolphin).
@@ -54,6 +54,29 @@ void build_yaw_rotation(float yaw, float m[3][4]) noexcept {
   m[0][2] = 0.0f;
   m[1][2] = 0.0f;
   m[2][2] = 1.0f;
+}
+
+std::uint32_t lasso_step(LassoState& s, bool active, bool holding, float frames) noexcept {
+  if (!active) {
+    s = LassoState{};
+    return 0u;
+  }
+  if (holding && !s.button) {
+    s.button = true;
+  } else if (!holding) {
+    s.button = false;
+    s.force += frames;
+  }
+  const float d = 0.045f * frames;
+  if (s.force > 0.0f) {
+    s.hand += d;
+    s.force -= d;
+  } else {
+    s.hand -= d;
+    s.force = 0.0f;
+  }
+  s.hand = std::clamp(s.hand, 0.0f, 1.0f);
+  return s.hand >= 1.0f ? 4u : 2u;
 }
 
 } // namespace prime_math
@@ -139,6 +162,13 @@ struct State {
   bool beamchange_flag = false;
   std::uint32_t new_beam = 0;
   bool bv_menu_open = false; // MP2: beam change patch off while the beam/visor menu shows
+  // Metroid Prime 3 (read by the code patch hooks on the guest thread).
+  prime_math::LassoState lasso{};
+  std::uint32_t lasso_result = 0;
+  bool trigger_grapple = false;
+  bool jump = false;
+  bool in_ridley_fight = false;
+  const char* mp3_mode = nullptr; // last logged control mode
 
   std::atomic<bool> camera_active{false};
   std::atomic<bool> menu_active{true};
@@ -205,6 +235,13 @@ void PrimeControls::attach(RuntimeDispatcher& disp, Game game) {
     disp.set_patch_hook(patch_hook::kMp1BeamChange, &PrimeControls::mp1_beam_change_hook);
   } else if (game == Game::Mp2) {
     disp.set_patch_hook(patch_hook::kMp2BeamChange, &PrimeControls::mp2_beam_change_hook);
+  } else if (game == Game::Mp3) {
+    disp.set_patch_hook(patch_hook::kMp3ControlState, &PrimeControls::mp3_control_state_hook);
+    disp.set_patch_hook(patch_hook::kMp3Shake, &PrimeControls::mp3_shake_hook);
+    disp.set_patch_hook(patch_hook::kMp3LassoHand, &PrimeControls::mp3_lasso_hand_hook);
+    disp.set_patch_hook(patch_hook::kMp3LassoState, &PrimeControls::mp3_lasso_state_hook);
+    disp.set_patch_hook(patch_hook::kMp3LassoAnim, &PrimeControls::mp3_lasso_anim_hook);
+    disp.set_patch_hook(patch_hook::kMp3TriggerGrapple, &PrimeControls::mp3_trigger_grapple_hook);
   }
   const std::lock_guard<std::mutex> lock(s.mutex);
   s.settings_dirty = true;
@@ -235,13 +272,24 @@ bool PrimeControls::menu_active() const noexcept {
 
 void PrimeControls::apply_patch_groups(bool enabled) {
   State& s = st();
-  if (s.disp == nullptr || (s.game != Game::Mp1 && s.game != Game::Mp2)) {
+  if (s.disp == nullptr || s.game == Game::None) {
     return;
   }
-  const GameAddrs& g = s.game == Game::Mp1 ? kMp1 : kMp2;
-  for (const unsigned group :
-       {g.fps_group, g.gun_move_group, g.beam_menu_group, g.visor_menu_group, g.beam_change_group}) {
-    s.disp->set_patch_group(group, enabled);
+  if (s.game == Game::Mp3) {
+    for (const unsigned group : {pg::kMp3Fps, pg::kMp3GunMove, pg::kMp3VisorMenu, pg::kMp3Lasso, pg::kMp3LassoAnim}) {
+      s.disp->set_patch_group(group, enabled);
+    }
+    s.lasso = {};
+    s.lasso_result = 0;
+    s.trigger_grapple = false;
+    s.jump = false;
+    s.in_ridley_fight = false;
+  } else {
+    const GameAddrs& g = s.game == Game::Mp1 ? kMp1 : kMp2;
+    for (const unsigned group :
+         {g.fps_group, g.gun_move_group, g.beam_menu_group, g.visor_menu_group, g.beam_change_group}) {
+      s.disp->set_patch_group(group, enabled);
+    }
   }
   s.bv_menu_open = false;
   s.switch_ready = false;
@@ -289,7 +337,11 @@ void PrimeControls::on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   }
   in.look_x *= settings.sensitivity;
   in.look_y *= settings.sensitivity;
-  run_game(mem, in, dt, ctx.gpr[13]);
+  if (s.game == Game::Mp3) {
+    run_mp3(mem, in, dt);
+  } else {
+    run_game(mem, in, dt, ctx.gpr[13]);
+  }
 }
 
 void PrimeControls::run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt, std::uint32_t r13) {
@@ -441,6 +493,200 @@ void PrimeControls::run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput
       }
     }
   }
+}
+
+void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt) {
+  // PrimeHack FpsControls::run_mod_mp3, at the "Prime 3 Trilogy" addresses (NTSC-U).
+  constexpr std::uint32_t kStateManager = 0x805C6C68u;
+  constexpr std::uint32_t kCursorDlgEnabled = 0x805C8D77u; // u8
+  constexpr std::uint32_t kLockonState = 0x805C6DB7u;      // u8
+  constexpr std::uint32_t kCursorBase = 0x8066FD08u;
+  constexpr std::uint32_t kWorldBase = 0x8066FCFCu;        // also the beam/visor menu base
+  constexpr std::uint32_t kXf = 0x3Cu;
+  constexpr std::uint32_t kAngularMomentZ = 0x174u, kBallState = 0x358u, kLockonType = 0x370u,
+                          kPitch = 0x784u, kPowerups = 0x35A8u, kControlStatePtr = 0x3AECu;
+  // Visors by control (Combat, Scan, Command, X-Ray): visor id, power-up index.
+  constexpr std::array<std::array<std::uint32_t, 2>, 4> kVisors{{{0u, 0x0Bu}, {1u, 0x0Cu}, {2u, 0x0Du}, {3u, 0x0Eu}}};
+  State& s = st();
+  const char* mode = "?";
+  const auto set_cam = [&](bool camera, bool menu) {
+    s.camera_active.store(camera, std::memory_order_relaxed);
+    s.menu_active.store(menu, std::memory_order_relaxed);
+    if (mode != s.mp3_mode) {
+      s.mp3_mode = mode;
+      MPT_LOG_INFO(mpt::diag::LogCategory::Input, "MP3 controls: {}", mode);
+    }
+  };
+  s.trigger_grapple = false;
+  s.jump = in.jump;
+
+  if (mem.read_u8(kCursorDlgEnabled) != 0u) {
+    // A menu with a cursor (pause, map, logbook, ship): the stick moves the pointer.
+    s.disp->set_patch_group(pg::kMp3GunMove, false);
+    mode = "cursor menu";
+    set_cam(false, true);
+    return;
+  }
+  const std::uint32_t sm = mem.read_u32(kStateManager);
+  const std::uint32_t player = guest_ptr(sm) ? mem.read_u32(sm + 0x2184u) : 0u;
+  if (!guest_ptr(player)) {
+    mode = "no player";
+    set_cam(false, true);
+    s.last_player = 0;
+    return;
+  }
+  const bool menu = mem.read_u32(kStateManager + 0x32Cu) != 0u;
+
+  // Visors (handle_beam_visor_switch; Metroid Prime 3 has no beams to pick).
+  if (const std::uint32_t powerups = mem.read_u32(player + kPowerups); guest_ptr(powerups)) {
+    const auto owned = [&](std::uint32_t index) { return mem.read_u32(powerups + index * 12u + 0x58u) != 0u; };
+    for (std::size_t i = 0; i < 4u; ++i) {
+      s.visor_owned[i] = owned(kVisors[i][1]);
+    }
+    const std::uint32_t active_visor = powerups + 0x34u;
+    std::uint8_t visor_ctl = in.visor_ctl;
+    if (mem.read_u32(active_visor) == 0u) {
+      visor_ctl &= static_cast<std::uint8_t>(~1u);
+    }
+    const int visor = pick(visor_ctl, s.visor_pressing, s.current_visor, s.visor_owned);
+    if (visor >= 0 && owned(kVisors[static_cast<std::size_t>(visor)][1])) {
+      mem.write_u32(active_visor, kVisors[static_cast<std::size_t>(visor)][0]);
+    }
+  }
+
+  // The Ridley fight (falling down the shaft) is aimed with the pointer: every patch off.
+  bool ridley = false;
+  if (const std::uint32_t wb = mem.read_u32(kWorldBase); guest_ptr(wb)) {
+    const std::uint64_t world = (static_cast<std::uint64_t>(mem.read_u32(wb + 8u)) << 32) | mem.read_u32(wb + 12u);
+    ridley = world == 0x6FB8EF2A9523C343ull && mem.read_u32(sm + 0x2150u) == 0x16u;
+  }
+  if (ridley != s.in_ridley_fight) {
+    for (const unsigned group : {pg::kMp3Fps, pg::kMp3GunMove, pg::kMp3VisorMenu, pg::kMp3Lasso, pg::kMp3LassoAnim}) {
+      s.disp->set_patch_group(group, !ridley);
+    }
+    s.in_ridley_fight = ridley;
+  }
+  if (ridley) {
+    mode = "Ridley fall (pointer aim)";
+    set_cam(false, true);
+    return;
+  }
+
+  s.trigger_grapple = in.grapple;
+  // Grapple voltage (move stick forward/back while lassoed) keeps the game's own animation.
+  s.disp->set_patch_group(pg::kMp3LassoAnim, !in.forward_back);
+
+  const std::uint32_t xf = player + kXf;
+  float m[3][4];
+  read_xf(mem, xf, m);
+  if (player != s.last_player) {
+    s.pitch = std::clamp(mem.read_f32(player + kPitch), -kMaxPitch, kMaxPitch);
+    s.last_player = player;
+  }
+
+  const std::uint32_t lockon_type = mem.read_u32(player + kLockonType);
+  bool bv_menu = false;
+  if (const std::uint32_t b = mem.read_u32(kWorldBase); guest_ptr(b)) {
+    bv_menu = mem.read_u32(b + 0x300u) == 3u;
+  }
+  if ((lockon_type == 0u && mem.read_u8(kLockonState) != 0u) || lockon_type == 1u || bv_menu) {
+    // Lock-on (update_pitchyaw_locked): follow the camera so releasing the lock does not snap.
+    s.disp->set_patch_group(pg::kMp3GunMove, false);
+    const std::uint32_t objects = mem.read_u32(sm + 0x1010u);
+    const std::uint32_t cm0 = mem.read_u32(kStateManager + 0x10u);
+    const std::uint32_t cm1 = guest_ptr(cm0) ? mem.read_u32(cm0 + 0xCu) : 0u;
+    if (guest_ptr(objects) && guest_ptr(cm1)) {
+      const std::uint16_t uid = mem.read_u16(cm1 + 0x16u);
+      const std::uint32_t camera = uid != 0xFFFFu ? mem.read_u32(objects + ((uid & 0x3FFu) << 3) + 4u) : 0u;
+      if (guest_ptr(camera)) {
+        float c[3][4];
+        read_xf(mem, camera + kXf, c);
+        s.yaw = std::atan2(c[1][1], c[0][1]);
+        s.pitch = std::clamp(std::asin(std::clamp(c[2][1], -1.0f, 1.0f)), -kMaxPitch, kMaxPitch);
+      }
+    }
+    mem.write_f32(player + kPitch, s.pitch);
+    mode = "lock-on";
+    set_cam(false, false);
+    return;
+  }
+
+  s.lasso_result = prime_math::lasso_step(s.lasso, lockon_type == 2u, in.grapple, dt * 60.0f);
+
+  s.disp->set_patch_group(pg::kMp3GunMove, true);
+  if (const std::uint32_t cb = mem.read_u32(kCursorBase); guest_ptr(cb)) {
+    if (const std::uint32_t cursor = mem.read_u32(cb + 0xC54u); guest_ptr(cursor)) {
+      mem.write_u32(cursor + 0x9Cu, 0u);
+      mem.write_u32(cursor + 0x15Cu, 0u);
+    }
+  }
+  s.yaw = std::atan2(m[1][1], m[0][1]);
+  if (mem.read_u32(player + kBallState) != 0u) {
+    // Morph ball: pitch is 0 when leaving the ball.
+    s.pitch = 0.0f;
+    mode = "morph ball";
+    set_cam(false, false);
+    return;
+  }
+  const std::uint32_t cs = mem.read_u32(player + kControlStatePtr);
+  if (!guest_ptr(cs) || mem.read_u32(cs + 0x7CCu) != 1u) {
+    // Not in free first-person control (ship cockpit, cutscene): the stick moves the pointer.
+    mode = "no free control (pointer)";
+    set_cam(false, true);
+    return;
+  }
+  if (!menu) {
+    if (in.recentre_pitch) {
+      s.pitch = std::abs(s.pitch) < 0.05f ? 0.0f : s.pitch * std::max(0.0f, 1.0f - dt * 8.0f);
+    } else {
+      s.pitch += prime_math::pitch_rate(in.look_y, 1.0f) * dt;
+    }
+    s.pitch = std::clamp(s.pitch, -kMaxPitch, kMaxPitch);
+    s.yaw = prime_math::wrap_yaw(s.yaw - prime_math::yaw_rate(in.look_x, 1.0f) * dt);
+  }
+  mode = menu ? "paused" : "free look";
+  set_cam(!menu, menu);
+  mem.write_f32(player + kPitch, s.pitch);
+  prime_math::build_yaw_rotation(s.yaw, m);
+  write_xf(mem, xf, m);
+  mem.write_f32(player + kAngularMomentZ, 1e-7f); // keeps the game's own turning from fighting the yaw
+}
+
+void PrimeControls::mp3_control_state_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  // PrimeHack add_control_state_hook_mp3: `stw r6, 0x78(r3)` except on the player.
+  std::uint32_t player = 0;
+  if (const std::uint32_t a = mem.read_u32(0x805C6C6Cu); guest_ptr(a)) {
+    if (const std::uint32_t b = mem.read_u32(a + 4u); guest_ptr(b)) {
+      player = mem.read_u32(b + 0x2184u);
+    }
+  }
+  if (ctx.gpr[31] != player) {
+    mem.write_u32(ctx.gpr[31] + 0x78u, ctx.gpr[6]);
+  }
+  ctx.gpr[3] = ctx.gpr[31];
+}
+
+void PrimeControls::mp3_shake_hook(PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.gpr[26] = st().jump ? 1u : 0u; // PrimeHack wiimote_shake_override
+}
+
+void PrimeControls::mp3_lasso_hand_hook(PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.fpr[2].set_s(st().lasso.hand); // lfs f2, grapple_hand_x
+}
+
+void PrimeControls::mp3_lasso_state_hook(PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.gpr[30] = st().lasso_result; // lwz r30, grapple_lasso_state
+}
+
+void PrimeControls::mp3_lasso_anim_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  const float x = st().lasso.hand;
+  ctx.fpr[0].set_s(x);
+  ctx.fpr[2].set_s(x / 4.0f);
+  mem.write_f32(ctx.gpr[23] + 0x1C8u, x / 4.0f);
+}
+
+void PrimeControls::mp3_trigger_grapple_hook(PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.gpr[3] = st().trigger_grapple ? 1u : 0u; // the patched function then returns (blr)
 }
 
 void PrimeControls::mp1_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory&) {
