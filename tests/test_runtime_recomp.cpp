@@ -1772,6 +1772,84 @@ MPT_TEST(gx_fifo_lights_channel0_with_normals) {
   MPT_CHECK_NEAR(snap.vertices[0].color[3], 1.0f, 0.01f); // alpha: unlit material
 }
 
+MPT_TEST(gx_fifo_gpu_transform_records_match_cpu_transform) {
+  // The same stream through the CPU transform and through GPU transform mode (raw vertices plus
+  // records, expanded on the CPU as reports do) gives bit-identical vertices and texgens.
+  auto run = [](bool gpu) {
+    mpt::gx::GxFifoProcessor fifo;
+    fifo.set_decode_textures(true);
+    fifo.set_gpu_efb_copies(true);
+    fifo.set_gpu_transform(gpu);
+    mpt::gx::GxFrameSnapshot snap{};
+    fifo.set_xfb_copy_callback([&](mpt::gx::GxFrameSnapshot& s) { snap = std::move(s); });
+    auto xf = [&](std::uint32_t addr, std::initializer_list<std::uint32_t> words) {
+      fifo.push_write(1u, 0x10u);
+      fifo.push_write(4u, ((static_cast<std::uint32_t>(words.size()) - 1u) << 16) | addr);
+      for (const std::uint32_t w : words) {
+        fifo.push_write(4u, w);
+      }
+    };
+    auto cp = [&](std::uint8_t reg, std::uint32_t v) {
+      fifo.push_write(1u, 0x08u);
+      fifo.push_write(1u, reg);
+      fifo.push_write(4u, v);
+    };
+    auto f = [](float x) { return std::bit_cast<std::uint32_t>(x); };
+    // Position matrix 3: x + 1; its normal matrix: identity. Texture matrix 30 (2 rows).
+    xf(12u, {f(1), f(0), f(0), f(1), f(0), f(1), f(0), f(0), f(0), f(0), f(1), f(0)});
+    xf(0x400u, {f(1), f(0), f(0), f(0), f(1), f(0), f(0), f(0), f(1)});
+    xf(0x409u, {f(1), f(0), f(0), f(0), f(1), f(0), f(0), f(0), f(1)});
+    xf(120u, {f(0.5f), f(0), f(0), f(0.1f), f(0), f(2), f(0), f(0.2f)});
+    // Lights 0 (point, spot attenuation) and 1 (specular).
+    xf(0x603u, {0xFF8040FFu, f(1), f(0), f(0), f(1), f(0.1f), f(0), f(0), f(0), f(10), f(0), f(0), f(-1)});
+    xf(0x613u, {0x40FF80FFu, f(0), f(0), f(1), f(1), f(0), f(0), f(0.3f), f(0.4f), f(5), f(0), f(0.6f), f(0.8f)});
+    xf(0x100Au, {0x10203040u, 0x00000000u});
+    xf(0x100Cu, {0xFFFFFFFFu, 0x80808080u});
+    // Color 0: lights 0-1, diffuse clamp, spot; alpha 0: light 1 specular; channel 1 unlit.
+    xf(0x100Eu, {0x2u | 0xCu | (2u << 7) | (3u << 9), 0x1u});
+    xf(0x1010u, {0x2u | 0x8u | (1u << 7) | (1u << 9), 0x0u});
+    // One texgen from the position through texture matrix 30.
+    xf(0x103Fu, {1u});
+    xf(0x1040u, {0u});
+    cp(0x30u, 30u << 6);
+    // VCD: per-vertex position matrix index, direct position and normal; VAT 0: F32 XYZ, F32 normals.
+    cp(0x50u, 1u | (1u << 9) | (1u << 11));
+    cp(0x70u, 1u | (4u << 1) | (4u << 10));
+    fifo.push_write(1u, 0x90u);
+    fifo.push_write(2u, 3u);
+    auto vtx = [&](std::uint8_t mtx, float x, float y, float z, float nx, float ny, float nz) {
+      fifo.push_write(1u, static_cast<std::uint32_t>(mtx) * 3u);
+      for (const float c : {x, y, z, nx, ny, nz}) {
+        fifo.push_write(4u, f(c));
+      }
+    };
+    vtx(0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    vtx(1u, 1.0f, 2.0f, 3.0f, 0.6f, 0.0f, 0.8f);
+    vtx(0u, -2.0f, 1.0f, 0.5f, 1.0f, 0.0f, 0.0f);
+    fifo.push_write(1u, 0x61u);
+    fifo.push_write(4u, 0x52004001u);
+    if (gpu) {
+      MPT_CHECK(snap.vertices.empty());
+      MPT_CHECK_EQ(snap.raw_vertices.size(), 3u);
+      mpt::gx::gx_expand_vertices(snap);
+    }
+    return snap;
+  };
+  const mpt::gx::GxFrameSnapshot cpu = run(false);
+  const mpt::gx::GxFrameSnapshot gpu = run(true);
+  MPT_CHECK_EQ(cpu.vertices.size(), 3u);
+  MPT_CHECK_EQ(gpu.vertices.size(), 3u);
+  MPT_CHECK_EQ(gpu.texcoords.size(), 3u);
+  if (cpu.vertices.size() == 3u && gpu.vertices.size() == 3u && cpu.texcoords.size() == 3u &&
+      gpu.texcoords.size() == 3u) {
+    MPT_CHECK(std::memcmp(cpu.vertices.data(), gpu.vertices.data(), 3u * sizeof(mpt::gx::GxVertex)) == 0);
+    MPT_CHECK(std::memcmp(cpu.texcoords.data(), gpu.texcoords.data(), 3u * sizeof(mpt::gx::GxTexCoords)) == 0);
+    MPT_CHECK_NEAR(cpu.vertices[1].pos[0], 2.0f, 1e-6f);        // matrix 3 moved x by 1
+    MPT_CHECK_NEAR(cpu.texcoords[0][1], 0.2f, 1e-6f);           // t = 2 y + 0.2
+    MPT_CHECK(cpu.vertices[0].color != cpu.vertices[2].color); // lit differently
+  }
+}
+
 MPT_TEST(wii_mmio_ai_scnt_and_dsp_mailbox_task_boot) {
   mpt::mem::GuestMemory mem;
   mpt::rt::WiiHardwareMmio mmio;

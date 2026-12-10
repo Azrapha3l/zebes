@@ -50,6 +50,8 @@ struct GxPush {
   std::uint32_t fog[5]; // BP 0xEE..0xF2
   std::uint32_t dst_alpha = 0; // constant destination alpha (bit 8 = on)
   float clip_z[4]; // GX clip z row (gx.vert clip distances)
+  std::uint32_t xf_state;  // gx.vert transform records (word offsets in the Xf buffer)
+  std::uint32_t mtx_table;
 };
 static_assert(sizeof(GxPush) <= 128u, "push constants must fit the guaranteed 128 bytes");
 struct BlitPush {
@@ -277,18 +279,27 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
 
   // Descriptor set layouts: TEV states (SSBO), eight texture maps, one blit source.
   {
-    VkDescriptorSetLayoutBinding b{};
-    b.binding = 0;
-    b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    b.descriptorCount = 1;
-    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    // Set 0: TEV states (fragment, binding 0) and transform records (vertex, binding 1).
+    VkDescriptorSetLayoutBinding sb[2]{};
+    sb[0].binding = 0;
+    sb[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sb[0].descriptorCount = 1;
+    sb[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    sb[1] = sb[0];
+    sb[1].binding = 1;
+    sb[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     VkDescriptorSetLayoutCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    ci.bindingCount = 1;
-    ci.pBindings = &b;
+    ci.bindingCount = 2;
+    ci.pBindings = sb;
     if (vkCreateDescriptorSetLayout(m_device, &ci, nullptr, &m_tev_set_layout) != VK_SUCCESS) {
       return fail("vkCreateDescriptorSetLayout (TEV) failed.");
     }
+    VkDescriptorSetLayoutBinding b{};
+    b.binding = 0;
+    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    ci.bindingCount = 1;
+    ci.pBindings = &b;
     b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     b.descriptorCount = 8;
     if (vkCreateDescriptorSetLayout(m_device, &ci, nullptr, &m_tex_set_layout) != VK_SUCCESS) {
@@ -398,7 +409,7 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
     w.pImageInfo = &di;
     vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
 
-    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
+    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8},
                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxTexSets * 8u}};
     ci.maxSets = kMaxTexSets + 4u;
     ci.poolSizeCount = 2;
@@ -619,19 +630,21 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   stages[1].pName = "main";
 
   VkVertexInputBindingDescription binding{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
-  VkVertexInputAttributeDescription attrs[7]{};
+  VkVertexInputAttributeDescription attrs[9]{};
   attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, pos))};
-  attrs[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, color))};
+  attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, nrm))};
+  attrs[2] = {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, clr0))};
+  attrs[3] = {3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, clr1))};
   for (std::uint32_t i = 0; i < 4u; ++i) {
-    attrs[2 + i] = {2 + i, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
-                    static_cast<std::uint32_t>(offsetof(GpuVertex, tc) + i * 4u * sizeof(float))};
+    attrs[4 + i] = {4 + i, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+                    static_cast<std::uint32_t>(offsetof(GpuVertex, tex) + i * 4u * sizeof(float))};
   }
-  attrs[6] = {6, 0, VK_FORMAT_R32G32B32A32_SFLOAT, static_cast<std::uint32_t>(offsetof(GpuVertex, color1))};
+  attrs[8] = {8, 0, VK_FORMAT_R32G32B32_UINT, static_cast<std::uint32_t>(offsetof(GpuVertex, slots))};
   VkPipelineVertexInputStateCreateInfo vi{};
   vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
   vi.vertexBindingDescriptionCount = 1;
   vi.pVertexBindingDescriptions = &binding;
-  vi.vertexAttributeDescriptionCount = 7;
+  vi.vertexAttributeDescriptionCount = 9;
   vi.pVertexAttributeDescriptions = attrs;
   VkPipelineInputAssemblyStateCreateInfo ia{};
   ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -786,6 +799,7 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
     for (Slot& slot : m_slots) {
       destroy_buffer(slot.vertices);
       destroy_buffer(slot.tevs);
+      destroy_buffer(slot.xf);
       destroy_buffer(slot.staging);
       destroy_buffer(m_readback);
       if (slot.pool != VK_NULL_HANDLE) {
@@ -867,23 +881,35 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     frame->tevs.push_back(g);
   }
 
-  const bool have_tc = snap.texcoords.size() == snap.vertices.size();
+  // GPU transform: raw vertices and their records go to gx.vert as they are. Otherwise the CPU
+  // transformed them, and every draw uses the pass-through state.
+  const bool gpu_xf = !snap.raw_vertices.empty() && !snap.xf_data.empty();
+  const std::size_t vertex_total = gpu_xf ? snap.raw_vertices.size() : snap.vertices.size();
+  const bool have_tc = gpu_xf || snap.texcoords.size() == snap.vertices.size();
+  if (gpu_xf) {
+    frame->xf_data = snap.xf_data;
+  }
   auto push_vertex = [&](std::uint32_t i) {
-    const auto& v = snap.vertices[i];
     GpuVertex g{};
+    if (gpu_xf) {
+      std::memcpy(&g, &snap.raw_vertices[i], sizeof(GpuVertex));
+      frame->vertices.push_back(g);
+      return;
+    }
+    const auto& v = snap.vertices[i];
     std::copy(v.pos.begin(), v.pos.end(), g.pos);
-    std::copy(v.color.begin(), v.color.end(), g.color);
-    std::copy(v.color1.begin(), v.color1.end(), g.color1);
-    if (have_tc) {
-      std::copy(snap.texcoords[i].begin(), snap.texcoords[i].end(), g.tc);
+    std::copy(v.color.begin(), v.color.end(), g.clr0);
+    std::copy(v.color1.begin(), v.color1.end(), g.clr1);
+    if (snap.texcoords.size() == snap.vertices.size()) {
+      std::copy(snap.texcoords[i].begin(), snap.texcoords[i].end(), g.tex);
     } else {
-      g.tc[0] = v.uv[0];
-      g.tc[1] = v.uv[1];
+      g.tex[0] = v.uv[0];
+      g.tex[1] = v.uv[1];
     }
     frame->vertices.push_back(g);
   };
 
-  frame->vertices.reserve(snap.vertices.size() * 2u);
+  frame->vertices.reserve(vertex_total * 2u);
   frame->draws.reserve(snap.batches.size());
   std::size_t next_copy = 0;
   auto flush_copies = [&](std::size_t batch_index) {
@@ -895,7 +921,9 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
   for (std::size_t bi = 0; bi < snap.batches.size(); ++bi) {
     flush_copies(bi);
     const auto& batch = snap.batches[bi];
-    if (batch.first_vertex + batch.vertex_count > snap.vertices.size()) {
+    if (batch.first_vertex + batch.vertex_count > vertex_total ||
+        (gpu_xf && (batch.xf_state + mpt::gx::gx_xf::kStateWords > snap.xf_data.size() ||
+                    batch.mtx_table >= snap.xf_data.size()))) {
       continue;
     }
     const std::uint32_t out_first = static_cast<std::uint32_t>(frame->vertices.size());
@@ -966,6 +994,10 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     Draw d;
     d.first = out_first;
     d.count = out_count;
+    if (gpu_xf) {
+      d.xf_state = batch.xf_state;
+      d.mtx_table = batch.mtx_table;
+    }
     d.mvp = batch.mvp;
     d.z_enable = batch.z_enable;
     d.z_func = batch.z_func;
@@ -1380,10 +1412,20 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   // 3. Vertex and TEV buffers.
   const VkDeviceSize vbytes = std::max<VkDeviceSize>(frame->vertices.size() * sizeof(GpuVertex), sizeof(GpuVertex));
   const VkDeviceSize tbytes = std::max<VkDeviceSize>(frame->tevs.size() * sizeof(GpuTev), sizeof(GpuTev));
+  const VkDeviceSize xbytes = std::max<VkDeviceSize>(frame->xf_data.size() * 4u, mpt::gx::gx_xf::kStateWords * 4u);
   if (!ensure_buffer(slot.vertices, vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
-      !ensure_buffer(slot.tevs, tbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+      !ensure_buffer(slot.tevs, tbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+      !ensure_buffer(slot.xf, xbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
     return;
   }
+  if (!frame->xf_data.empty()) {
+    std::memcpy(slot.xf.mapped, frame->xf_data.data(), frame->xf_data.size() * 4u);
+  } else {
+    // CPU-transformed frame: every draw is pass-through (state 0).
+    std::memset(slot.xf.mapped, 0, mpt::gx::gx_xf::kStateWords * 4u);
+    static_cast<std::uint32_t*>(slot.xf.mapped)[0] = 1u;
+  }
+  vmaFlushAllocation(m_vma, slot.xf.alloc, 0, xbytes);
   if (!frame->vertices.empty()) {
     std::memcpy(slot.vertices.mapped, frame->vertices.data(), frame->vertices.size() * sizeof(GpuVertex));
   }
@@ -1405,14 +1447,17 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     if (vkAllocateDescriptorSets(m_device, &ai, &tev_set) != VK_SUCCESS) {
       return;
     }
-    VkDescriptorBufferInfo bi{slot.tevs.buffer, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet w{};
-    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    w.dstSet = tev_set;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    w.pBufferInfo = &bi;
-    vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+    const VkDescriptorBufferInfo bi[2] = {{slot.tevs.buffer, 0, VK_WHOLE_SIZE}, {slot.xf.buffer, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet w[2]{};
+    for (std::uint32_t k = 0; k < 2u; ++k) {
+      w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w[k].dstSet = tev_set;
+      w[k].dstBinding = k;
+      w[k].descriptorCount = 1;
+      w[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w[k].pBufferInfo = &bi[k];
+    }
+    vkUpdateDescriptorSets(m_device, 2, w, 0, nullptr);
   }
   auto texture_view = [&](std::int32_t ref) -> VkImageView {
     if (ref < 0 || static_cast<std::size_t>(ref) >= frame->textures.size()) {
@@ -1527,6 +1572,8 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     std::copy(d.fog.begin(), d.fog.end(), push.fog);
     std::memcpy(push.clip_z, d.clip_z.data(), sizeof(push.clip_z));
     push.dst_alpha = d.dst_alpha;
+    push.xf_state = d.xf_state;
+    push.mtx_table = d.mtx_table;
     vkCmdPushConstants(cmd, m_gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                        &push);
     vkCmdDraw(cmd, d.count, 1, d.first, 0);

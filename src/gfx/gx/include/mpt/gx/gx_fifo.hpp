@@ -99,6 +99,42 @@ struct GxTevState {
 // Eight texgen outputs (s, t pairs) per vertex.
 using GxTexCoords = std::array<float, 16>;
 
+// Untransformed vertex (GPU transform mode): the attributes as unpacked from the command stream,
+// and the slots of its draw's matrix table that its position and texgen matrices use. The layout is
+// also the Vulkan renderer's vertex format (gx.vert). gx_transform_vertex gives the GxVertex.
+struct GxRawVertex {
+  std::array<float, 3> pos{};
+  std::array<float, 3> nrm{};
+  std::array<float, 4> clr0{1.0f, 1.0f, 1.0f, 1.0f};
+  std::array<float, 4> clr1{1.0f, 1.0f, 1.0f, 1.0f};
+  std::array<float, 16> tex{};                  // TEX0..7 (s, t)
+  std::array<std::uint32_t, 3> slots{};         // 8 bits each: position matrix, then texgen 0..7
+};
+
+// Transform records (GxFrameSnapshot::xf_data, 32-bit words; gx.vert reads the same layout).
+namespace gx_xf {
+// State record (per change of XF lighting/texgen state): word 0 flags (bit 0 pass-through: the
+// raw vertex already holds the view-space position, final colors and texture coordinates; bit 4
+// dual texture transform; bits 8-11 texgen count, 1..8), 1-8 texgen configs (XF 0x1040+g),
+// 9-16 post-transform configs (0x1050+g), 17-20 channel controls (color 0, alpha 0, color 1,
+// alpha 1: XF 0x100E, 0x1010, 0x100F, 0x1011), 21-22 material colors (0x100C-D), 23-24 ambient
+// colors (0x100A-B), 32 + 12 g post-transform matrix rows of texgen g, 128 + 16 i light i (XF
+// 0x600 + 16 i).
+inline constexpr std::uint32_t kStateWords = 256;
+inline constexpr std::uint32_t kStatePostMtx = 32;
+inline constexpr std::uint32_t kStateLights = 128;
+// Matrix table (per draw): word 0 flags (bit 0 normal, 1 color 0, 2 color 1 present), then
+// kSlotWords per slot: 12 words of matrix rows (position matrix, or a texgen's 2 or 3 rows; zero
+// when out of range), 9 words of normal matrix (position slots).
+inline constexpr std::uint32_t kTableHeader = 4;
+inline constexpr std::uint32_t kSlotWords = 24;
+} // namespace gx_xf
+
+// The CPU transform of a raw vertex: position and normal matrices, lighting, texgens. `state` and
+// `table` point at its batch's records in xf_data.
+GxVertex gx_transform_vertex(const GxRawVertex& raw, const std::uint32_t* state, const std::uint32_t* table,
+                             GxTexCoords* texcoords) noexcept;
+
 struct GxDrawBatch {
   std::uint8_t primitive = 0;
   std::uint32_t first_vertex = 0;
@@ -137,6 +173,9 @@ struct GxDrawBatch {
   std::array<float, 4> clip_z{};
   // GX scissor (BP 0x20, 0x21, 0x59) in EFB pixels: x, y, width, height. EFB clears ignore it.
   std::array<std::uint16_t, 4> scissor{0, 0, 640, 528};
+  // GPU transform mode: word offsets of the batch's state record and matrix table in xf_data.
+  std::uint32_t xf_state = 0;
+  std::uint32_t mtx_table = 0;
   float vp_z_range = 16777215.0f;
   float vp_far_z = 16777215.0f;
 };
@@ -179,11 +218,18 @@ struct GxFrameSnapshot {
   std::vector<GxTexture> textures;
   std::vector<GxTevState> tev_states;
   std::vector<GxTexCoords> texcoords; // parallel to `vertices` (texture decoding only)
+  // GPU transform mode: batches index `raw_vertices` instead of `vertices`, which stays empty
+  // (gx_expand_vertices fills it when a CPU consumer needs it); `xf_data` holds the records.
+  std::vector<GxRawVertex> raw_vertices;
+  std::vector<std::uint32_t> xf_data;
   std::uint64_t frame_index = 0;
   // Size of the EFB rectangle copied to the XFB (BP 0x4A).
   std::uint32_t width = 640;
   std::uint32_t height = 480;
 };
+
+// Fills `vertices` and `texcoords` of a GPU transform mode snapshot on the CPU (frame reports).
+void gx_expand_vertices(GxFrameSnapshot& snap);
 
 struct GxFifoStats {
   std::uint64_t bytes_received = 0;
@@ -247,6 +293,9 @@ public:
   // EFB -> texture copies are performed by a GPU renderer from markers in the snapshot instead of
   // being rasterized on the CPU (texture decoding only).
   void set_gpu_efb_copies(bool on) { m_gpu_efb_copies = on; }
+  // Vertices are left untransformed (GxFrameSnapshot::raw_vertices) for the GPU's vertex shader;
+  // only for a GPU renderer with GPU EFB copies (the CPU EFB copy rasterizer needs vertices).
+  void set_gpu_transform(bool on) { m_gpu_transform = on; }
   void push_write(std::uint32_t size, std::uint32_t value);
   // Appends raw gather-pipe bytes and processes every complete command.
   void push_bytes(const std::uint8_t* data, std::size_t size);
@@ -272,41 +321,6 @@ private:
     std::array<std::uint32_t, 8> tex_type{};
     std::array<std::uint32_t, 8> tex_frac{};
   };
-
-  // Vertex transform state read once per draw command (XF/CP registers cannot change inside one):
-  // matrix ids, texgens, color channel controls and the lights they use.
-  struct VtxXform {
-    std::uint32_t mtx = 0;
-    std::array<std::uint32_t, 8> tex_mtx{};
-    std::uint32_t vcd_lo = 0;
-    std::uint32_t gen_count = 1; // texgens evaluated: max(XF 0x103F, 1)
-    bool dual_tex = false;
-    struct Gen {
-      std::uint32_t cfg = 0, type = 0, row = 0, src_gen = 0, post = 0;
-      bool proj = false, ab11 = false;
-    };
-    std::array<Gen, 8> gens{};
-    struct Light {
-      std::array<float, 4> col{};
-      float a0 = 0, a1 = 0, a2 = 0, k0 = 0, k1 = 0, k2 = 0;
-      float nk0 = 0, nk1 = 0, nk2 = 0; // k normalized (specular with a diffuse function)
-      std::array<float, 3> pos{}, dir{};
-    };
-    std::array<Light, 8> lights{};
-    struct Part {
-      bool mat_vtx = false, lit = false, amb_vtx = false;
-      std::uint32_t diffuse_fn = 0, attn_fn = 0, mask = 0;
-    };
-    struct Chan {
-      std::array<float, 4> mat_reg{}, amb_reg{};
-      std::array<Part, 2> part{}; // color, alpha
-    };
-    std::array<Chan, 2> chan{};
-  };
-  VtxXform vtx_xform() const noexcept;
-  GxVertex decode_vertex(const VtxLayout& lay, const VtxXform& xf, const std::uint8_t* ptr, GxTexCoords* texcoords);
-  void light_vertex(GxVertex& v, const VtxXform& xf, const std::array<float, 3>& n, bool have_normal, bool have_clr0,
-                    bool have_clr1) const noexcept;
 
   void try_consume();
   // Executes complete commands from `data`; returns the bytes consumed. `depth` > 0 inside a
@@ -346,6 +360,14 @@ private:
   XfbCopyCallback m_xfb_copy_cb;
   MemoryReadFn m_mem_read;
   bool m_decode_textures = false;
+  bool m_gpu_transform = false;
+  std::vector<GxRawVertex> m_pending_raw;
+  std::vector<GxRawVertex> m_draw_raw; // CPU transform: one draw's raw vertices
+  std::vector<std::uint32_t> m_xf_data;
+  bool m_xf_state_dirty = true;
+  std::uint32_t m_xf_state_off = 0;
+  void begin_xf_frame();
+  void decode_draw(const VtxLayout& lay, const std::uint8_t* ptr, std::uint32_t count, GxDrawBatch& batch);
   bool m_gpu_efb_copies = false;
   std::vector<GxEfbCopy> m_pending_efb_copies;
   std::uint32_t m_present_first_batch = 0;

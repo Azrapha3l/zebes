@@ -73,6 +73,7 @@ struct CliOptions {
   int internal_resolution = 0; // --internal-resolution N (this run only; 0 = config)
   int aspect_ratio = -1;       // --aspect N: 0 16:9, 1 4:3, 2 stretch (this run only)
   int texture_packs = -1;      // --texture-packs 0|1: HD texture packs off/on (this run only)
+  bool cpu_transform = false;  // --cpu-transform: GX vertex transform on the CPU (comparisons)
   int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
   std::uint64_t hidden_run = 0; // --hidden-run <n>: normal interactive loop in a hidden window, exits after n frames
   int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
@@ -149,6 +150,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.rescale_to = (e != nullptr && *e == ':') ? std::clamp(std::atoi(e + 1), 1, 8) : 0;
     } else if (std::strcmp(argv[i], "--texture-packs") == 0 && i + 1 < argc) {
       opts.texture_packs = std::atoi(argv[++i]) != 0 ? 1 : 0;
+    } else if (std::strcmp(argv[i], "--cpu-transform") == 0) {
+      opts.cpu_transform = true;
     } else if (std::strcmp(argv[i], "--hidden-run") == 0 && i + 1 < argc) {
       opts.hidden_run = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--dual-stick") == 0 && i + 1 < argc) {
@@ -1120,6 +1123,9 @@ int main(int argc, char** argv) {
   // frames) and performs EFB -> texture copies itself.
   gx_fifo.set_decode_textures(true);
   gx_fifo.set_gpu_efb_copies(true);
+  // Vertex transform, lighting and texgens run in gx.vert, unless frames are dumped (the CPU
+  // reference rasterizer needs transformed vertices) or --cpu-transform asks for the CPU path.
+  gx_fifo.set_gpu_transform(cli.dump_frames_dir.empty() && !cli.cpu_transform);
   // HD texture packs (Dolphin/PrimeHack format) from <game folder>/texture-pack, and texture dumps
   // with the same names (--dump-textures) for making packs and finding textures.
   mpt::texpack::TexturePackManager texture_packs;
@@ -1199,6 +1205,7 @@ int main(int argc, char** argv) {
         std::lock_guard lock(report_mutex);
         dir = report_cpu_dir;
       }
+      mpt::gx::gx_expand_vertices(snap); // the CPU reference render needs transformed vertices
       write_snapshot(dir, snap);
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report: guest frame {} ({} draws) -> '{}'", snap.frame_index,
                    snap.batches.size(), dir.string());
@@ -1741,29 +1748,30 @@ int main(int argc, char** argv) {
                                  std::filesystem::copy_options::overwrite_existing, ec);
     }
 
+    // --screenshot-every: smoke tests and hidden runs.
+    if (!cli.screenshot.empty() && cli.screenshot_every > 0 && (cli.smoke_test || cli.hidden_run != 0u) &&
+        guest_xfb_copies.load(std::memory_order_relaxed) >= cli.screenshot_from) {
+      // Capture requested at frame N is read back at N+3, once its frame slot's fence has signalled.
+      if (rendered_frames % cli.screenshot_every == 0) {
+        gx_renderer.request_capture();
+      } else if (rendered_frames % cli.screenshot_every == 3) {
+        mpt::gx::GxRasterImage shot;
+        if (gx_renderer.take_capture(shot.rgb, shot.width, shot.height)) {
+          std::error_code ec;
+          std::filesystem::create_directories(cli.screenshot, ec);
+          char name[48];
+          std::snprintf(name, sizeof(name), "shot_%06llu.ppm",
+                        static_cast<unsigned long long>(guest_xfb_copies.load(std::memory_order_relaxed)));
+          mpt::gx::write_ppm((cli.screenshot / name).string(), shot);
+        }
+      }
+    }
     if (cli.smoke_test) {
       if (rendered_frames == cli.smoke_frames / 2) {
         menu.set_open(false, cfg, config_path);
       }
       if (!cli.screenshot.empty() && cli.screenshot_every == 0 && rendered_frames == cli.smoke_frames - 3) {
         gx_renderer.request_capture();
-      }
-      if (!cli.screenshot.empty() && cli.screenshot_every > 0 &&
-          guest_xfb_copies.load(std::memory_order_relaxed) >= cli.screenshot_from) {
-        // Capture requested at frame N is read back at N+3, once its frame slot's fence has signalled.
-        if (rendered_frames % cli.screenshot_every == 0) {
-          gx_renderer.request_capture();
-        } else if (rendered_frames % cli.screenshot_every == 3) {
-          mpt::gx::GxRasterImage shot;
-          if (gx_renderer.take_capture(shot.rgb, shot.width, shot.height)) {
-            std::error_code ec;
-            std::filesystem::create_directories(cli.screenshot, ec);
-            char name[48];
-            std::snprintf(name, sizeof(name), "shot_%06llu.ppm",
-                          static_cast<unsigned long long>(guest_xfb_copies.load(std::memory_order_relaxed)));
-            mpt::gx::write_ppm((cli.screenshot / name).string(), shot);
-          }
-        }
       }
       if (rendered_frames >= cli.smoke_frames) {
         running = false;

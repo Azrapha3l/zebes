@@ -88,12 +88,17 @@ public:
   std::uint64_t efb_copies() const noexcept { return m_efb_copies_done; }
 
 private:
+  // gx.vert's vertex: a GxRawVertex (untransformed, with the slots of its draw's matrix table), or
+  // for CPU-transformed frames the view-space position, final colors and texture coordinates.
   struct GpuVertex {
     float pos[3];
-    float color[4];
-    float tc[16];
-    float color1[4];
+    float nrm[3];
+    float clr0[4];
+    float clr1[4];
+    float tex[16];
+    std::uint32_t slots[3];
   };
+  static_assert(sizeof(GpuVertex) == sizeof(mpt::gx::GxRawVertex), "GpuVertex mirrors GxRawVertex");
   // std430 layout of `Tev` in gx.frag.
   struct GpuTev {
     std::uint32_t hdr[4];
@@ -135,6 +140,8 @@ private:
     std::array<std::uint16_t, 4> scissor{0, 0, 640, 528};
     std::uint32_t dst_alpha = 0; // GxPush::dst_alpha
     std::uint32_t set_index = 0; // Frame::set_first_draw entry with this draw's textures and wraps
+    std::uint32_t xf_state = 0;  // GxDrawBatch::xf_state, mtx_table (GPU transform)
+    std::uint32_t mtx_table = 0;
   };
   struct CopyPass {
     std::uint32_t draw_end = 0;
@@ -144,6 +151,7 @@ private:
     std::vector<GpuVertex> vertices;
     std::vector<Draw> draws;
     std::vector<GpuTev> tevs;
+    std::vector<std::uint32_t> xf_data; // GxFrameSnapshot::xf_data (gx.vert's Xf buffer)
     std::vector<TexRef> textures;
     std::vector<CopyPass> copies;
     // One entry per distinct (textures, wraps) tuple, the first draw that uses it: one texture
@@ -169,6 +177,7 @@ private:
   struct Slot {
     GpuBuffer vertices;
     GpuBuffer tevs;
+    GpuBuffer xf;
     GpuBuffer staging;
     VkDescriptorPool pool = VK_NULL_HANDLE;
   };
