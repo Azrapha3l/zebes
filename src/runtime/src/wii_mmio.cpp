@@ -16,6 +16,11 @@ namespace {
 std::vector<std::uint8_t> synthesize_sysconf();
 std::vector<std::uint8_t> synthesize_setting_txt();
 std::vector<std::uint8_t> synthesize_nwc24_config();
+std::vector<std::uint8_t> synthesize_wc24_send_list();
+std::vector<std::uint8_t> synthesize_wc24_friend_list();
+std::vector<std::uint8_t> synthesize_wc24_friend_status();
+std::vector<std::uint8_t> synthesize_wc24_mailbox();
+std::vector<std::uint8_t> synthesize_wc24_dl_list();
 
 std::uint32_t extract_be_lane(std::uint32_t word, std::uint32_t addr, std::uint32_t size) noexcept {
   if (size == 4u) {
@@ -103,6 +108,16 @@ void WiiHardwareMmio::reset() {
   // and selecting a save slot shows "problem with the Wii system memory ... Error Code: 109020".
   m_nand["/shared2/wc24/nwc24msg.cfg"] = synthesize_nwc24_config();
   m_nand["/shared2/wc24/nwc24msg.cbk"] = synthesize_nwc24_config();
+  // The rest of the files IOS creates with WiiConnect24's storage: without them NWC24OpenLib
+  // fails with NWC24_ERR_FILE_NOEXISTS (-20) and picking a save slot shows "Error Code: 109020";
+  // with a header it rejects, NWC24_ERR_BROKEN (-14, "109014").
+  m_nand["/shared2/wc24/mbox/wc24send.ctl"] = synthesize_wc24_send_list();
+  m_nand["/shared2/wc24/mbox/wc24recv.ctl"] = synthesize_wc24_send_list();
+  m_nand["/shared2/wc24/mbox/wc24send.mbx"] = synthesize_wc24_mailbox();
+  m_nand["/shared2/wc24/mbox/wc24recv.mbx"] = synthesize_wc24_mailbox();
+  m_nand["/shared2/wc24/nwc24fl.bin"] = synthesize_wc24_friend_list();
+  m_nand["/shared2/wc24/nwc24fls.bin"] = synthesize_wc24_friend_status();
+  m_nand["/shared2/wc24/nwc24dl.bin"] = synthesize_wc24_dl_list();
   m_nand_writes = 0;
   m_next_ios_fd = 1;
   m_pending_irqs = 0;
@@ -392,6 +407,93 @@ std::vector<std::uint8_t> synthesize_nwc24_config() {
            (static_cast<std::uint32_t>(d[i + 2u]) << 8) | d[i + 3u];
   }
   put32(0x3FCu, sum);
+  return d;
+}
+
+namespace {
+void put_be32(std::vector<std::uint8_t>& d, std::size_t at, std::uint32_t v) {
+  d[at] = static_cast<std::uint8_t>(v >> 24);
+  d[at + 1u] = static_cast<std::uint8_t>(v >> 16);
+  d[at + 2u] = static_cast<std::uint8_t>(v >> 8);
+  d[at + 3u] = static_cast<std::uint8_t>(v);
+}
+void put_be16(std::vector<std::uint8_t>& d, std::size_t at, std::uint16_t v) {
+  d[at] = static_cast<std::uint8_t>(v >> 8);
+  d[at + 1u] = static_cast<std::uint8_t>(v);
+}
+} // namespace
+
+// Empty WiiConnect24 storage files, layouts from Dolphin (GPL-2.0-or-later):
+// The checks are those of the games' NWC24 library (Trilogy menu, NWC24OpenLib): the mail
+// lists need 'WcTf', the friend list 'WcFl' version 2, the friend status file 'WcFs' version 2
+// (0x800 bytes read), and the download list 1 <= reserved mail count <= max subentries.
+// /shared2/wc24/mbox/wc24send.ctl and wc24recv.ctl (Mail/WC24Send.h, MailCommon.h): 16 KiB, a
+// 128-byte header ('WcTf', version 4, no mail, 127 entries, file size, next entry id 1 at offset
+// 128) and 127 empty 128-byte entries.
+std::vector<std::uint8_t> synthesize_wc24_send_list() {
+  std::vector<std::uint8_t> d(16384u, 0u);
+  put_be32(d, 0x00u, 0x57635466u); // 'WcTf'
+  put_be32(d, 0x04u, 4u);          // version
+  put_be32(d, 0x08u, 0u);          // number of mail
+  put_be32(d, 0x0Cu, 127u);        // total entries
+  put_be32(d, 0x10u, 0u);          // total size of messages
+  put_be32(d, 0x14u, 16384u);      // file size
+  put_be32(d, 0x18u, 1u);          // next entry id
+  put_be32(d, 0x1Cu, 128u);        // next entry offset
+  return d;
+}
+
+// /shared2/wc24/nwc24fl.bin (Mail/WC24FriendList.h): 'WcFl', version, 100 entries, no friends;
+// 64-byte header, 100 friend codes, 100 empty 320-byte entries (32864 bytes).
+std::vector<std::uint8_t> synthesize_wc24_friend_list() {
+  std::vector<std::uint8_t> d(32864u, 0u);
+  put_be32(d, 0x00u, 0x5763466Cu); // 'WcFl'
+  put_be32(d, 0x04u, 2u);          // version
+  put_be32(d, 0x08u, 100u);        // max friend entries
+  put_be32(d, 0x0Cu, 0u);          // number of friends
+  return d;
+}
+
+// /shared2/wc24/mbox/wc24send.mbx and wc24recv.mbx: the mail containers, VFF images (a FAT
+// volume behind a 32-byte header; Dolphin VFFUtil.h). NWC24OpenLib only checks they open; no mail
+// is ever stored, so this is the header of an empty big-endian volume (64 KiB, 512-byte clusters)
+// with zeroed sectors.
+std::vector<std::uint8_t> synthesize_wc24_mailbox() {
+  constexpr std::uint32_t kVolume = 0x10000u;
+  std::vector<std::uint8_t> d(kVolume, 0u);
+  d[0] = 'V'; d[1] = 'F'; d[2] = 'F'; d[3] = ' ';
+  put_be16(d, 0x04u, 0xFEFFu);     // big-endian volume
+  put_be16(d, 0x06u, 0x0100u);
+  put_be32(d, 0x08u, kVolume);     // volume size
+  put_be16(d, 0x0Cu, 512u / 16u);  // cluster size in 16-byte units
+  return d;
+}
+
+// /shared2/wc24/nwc24fls.bin: 'WcFs', version 2, no friends' status (the 0x800 bytes the library
+// reads).
+std::vector<std::uint8_t> synthesize_wc24_friend_status() {
+  std::vector<std::uint8_t> d(0x800u, 0u);
+  put_be32(d, 0x00u, 0x57634673u); // 'WcFs'
+  put_be32(d, 0x04u, 2u);          // version
+  return d;
+}
+
+// /shared2/wc24/nwc24dl.bin (NWC24DL.h): 'WcDl', version 1, 32 subentries, 120 entries; a
+// 128-byte header, 120 16-byte records and 120 512-byte entries, all unused (type 0xFF).
+std::vector<std::uint8_t> synthesize_wc24_dl_list() {
+  constexpr std::size_t kEntries = 120u;
+  constexpr std::size_t kEntryBase = 128u + kEntries * 16u;
+  std::vector<std::uint8_t> d(kEntryBase + kEntries * 512u, 0u);
+  put_be32(d, 0x00u, 0x5763446Cu); // 'WcDl'
+  put_be32(d, 0x04u, 1u);          // version
+  put_be16(d, 0x10u, 32u);         // max subentries
+  put_be16(d, 0x12u, 8u);          // reserved mail count (1..max subentries)
+  put_be16(d, 0x14u, static_cast<std::uint16_t>(kEntries));
+  for (std::size_t i = 0; i < kEntries; ++i) {
+    const std::size_t e = kEntryBase + i * 512u;
+    put_be16(d, e, static_cast<std::uint16_t>(i)); // index
+    d[e + 2u] = 0xFFu;                              // type: unused
+  }
   return d;
 }
 

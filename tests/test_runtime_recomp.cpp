@@ -710,6 +710,39 @@ MPT_TEST(wii_nand_has_default_wiiconnect24_config) {
     MPT_CHECK_EQ(sum, 0xB5498815u); // same bytes as Dolphin's NWC24Config::ResetConfig
   }
   MPT_CHECK(mmio.nand_dir_exists("/shared2/wc24/mbox"));
+  // The other WiiConnect24 files NWC24OpenLib opens and checks (Trilogy menu slot pick).
+  struct Expect {
+    const char* path;
+    std::size_t size;
+    std::uint32_t magic;
+    std::uint32_t version;
+  };
+  for (const Expect& e : {Expect{"/shared2/wc24/mbox/wc24send.ctl", 16384u, 0x57635466u, 4u},
+                          Expect{"/shared2/wc24/mbox/wc24recv.ctl", 16384u, 0x57635466u, 4u},
+                          Expect{"/shared2/wc24/nwc24fl.bin", 32864u, 0x5763466Cu, 2u},
+                          Expect{"/shared2/wc24/nwc24fls.bin", 0x800u, 0x57634673u, 2u},
+                          Expect{"/shared2/wc24/nwc24dl.bin", 63488u, 0x5763446Cu, 1u},
+                          Expect{"/shared2/wc24/mbox/wc24send.mbx", 0x10000u, 0x56464620u, 0xFEFF0100u},
+                          Expect{"/shared2/wc24/mbox/wc24recv.mbx", 0x10000u, 0x56464620u, 0xFEFF0100u}}) {
+    const auto* f = mmio.nand_file(e.path);
+    MPT_CHECK(f != nullptr);
+    if (f == nullptr) {
+      continue;
+    }
+    MPT_CHECK_EQ(f->size(), e.size);
+    const auto be32 = [f](std::size_t at) {
+      return (static_cast<std::uint32_t>((*f)[at]) << 24) | (static_cast<std::uint32_t>((*f)[at + 1u]) << 16) |
+             (static_cast<std::uint32_t>((*f)[at + 2u]) << 8) | (*f)[at + 3u];
+    };
+    MPT_CHECK_EQ(be32(0u), e.magic);
+    MPT_CHECK_EQ(be32(4u), e.version);
+  }
+  // Download list: 1 <= reserved mail count <= max subentries.
+  if (const auto* dl = mmio.nand_file("/shared2/wc24/nwc24dl.bin"); dl != nullptr) {
+    const unsigned subentries = (static_cast<unsigned>((*dl)[0x10]) << 8) | (*dl)[0x11];
+    const unsigned reserved = (static_cast<unsigned>((*dl)[0x12]) << 8) | (*dl)[0x13];
+    MPT_CHECK(reserved >= 1u && reserved <= subentries);
+  }
 }
 
 MPT_TEST(wpad_hle_prime_layout_maps_play_and_menu_buttons) {
