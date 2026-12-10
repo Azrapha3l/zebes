@@ -1,4 +1,6 @@
 #include "test_harness.hpp"
+#include "mpt/platform/platform.hpp"
+#include "mpt/texpack/button_prompts.hpp"
 #include "mpt/texpack/texture_pack.hpp"
 
 #define XXH_INLINE_ALL
@@ -130,4 +132,43 @@ MPT_TEST(texpack_reads_dds_levels_and_formats) {
   MPT_CHECK_EQ(img.levels, 1u);
   MPT_CHECK_EQ(img.rgba.size(), 8u);
   std::filesystem::remove_all(dir);
+}
+
+MPT_TEST(button_prompts_map_and_draw_icons) {
+  using mpt::texpack::PadButton;
+  using mpt::texpack::WiiGlyph;
+  const auto std_map = mpt::texpack::standard_prompt_map();
+  MPT_CHECK(std_map[static_cast<int>(WiiGlyph::A)] == PadButton::South);
+  MPT_CHECK(std_map[static_cast<int>(WiiGlyph::One)] == PadButton::West);
+  const auto play = mpt::texpack::prime_prompt_map(false);
+  const auto menu = mpt::texpack::prime_prompt_map(true);
+  MPT_CHECK(play[static_cast<int>(WiiGlyph::A)] == PadButton::RT);
+  MPT_CHECK(play[static_cast<int>(WiiGlyph::B)] == PadButton::South);
+  MPT_CHECK(menu[static_cast<int>(WiiGlyph::A)] == PadButton::South);
+  MPT_CHECK(menu[static_cast<int>(WiiGlyph::B)] == PadButton::East);
+  MPT_CHECK(mpt::texpack::ButtonPrompts::known_texture_count() >= 30u);
+
+  mpt::texpack::ButtonPrompts prompts;
+  // Shapes need no font; labels do (skipped when the machine has none).
+  const auto font = mpt::platform::get_system_bold_font();
+  if (!prompts.init(font)) {
+    return;
+  }
+  const auto icon = prompts.render(PadButton::South, mpt::texpack::PromptFamily::Xbox, false, false, {32, 32, 223, 223});
+  MPT_CHECK(icon != nullptr);
+  MPT_CHECK_EQ(icon->width, 128u);
+  MPT_CHECK_EQ(icon->levels, 8u);
+  // Corner transparent, centre opaque, and some green (Xbox A) ink.
+  MPT_CHECK_EQ(icon->rgba[3], 0u);
+  const std::size_t c = (64u * 128u + 64u) * 4u;
+  MPT_CHECK_EQ(icon->rgba[c + 3u], 255u);
+  bool green = false;
+  for (std::size_t i = 0; i < 128u * 128u * 4u; i += 4u) {
+    green = green || (icon->rgba[i + 1] > 150u && icon->rgba[i] < 150u && icon->rgba[i + 2] < 120u);
+  }
+  MPT_CHECK(green);
+  // Cached per button/style; another style draws another image.
+  MPT_CHECK(prompts.render(PadButton::South, mpt::texpack::PromptFamily::Xbox, false, false, {32, 32, 223, 223}) == icon);
+  const auto ps = prompts.render(PadButton::South, mpt::texpack::PromptFamily::PlayStation, false, false, {32, 32, 223, 223});
+  MPT_CHECK(ps != icon && ps->id != icon->id);
 }

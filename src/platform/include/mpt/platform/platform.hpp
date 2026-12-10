@@ -40,6 +40,8 @@ bool protect_memory(void* addr, std::size_t size, MemoryProtect prot);
 // Directory paths.
 std::filesystem::path get_executable_dir();
 std::filesystem::path get_user_data_dir();
+// A bold sans-serif TrueType font installed with the OS (button prompt labels); empty if none.
+std::filesystem::path get_system_bold_font();
 
 // Crash reporting & stack traces.
 void install_crash_handler(const std::filesystem::path& crash_log_path,

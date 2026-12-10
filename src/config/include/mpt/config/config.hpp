@@ -29,6 +29,7 @@ enum class ButtonPromptStyle : int {
   Xbox = 1,
   PlayStation = 2,
   Nintendo = 3,
+  Wii = 4, // the games' own Wii button icons
 };
 
 struct AppConfig {

@@ -137,7 +137,7 @@ bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::
       } else if (key == "vibration_enabled") {
         out_config.vibration_enabled = parse_bool(val, out_config.vibration_enabled);
       } else if (key == "button_prompt_style") {
-        const int ps = std::clamp(parse_int(val, static_cast<int>(out_config.button_prompt_style)), 0, 3);
+        const int ps = std::clamp(parse_int(val, static_cast<int>(out_config.button_prompt_style)), 0, 4);
         out_config.button_prompt_style = static_cast<ButtonPromptStyle>(ps);
       }
     } else if (section == "Advanced") {

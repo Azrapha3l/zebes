@@ -186,6 +186,22 @@ std::filesystem::path get_user_data_dir() {
   return get_executable_dir();
 }
 
+std::filesystem::path get_system_bold_font() {
+  wchar_t win[MAX_PATH] = {};
+  const UINT n = GetWindowsDirectoryW(win, MAX_PATH);
+  if (n == 0u || n >= MAX_PATH) {
+    return {};
+  }
+  const std::filesystem::path fonts = std::filesystem::path(win) / L"Fonts";
+  for (const wchar_t* name : {L"segoeuib.ttf", L"arialbd.ttf", L"tahomabd.ttf"}) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(fonts / name, ec)) {
+      return fonts / name;
+    }
+  }
+  return {};
+}
+
 void install_crash_handler(const std::filesystem::path& crash_log_path, FaultCallback fault_cb) {
   std::lock_guard lock(g_crash_mutex);
   g_crash_log_path = crash_log_path;

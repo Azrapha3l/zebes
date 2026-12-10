@@ -112,6 +112,19 @@ std::filesystem::path get_user_data_dir() {
   return get_executable_dir();
 }
 
+std::filesystem::path get_system_bold_font() {
+  for (const char* p : {"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+                        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                        "/System/Library/Fonts/Supplemental/Arial Bold.ttf"}) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(p, ec)) {
+      return p;
+    }
+  }
+  return {};
+}
+
 void install_crash_handler(const std::filesystem::path& crash_log_path, FaultCallback) {
   std::lock_guard lock(g_crash_mutex);
   g_crash_log_path = crash_log_path;

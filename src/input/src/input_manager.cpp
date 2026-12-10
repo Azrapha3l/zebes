@@ -57,6 +57,7 @@ ControllerFamily resolve_prompt_family(mpt::config::ButtonPromptStyle style,
     return ControllerFamily::PlayStation;
   case mpt::config::ButtonPromptStyle::Nintendo:
     return ControllerFamily::Nintendo;
+  case mpt::config::ButtonPromptStyle::Wii:
   case mpt::config::ButtonPromptStyle::Auto:
   default:
     return detected == ControllerFamily::Generic ? ControllerFamily::Xbox : detected;

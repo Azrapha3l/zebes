@@ -572,11 +572,13 @@ void ConfigMenu::draw_tab_controls(mpt::config::AppConfig& cfg, mpt::input::Inpu
   opt_begin("##controls", scale);
 
   opt_section("Controller Calibration");
-  static constexpr std::array<const char*, 4> kPrompts = {
-      "Auto", "Xbox", "PlayStation", "Nintendo"};
+  static constexpr std::array<const char*, 5> kPrompts = {
+      "Auto", "Xbox", "PlayStation", "Nintendo", "Wii (original)"};
   int ps = static_cast<int>(cfg.button_prompt_style);
-  if (opt_choice("Button Prompts", &ps, kPrompts.data(), 4, 0,
-                 "Selects controller glyph labels shown in the Visor UI. Auto detects from SDL3.", true)) {
+  if (opt_choice("Button Prompts", &ps, kPrompts.data(), 5, 0,
+                 "Button icons in the games and the Visor UI. Auto matches the controller in use (the "
+                 "games keep their Wii icons when playing with keyboard and mouse); Wii keeps the "
+                 "original icons.", true)) {
     cfg.button_prompt_style = static_cast<mpt::config::ButtonPromptStyle>(ps);
   }
 

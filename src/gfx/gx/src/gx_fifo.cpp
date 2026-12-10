@@ -746,8 +746,11 @@ std::uint64_t gx_hash_bytes(const std::uint8_t* data, std::size_t size, std::uin
 
 void GxFifoProcessor::trim_decode_cache() {
   if (m_replace_refresh.exchange(false, std::memory_order_relaxed)) {
-    m_decode_cache.clear();
-    return;
+    // Ask the replacer again for every cached texture (decoded pixels are kept).
+    for (auto& kv : m_decode_cache) {
+      kv.second.replace = GxReplaceResult::Pending;
+      kv.second.replacement = {};
+    }
   }
   // Every 120 frames, drop textures unused for 600 frames; keep the cache under 4096 entries.
   if (m_frame_counter % 120u != 0u && m_decode_cache.size() < 4096u) {

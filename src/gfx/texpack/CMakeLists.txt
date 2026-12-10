@@ -11,8 +11,10 @@ add_library(mpt_texpack STATIC
   src/texture_pack.cpp
   src/png_io.cpp
   src/dds_io.cpp
+  src/button_prompts.cpp
 )
 target_include_directories(mpt_texpack PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_include_directories(mpt_texpack PRIVATE "${MPT_XXHASH_INCLUDE}" "${MPT_PNG_INCLUDE}")
+target_include_directories(mpt_texpack PRIVATE "${MPT_XXHASH_INCLUDE}" "${MPT_PNG_INCLUDE}"
+  "${CMAKE_SOURCE_DIR}/third_party/imgui") # imstb_truetype.h
 target_link_libraries(mpt_texpack PUBLIC mpt_diagnostics "${MPT_PNG_STATIC}" "${MPT_ZLIB_STATIC}")
 mpt_set_warnings(mpt_texpack)

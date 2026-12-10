@@ -30,6 +30,7 @@
 #include "mpt/runtime/wpad_hle.hpp"
 #include "mpt/ui/config_menu.hpp"
 #include "mpt/gx/gx_texture.hpp"
+#include "mpt/texpack/button_prompts.hpp"
 #include "mpt/texpack/texture_pack.hpp"
 
 #include <SDL3/SDL.h>
@@ -71,6 +72,7 @@ struct CliOptions {
   bool vk_validation = false;
   int internal_resolution = 0; // --internal-resolution N (this run only; 0 = config)
   int aspect_ratio = -1;       // --aspect N: 0 16:9, 1 4:3, 2 stretch (this run only)
+  int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
   std::uint64_t rescale_at = 0; // --rescale-at F:N: internal resolution N from guest frame F (testing)
   int rescale_to = 0;
   bool smoke_test = false;
@@ -138,6 +140,8 @@ CliOptions parse_cli(int argc, char** argv) {
       char* e = nullptr;
       opts.rescale_at = std::strtoull(argv[++i], &e, 10);
       opts.rescale_to = (e != nullptr && *e == ':') ? std::clamp(std::atoi(e + 1), 1, 8) : 0;
+    } else if (std::strcmp(argv[i], "--button-prompts") == 0 && i + 1 < argc) {
+      opts.button_prompts = std::clamp(std::atoi(argv[++i]), 0, 4);
     } else if (std::strcmp(argv[i], "--aspect") == 0 && i + 1 < argc) {
       opts.aspect_ratio = std::clamp(std::atoi(argv[++i]), 0, 2);
     } else if (std::strcmp(argv[i], "--smoke-test") == 0) {
@@ -350,6 +354,9 @@ int main(int argc, char** argv) {
   }
   if (cli.aspect_ratio >= 0) {
     cfg.aspect_ratio = static_cast<mpt::config::AspectRatio>(cli.aspect_ratio);
+  }
+  if (cli.button_prompts >= 0) {
+    cfg.button_prompt_style = static_cast<mpt::config::ButtonPromptStyle>(cli.button_prompts);
   }
 
   mpt::diag::init_logging(
@@ -1092,7 +1099,13 @@ int main(int argc, char** argv) {
   texture_packs.set_enabled(cfg.texture_packs);
   bool texture_packs_on = cfg.texture_packs;
   std::unordered_set<std::string> dumped_textures; // GX thread only
-  if (!texture_packs.empty() || !cli.dump_textures_dir.empty()) {
+  // Controller-matched button prompts: the games' Wii button icons drawn as the mapped button.
+  mpt::texpack::ButtonPrompts button_prompts;
+  if (!button_prompts.init(mpt::platform::get_system_bold_font())) {
+    MPT_LOG_WARN(mpt::diag::LogCategory::Core, "Button prompts: no system font found; the games keep their Wii icons");
+  }
+  button_prompts.set_enabled(false); // switched on by the input loop when a controller is in use
+  if (!texture_packs.empty() || !cli.dump_textures_dir.empty() || button_prompts.ready()) {
     if (!cli.dump_textures_dir.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(cli.dump_textures_dir, ec);
@@ -1110,6 +1123,15 @@ int main(int argc, char** argv) {
                                    static_cast<std::uint32_t>(src.palette_bytes / 2u), src.palette_format, rgba);
         mpt::texpack::write_png_rgba(cli.dump_textures_dir / (name.full() + ".png"), src.width, src.height,
                                      rgba.data());
+      }
+      if (auto icon = button_prompts.find(name)) {
+        out.width = icon->width;
+        out.height = icon->height;
+        out.levels = icon->levels;
+        out.pixel_format = static_cast<std::uint8_t>(icon->format);
+        out.id = icon->id;
+        out.pixels = std::shared_ptr<const std::vector<std::uint8_t>>(icon, &icon->rgba);
+        return mpt::gx::GxReplaceResult::Ready;
       }
       if (!texture_packs.enabled()) {
         return mpt::gx::GxReplaceResult::None;
@@ -1423,6 +1445,31 @@ int main(int argc, char** argv) {
       auto& prime = mpt::rt::PrimeControls::instance();
       const bool prime_layout = cfg.dual_stick_controls && (game_module == "mp1" || game_module == "mp2");
       prime.set_settings({prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y});
+      {
+        // Icons follow the controller in use and the layout the buttons are on right now.
+        const bool use_pad = input.has_active_controller() &&
+                             (input.last_input_was_gamepad() || cfg.button_prompt_style != mpt::config::ButtonPromptStyle::Auto);
+        const bool icons_on = cfg.button_prompt_style != mpt::config::ButtonPromptStyle::Wii &&
+                              (use_pad || cfg.button_prompt_style != mpt::config::ButtonPromptStyle::Auto);
+        const auto fam = mpt::input::resolve_prompt_family(
+            cfg.button_prompt_style,
+            input.has_active_controller() ? input.active_controller().family : mpt::input::ControllerFamily::Generic);
+        const auto pfam = fam == mpt::input::ControllerFamily::PlayStation ? mpt::texpack::PromptFamily::PlayStation
+                          : fam == mpt::input::ControllerFamily::Nintendo  ? mpt::texpack::PromptFamily::Nintendo
+                                                                           : mpt::texpack::PromptFamily::Xbox;
+        const auto pmap = prime_layout ? mpt::texpack::prime_prompt_map(prime.menu_active())
+                                       : mpt::texpack::standard_prompt_map();
+        static bool icons_were_on = false;
+        bool changed = button_prompts.set_mapping(pfam, pmap);
+        if (icons_on != icons_were_on) {
+          icons_were_on = icons_on;
+          button_prompts.set_enabled(icons_on);
+          changed = true;
+        }
+        if (changed && button_prompts.ready()) {
+          gx_fifo.request_replacement_refresh();
+        }
+      }
       // SDL stick Y grows downward; WpadHle expects positive = up.
       if (prime_layout) {
         const auto ctl = wpad_input.update_from_gamepad_prime(
@@ -1672,6 +1719,9 @@ int main(int argc, char** argv) {
   }
   if (cli.aspect_ratio >= 0) {
     cfg.aspect_ratio = saved_cfg.aspect_ratio;
+  }
+  if (cli.button_prompts >= 0) {
+    cfg.button_prompt_style = saved_cfg.button_prompt_style;
   }
   mpt::config::save_config(config_path, cfg);
 
