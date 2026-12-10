@@ -5,6 +5,7 @@
 #include "mpt/disc/rso_image.hpp"
 #include "mpt/disc/static_module.hpp"
 #include "mpt/gx/gx_fifo.hpp"
+#include "mpt/gx/gx_smooth_motion.hpp"
 #include "mpt/gx/gx_soft_raster.hpp"
 #include "mpt/gx/gx_texture.hpp"
 #include "mpt/memory/endian.hpp"
@@ -3410,4 +3411,128 @@ MPT_TEST(recomp_branch_into_another_function_body_becomes_entry) {
   MPT_CHECK(analysis.find_function(0x80003114u) != nullptr);
   MPT_CHECK(analysis.find_function(0x80003118u) != nullptr);
   MPT_CHECK(analysis.find_function(0x80003120u) != nullptr);
+}
+
+namespace {
+// A frame's Xf records for Smooth Motion tests: the pass-through state, then one-slot matrix
+// tables (a position matrix: rotation about z by `deg`, translated by t).
+std::uint32_t smooth_table(std::vector<std::uint32_t>& xf, float deg, float tx, float ty, float tz,
+                           std::uint32_t nslots = 1u) {
+  if (xf.empty()) {
+    xf.assign(mpt::gx::gx_xf::kStateWords, 0u);
+    xf[0] = 1u;
+  }
+  const std::uint32_t at = static_cast<std::uint32_t>(xf.size());
+  xf.resize(at + mpt::gx::gx_xf::kTableHeader + nslots * mpt::gx::gx_xf::kSlotWords, 0u);
+  xf[at + 1u] = nslots;
+  xf[at + 2u] = 1u;
+  const float r = deg * 3.14159265f / 180.0f;
+  const float m[12] = {std::cos(r), -std::sin(r), 0.0f, tx, std::sin(r), std::cos(r), 0.0f, ty, 0.0f, 0.0f, 1.0f, tz};
+  std::memcpy(&xf[at + mpt::gx::gx_xf::kTableHeader], m, sizeof(m));
+  return at;
+}
+
+std::array<float, 16> smooth_perspective(float scale) {
+  std::array<float, 16> m{};
+  m[0] = scale;
+  m[5] = scale;
+  m[10] = 1.0f;
+  m[11] = -1.0f;
+  return m;
+}
+} // namespace
+
+MPT_TEST(smooth_motion_pairs_draws_by_key_and_occurrence) {
+  namespace sm = mpt::gx::smooth;
+  std::vector<std::uint32_t> pxf, cxf;
+  const auto proj = smooth_perspective(1.5f);
+  // Previous frame: two copies of model A, then model B. Current: B first, then the copies.
+  std::vector<sm::DrawRef> prev = {{0xA, smooth_table(pxf, 0.0f, 0.0f, 0.0f, -50.0f), proj},
+                                   {0xA, smooth_table(pxf, 0.0f, 10.0f, 0.0f, -50.0f), proj},
+                                   {0xB, smooth_table(pxf, 5.0f, 0.0f, 3.0f, -80.0f), proj}};
+  std::vector<sm::DrawRef> cur = {{0xB, smooth_table(cxf, 8.0f, 0.0f, 3.5f, -80.0f), proj},
+                                  {0xA, smooth_table(cxf, 0.0f, 0.5f, 0.0f, -50.0f), proj},
+                                  {0xA, smooth_table(cxf, 0.0f, 10.5f, 0.0f, -50.0f), proj},
+                                  {0xC, smooth_table(cxf, 0.0f, 0.0f, 0.0f, -10.0f), proj}, // new this frame
+                                  {0u, smooth_table(cxf, 0.0f, 0.0f, 0.0f, -10.0f), proj}}; // never matched
+  const auto m = sm::match_frames(prev, pxf, cur, cxf);
+  MPT_CHECK_EQ(m.prev_table[0], prev[2].table);
+  MPT_CHECK_EQ(m.prev_table[1], prev[0].table);
+  MPT_CHECK_EQ(m.prev_table[2], prev[1].table);
+  MPT_CHECK_EQ(m.prev_table[3], 0u);
+  MPT_CHECK_EQ(m.prev_table[4], 0u);
+  MPT_CHECK_EQ(m.prev_index[0], 2);
+  MPT_CHECK_EQ(m.matched, 3u);
+  MPT_CHECK_EQ(m.rejected, 0u);
+  MPT_CHECK(!m.cut);
+}
+
+MPT_TEST(smooth_motion_rejects_implausible_pairs_and_camera_cuts) {
+  namespace sm = mpt::gx::smooth;
+  const auto proj = smooth_perspective(1.5f);
+  {
+    // A copy turned 90 degrees in one frame (copies get the tight limit) and a slot layout change.
+    std::vector<std::uint32_t> pxf, cxf;
+    std::vector<sm::DrawRef> prev = {{0xA, smooth_table(pxf, 0.0f, 0.0f, 0.0f, -50.0f), proj},
+                                     {0xA, smooth_table(pxf, 0.0f, 9.0f, 0.0f, -50.0f), proj},
+                                     {0xB, smooth_table(pxf, 0.0f, 0.0f, 0.0f, -50.0f), proj}};
+    std::vector<sm::DrawRef> cur = {{0xA, smooth_table(cxf, 90.0f, 0.0f, 0.0f, -50.0f), proj},
+                                    {0xA, smooth_table(cxf, 0.0f, 9.0f, 0.0f, -50.0f), proj},
+                                    {0xB, smooth_table(cxf, 0.0f, 0.0f, 0.0f, -50.0f, 2u), proj}};
+    const auto m = sm::match_frames(prev, pxf, cur, cxf);
+    MPT_CHECK_EQ(m.prev_table[0], 0u);
+    MPT_CHECK_EQ(m.prev_table[1], prev[1].table);
+    MPT_CHECK_EQ(m.prev_table[2], 0u);
+    MPT_CHECK_EQ(m.rejected, 1u);
+  }
+  {
+    // A draw of its own may turn far (a bone in a swing), but not jump across the level.
+    std::vector<std::uint32_t> pxf, cxf;
+    std::vector<sm::DrawRef> prev = {{0xA, smooth_table(pxf, 0.0f, 0.0f, 0.0f, -50.0f), proj},
+                                     {0xB, smooth_table(pxf, 0.0f, 0.0f, 0.0f, -50.0f), proj}};
+    std::vector<sm::DrawRef> cur = {{0xA, smooth_table(cxf, 90.0f, 0.0f, 0.0f, -50.0f), proj},
+                                    {0xB, smooth_table(cxf, 0.0f, 500.0f, 0.0f, -50.0f), proj}};
+    const auto m = sm::match_frames(prev, pxf, cur, cxf);
+    MPT_CHECK_EQ(m.prev_table[0], prev[0].table);
+    MPT_CHECK_EQ(m.prev_table[1], 0u);
+  }
+  {
+    // Every draw moved far: a camera cut, nothing blended.
+    std::vector<std::uint32_t> pxf, cxf;
+    std::vector<sm::DrawRef> prev, cur;
+    for (std::uint64_t k = 1; k <= 12u; ++k) {
+      prev.push_back({k, smooth_table(pxf, 0.0f, 0.0f, 0.0f, -50.0f), proj});
+      cur.push_back({k, smooth_table(cxf, 0.0f, k < 10u ? 400.0f : 0.0f, 0.0f, -50.0f), proj});
+    }
+    const auto m = sm::match_frames(prev, pxf, cur, cxf);
+    MPT_CHECK(m.cut);
+    MPT_CHECK_EQ(m.prev_table[11], 0u);
+  }
+}
+
+MPT_TEST(smooth_motion_projection_weight_and_key) {
+  namespace sm = mpt::gx::smooth;
+  auto ortho = smooth_perspective(1.5f);
+  ortho[11] = 0.0f;
+  MPT_CHECK(sm::plausible_projection(smooth_perspective(1.5f), smooth_perspective(1.65f))); // a zoom
+  MPT_CHECK(!sm::plausible_projection(smooth_perspective(1.5f), smooth_perspective(3.0f)));
+  MPT_CHECK(!sm::plausible_projection(smooth_perspective(1.5f), ortho));
+  // 144 Hz display, 60 Hz game: 0.42 and 0.83 of the way, then the frame itself.
+  MPT_CHECK_NEAR(sm::blend_weight(0.0, 6'944'444.0, 16'666'667.0), 0.4167f, 1e-3f);
+  MPT_CHECK_NEAR(sm::blend_weight(6'944'444.0, 6'944'444.0, 16'666'667.0), 0.8333f, 1e-3f);
+  MPT_CHECK_EQ(sm::blend_weight(13'888'888.0, 6'944'444.0, 16'666'667.0), 1.0f);
+  MPT_CHECK_EQ(sm::blend_weight(0.0, 16'666'667.0, 16'666'667.0), 1.0f); // 60 Hz display: no blending
+  MPT_CHECK_EQ(sm::blend_weight(0.0, 6'944'444.0, 0.0), 1.0f);
+  std::vector<mpt::gx::GxRawVertex> v(20);
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    v[i].pos = {static_cast<float>(i), 1.0f, 2.0f};
+  }
+  const std::uint32_t table[4] = {1u, 1u, 1u, 0u};
+  const std::uint64_t k = sm::draw_key(0x98u, v.data(), 20u, table);
+  MPT_CHECK(k != 0u);
+  MPT_CHECK_EQ(sm::draw_key(0x98u, v.data(), 20u, table), k);
+  MPT_CHECK(sm::draw_key(0x98u, v.data(), 19u, table) != k);
+  MPT_CHECK(sm::draw_key(0x90u, v.data(), 20u, table) != k);
+  v[19].pos[0] = 99.0f;
+  MPT_CHECK(sm::draw_key(0x98u, v.data(), 20u, table) != k);
 }

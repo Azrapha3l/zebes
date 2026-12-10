@@ -47,6 +47,8 @@ struct AppConfig {
   int window_height = 720;
   bool vsync = true;
   FrameRateLimit frame_rate_limit = FrameRateLimit::Fps60;
+  // In-between frames on displays faster than 60 Hz (gx_smooth_motion.hpp).
+  bool smooth_motion = false;
   bool vulkan_validation = false;
   AspectRatio aspect_ratio = AspectRatio::Widescreen;
   int internal_resolution = 2; // EFB scale: 1 = native Wii (640x528), up to 8

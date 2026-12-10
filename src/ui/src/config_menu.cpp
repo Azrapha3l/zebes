@@ -541,6 +541,14 @@ void ConfigMenu::draw_tab_video(mpt::config::AppConfig& cfg, mpt::vk::VkContext&
     cfg.frame_rate_limit = static_cast<mpt::config::FrameRateLimit>(fr);
   }
 
+  bool smooth = cfg.smooth_motion;
+  if (opt_toggle("Smooth Motion", &smooth, false,
+                 "Draws in-between frames on displays faster than 60 Hz (120, 144 Hz and up): each one is the newest "
+                 "game frame with its models and camera blended from the frame before. The games still run at 60; "
+                 "this adds about one game frame of delay and more GPU work. No effect on a 60 Hz display.")) {
+    cfg.smooth_motion = smooth;
+  }
+
   static constexpr std::array<const char*, 3> kAspects = {"16:9 Widescreen", "4:3 Original", "Stretch to Window"};
   int ar = static_cast<int>(cfg.aspect_ratio);
   if (opt_choice("Aspect Ratio", &ar, kAspects.data(), 3, 0,

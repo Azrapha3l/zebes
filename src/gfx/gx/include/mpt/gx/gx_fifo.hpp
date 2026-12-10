@@ -123,7 +123,8 @@ namespace gx_xf {
 inline constexpr std::uint32_t kStateWords = 256;
 inline constexpr std::uint32_t kStatePostMtx = 32;
 inline constexpr std::uint32_t kStateLights = 128;
-// Matrix table (per draw): word 0 flags (bit 0 normal, 1 color 0, 2 color 1 present), then
+// Matrix table (per draw): word 0 flags (bit 0 normal, 1 color 0, 2 color 1 present), word 1 slot
+// count, word 2 position slots (bit per slot, first 32; the rest are texture matrices), then
 // kSlotWords per slot: 12 words of matrix rows (position matrix, or a texgen's 2 or 3 rows; zero
 // when out of range), 9 words of normal matrix (position slots).
 inline constexpr std::uint32_t kTableHeader = 4;

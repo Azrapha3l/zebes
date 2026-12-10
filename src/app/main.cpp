@@ -75,6 +75,8 @@ struct CliOptions {
   int texture_packs = -1;      // --texture-packs 0|1: HD texture packs off/on (this run only)
   bool cpu_transform = false;  // --cpu-transform: GX vertex transform on the CPU (comparisons)
   bool mute = false;           // --mute: no sound output (--dump-audio still records)
+  bool smooth_motion = false;  // --smooth-motion: Smooth Motion on whatever the config says
+  bool smooth_capture = false; // --smooth-capture: screenshots of in-between frames only
   std::uint64_t wpad_pulse_until = 0; // --wpad-pulse-until <guest frame>: stop --wpad-pulse there
   int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
   std::uint64_t hidden_run = 0; // --hidden-run <n>: normal interactive loop in a hidden window, exits after n frames
@@ -156,6 +158,11 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.cpu_transform = true;
     } else if (std::strcmp(argv[i], "--mute") == 0) {
       opts.mute = true;
+    } else if (std::strcmp(argv[i], "--smooth-motion") == 0) {
+      opts.smooth_motion = true;
+    } else if (std::strcmp(argv[i], "--smooth-capture") == 0) {
+      opts.smooth_motion = true;
+      opts.smooth_capture = true;
     } else if (std::strcmp(argv[i], "--wpad-pulse-until") == 0 && i + 1 < argc) {
       opts.wpad_pulse_until = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--hidden-run") == 0 && i + 1 < argc) {
@@ -1239,6 +1246,13 @@ int main(int argc, char** argv) {
                    "Pacing: guest frame {} {:.1f} fps, max {:.1f} ms, >20 ms {}, >40 ms {}, dropped {}, gx waits {}", snap_frame,
                    300.0 * 1e9 / static_cast<double>(t - win_start), static_cast<double>(max_ns) / 1e6, slow,
                    very_slow, gx_renderer.dropped_frames(), gx_feeder.retrace_waits());
+      if (gx_renderer.smooth_motion()) {
+        MPT_LOG_INFO(mpt::diag::LogCategory::Core,
+                     "Smooth Motion: {} in-between frames, {} frames replaced before shown, {} cuts; host {:.2f} ms, "
+                     "guest {:.2f} ms",
+                     gx_renderer.interpolated_frames(), gx_renderer.smooth_replaced(), gx_renderer.interpolation_cuts(),
+                     gx_renderer.host_period_ms(), gx_renderer.guest_period_ms());
+      }
       // Each AI DMA plays one buffer the AX microcode wrote; fewer AX frames than DMAs in a
       // window means stale buffers were replayed (heard as stutter or a repeating fragment).
       static std::uint64_t last_ai = 0;
@@ -1691,7 +1705,15 @@ int main(int argc, char** argv) {
     // Present once per new guest frame, once the converter thread has built it (even pacing on
     // variable-refresh displays, no duplicate redraws). Time out so the UI keeps running while the
     // guest is idle; smoke tests keep a fixed host-frame count.
-    if (run_guest && !cli.smoke_test && !menu.is_open()) {
+    gx_renderer.set_smooth_motion(cfg.smooth_motion || cli.smooth_motion);
+    gx_renderer.set_capture_interpolated(cli.smooth_capture);
+    if (gx_renderer.smooth_motion()) {
+      const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+      if (mode != nullptr && mode->refresh_rate > 1.0f) {
+        gx_renderer.set_display_period_ns(1e9 / static_cast<double>(mode->refresh_rate));
+      }
+    }
+    if (run_guest && !cli.smoke_test && !menu.is_open() && !gx_renderer.smooth_pending()) {
       const std::uint64_t deadline = mpt::platform::now_ns() + 50'000'000u;
       while (gx_renderer.ready_frames() == 0u && !guest_finished.load(std::memory_order_acquire) &&
              mpt::platform::now_ns() < deadline) {
@@ -1795,15 +1817,17 @@ int main(int argc, char** argv) {
       if (rendered_frames >= cli.smoke_frames) {
         running = false;
       }
-    } else if (cfg.frame_rate_limit != mpt::config::FrameRateLimit::Uncapped && !cfg.vsync &&
-               !(run_guest && !menu.is_open())) {
+    } else if (!cfg.vsync && ((cfg.frame_rate_limit != mpt::config::FrameRateLimit::Uncapped &&
+                                !(run_guest && !menu.is_open())) ||
+                               gx_renderer.smooth_pending())) {
+      // (Smooth Motion's in-between frames are paced like the menus, at the display's refresh rate.)
       // Frame cap for the shell and menus (60, or the display's refresh rate), on a fixed
       // start-to-start schedule. While the game runs the loop already presents once per guest
       // frame, paced by the guest's own video interrupt (60 a second); capping on top of that (it
       // used to sleep a whole 16.7 ms after each rendered frame) made every frame cost its render
       // time plus 16.7 ms (~40 fps at 4x internal resolution).
       std::uint64_t period = 16'666'667ULL;
-      if (cfg.frame_rate_limit == mpt::config::FrameRateLimit::MonitorRefresh) {
+      if (cfg.frame_rate_limit == mpt::config::FrameRateLimit::MonitorRefresh || gx_renderer.smooth_pending()) {
         const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
         if (mode != nullptr && mode->refresh_rate > 1.0f) {
           period = static_cast<std::uint64_t>(1e9 / static_cast<double>(mode->refresh_rate));
@@ -1828,9 +1852,11 @@ int main(int argc, char** argv) {
     }
   }
   const std::uint32_t val_errors = vk.validation_error_count();
-  MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "GxVulkan: RenderedFrames={} Draws={} TexturesUploaded={} EfbCopies={}",
-               gx_renderer.rendered_frames(), gx_renderer.rendered_draws(), gx_renderer.textures_uploaded(),
-               gx_renderer.efb_copies());
+  MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan,
+               "GxVulkan: RenderedFrames={} InterpolatedFrames={} InterpolationCuts={} Draws={} TexturesUploaded={} "
+               "EfbCopies={}",
+               gx_renderer.rendered_frames(), gx_renderer.interpolated_frames(), gx_renderer.interpolation_cuts(),
+               gx_renderer.rendered_draws(), gx_renderer.textures_uploaded(), gx_renderer.efb_copies());
   vk.shutdown_imgui_vulkan();
   menu.shutdown();
   gx_renderer.shutdown(vk);

@@ -35,4 +35,5 @@
 | `ethannicholas/prime-recomp` | `aee55ab` | MIT | Reuse allowed. Metroid Prime (GameCube) recompilation reference |
 | `ethannicholas/gcn-recomp` | `9e93f1b` | MIT | Reuse allowed. GameCube recompiler/GX renderer reference (cross-checked: GX clipping with clip distances) |
 | `frozencactus/echoes` | `d385ffc` | CC0-1.0 | Reuse allowed. Metroid Prime 2 decompilation reference (material colour channel handling read to explain black unlit geometry; no code copied) |
+| `chrissotraidis/RecompCore` (BlueWake) | `c54b044` | GPL-3.0-compatible (Dolphin-derived, SPDX per file) | Reuse allowed (GPL-3.0-or-later project); Smooth Motion: the in-between-frame approach (redraw the newest frame with each draw's transform blended toward its counterpart in the frame before, matched by vertex stream and occurrence, camera-cut detection) and the bounds of `plausible_matrix` / `plausible_projection` from `GXRuntime/graphics/aurora/lib/gfx/frame_interp.cpp`, adapted in `src/gfx/gx/src/gx_smooth_motion.cpp` |
 | `BlackLineInteractive/NWiiRecomp` | `595f176` | Modified MIT (Non-Commercial) | **Study-only** (zero code copied) |

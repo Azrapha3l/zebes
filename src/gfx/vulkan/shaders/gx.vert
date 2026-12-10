@@ -28,6 +28,8 @@ layout(push_constant) uniform Push {
   vec4 clip_z; // projection row giving GX clip z
   uint xf_state;  // word offset of the draw's state record in xf
   uint mtx_table; // word offset of the draw's matrix table in xf
+  uint prev_table; // Smooth Motion: the draw's matrix table in the previous frame (0 = none)
+  float blend;     // and the weight toward this frame
 } pc;
 
 layout(std430, set = 0, binding = 1) readonly buffer Xf {
@@ -52,6 +54,13 @@ float F(uint i) {
 vec4 unpack_color(uint c) {
   return vec4(float((c >> 24) & 0xFFu), float((c >> 16) & 0xFFu), float((c >> 8) & 0xFFu), float(c & 0xFFu)) /
          255.0;
+}
+
+// Smooth Motion: a matrix word blended with the same word of the draw's table in the previous frame
+// (an in-between frame; gx_smooth_motion.hpp).
+float FB(uint i) {
+  float c = F(i);
+  return pc.prev_table == 0u ? c : mix(F(i - pc.mtx_table + pc.prev_table), c, pc.blend);
 }
 
 uint slot_base(uint slot) {
@@ -169,14 +178,32 @@ void main() {
     bool have_c0 = (tflags & 2u) != 0u;
     bool have_c1 = (tflags & 4u) != 0u;
     uint M = slot_base(in_slots.x & 0xFFu);
+    vec4 pm[3];
     for (uint r = 0u; r < 3u; ++r) {
-      vpos[r] = F(M + r * 4u) * in_pos.x + F(M + r * 4u + 1u) * in_pos.y + F(M + r * 4u + 2u) * in_pos.z +
-                F(M + r * 4u + 3u);
+      pm[r] = vec4(FB(M + r * 4u), FB(M + r * 4u + 1u), FB(M + r * 4u + 2u), FB(M + r * 4u + 3u));
+    }
+    if (pc.prev_table != 0u) {
+      // A blended rotation is shorter than either end: give each axis its blended length back.
+      uint P = M - pc.mtx_table + pc.prev_table;
+      for (uint c = 0u; c < 3u; ++c) {
+        float lc = length(vec3(F(M + c), F(M + 4u + c), F(M + 8u + c)));
+        float lp = length(vec3(F(P + c), F(P + 4u + c), F(P + 8u + c)));
+        float lb = length(vec3(pm[0][c], pm[1][c], pm[2][c]));
+        if (lb > 1e-20) {
+          float k = mix(lp, lc, pc.blend) / lb;
+          pm[0][c] *= k;
+          pm[1][c] *= k;
+          pm[2][c] *= k;
+        }
+      }
+    }
+    for (uint r = 0u; r < 3u; ++r) {
+      vpos[r] = dot(pm[r], vec4(in_pos, 1.0));
     }
     vec3 n = vec3(0.0);
     if (have_n) {
       for (uint r = 0u; r < 3u; ++r) {
-        n[r] = F(M + 12u + r * 3u) * in_nrm.x + F(M + 13u + r * 3u) * in_nrm.y + F(M + 14u + r * 3u) * in_nrm.z;
+        n[r] = FB(M + 12u + r * 3u) * in_nrm.x + FB(M + 13u + r * 3u) * in_nrm.y + FB(M + 14u + r * 3u) * in_nrm.z;
       }
       float len = sqrt(dot(n, n));
       if (len > 1e-20) {
@@ -241,9 +268,16 @@ void main() {
           any_nz = any_nz || F(B + k) != 0.0;
         }
         if (any_nz) {
+          // A scrolling texture whose offset wrapped (0.98 to 0.02) keeps this frame's matrix:
+          // blending would run it back across the whole texture.
+          bool wrapped = pc.prev_table == 0u;
+          for (uint r = 0u; !wrapped && r < rows; ++r) {
+            wrapped = abs(F(B + r * 4u + 3u) - F(B - pc.mtx_table + pc.prev_table + r * 4u + 3u)) > 0.5;
+          }
           for (uint r = 0u; r < rows; ++r) {
-            o[r] = F(B + r * 4u) * inp.x + F(B + r * 4u + 1u) * inp.y + F(B + r * 4u + 2u) * inp.z +
-                   F(B + r * 4u + 3u) * inp.w;
+            vec4 m = wrapped ? vec4(F(B + r * 4u), F(B + r * 4u + 1u), F(B + r * 4u + 2u), F(B + r * 4u + 3u))
+                             : vec4(FB(B + r * 4u), FB(B + r * 4u + 1u), FB(B + r * 4u + 2u), FB(B + r * 4u + 3u));
+            o[r] = dot(m, inp);
           }
         }
         if (dual_tex) {

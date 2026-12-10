@@ -52,6 +52,8 @@ struct GxPush {
   float clip_z[4]; // GX clip z row (gx.vert clip distances)
   std::uint32_t xf_state;  // gx.vert transform records (word offsets in the Xf buffer)
   std::uint32_t mtx_table;
+  std::uint32_t prev_table = 0; // Smooth Motion: the draw's matrix table in the previous frame (0 = none)
+  float blend = 1.0f;           // and the weight toward the current one
 };
 static_assert(sizeof(GxPush) <= 128u, "push constants must fit the guaranteed 128 bytes");
 struct BlitPush {
@@ -887,7 +889,7 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
   const std::size_t vertex_total = gpu_xf ? snap.raw_vertices.size() : snap.vertices.size();
   const bool have_tc = gpu_xf || snap.texcoords.size() == snap.vertices.size();
   if (gpu_xf) {
-    frame->xf_data = snap.xf_data;
+    frame->xf_data = std::make_shared<const std::vector<std::uint32_t>>(snap.xf_data);
   }
   auto push_vertex = [&](std::uint32_t i) {
     GpuVertex g{};
@@ -994,11 +996,18 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     Draw d;
     d.first = out_first;
     d.count = out_count;
+    d.mvp = batch.mvp;
     if (gpu_xf) {
       d.xf_state = batch.xf_state;
       d.mtx_table = batch.mtx_table;
+      mpt::gx::smooth::DrawRef ref;
+      if ((snap.xf_data[batch.xf_state] & 1u) == 0u && batch.mtx_table + mpt::gx::gx_xf::kTableHeader <= snap.xf_data.size()) {
+        ref.key = mpt::gx::smooth::draw_key(batch.primitive, &snap.raw_vertices[base], cnt, &snap.xf_data[batch.mtx_table]);
+      }
+      ref.table = batch.mtx_table;
+      ref.mvp = batch.mvp;
+      frame->refs.push_back(ref);
     }
-    d.mvp = batch.mvp;
     d.z_enable = batch.z_enable;
     d.z_func = batch.z_func;
     d.z_update = batch.z_update;
@@ -1073,6 +1082,32 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
       frame->set_first_draw.push_back(static_cast<std::uint32_t>(di));
     }
     d.set_index = it->second;
+  }
+
+  // Smooth Motion: pair the draws with the last frame built.
+  if (gpu_xf && m_last_built && m_last_built->xf_data && frame->refs.size() == frame->draws.size()) {
+    const Frame& prev = *m_last_built;
+    const auto match = mpt::gx::smooth::match_frames(prev.refs, *prev.xf_data, frame->refs, *frame->xf_data);
+    std::uint32_t paired = 0;
+    for (std::size_t di = 0; di < frame->draws.size(); ++di) {
+      if (match.prev_table[di] != 0u) {
+        frame->draws[di].prev_table = match.prev_table[di];
+        frame->draws[di].prev_mvp = prev.refs[static_cast<std::size_t>(match.prev_index[di])].mvp;
+        ++paired;
+      }
+    }
+    if (match.cut) {
+      m_interp_cuts.fetch_add(1, std::memory_order_relaxed);
+    }
+    frame->interp = paired != 0u;
+    if (frame->interp) {
+      frame->prev_xf = prev.xf_data;
+    }
+  }
+  if (gpu_xf && frame->refs.size() == frame->draws.size()) {
+    m_last_built = frame;
+  } else {
+    m_last_built.reset();
   }
   return frame;
 }
@@ -1262,7 +1297,23 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     return false;
   });
 
+  const std::uint64_t now = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+  // Presentations come once per display refresh (the render loop waits for vsync or paces itself
+  // to it while in-between frames are due), or slower when rendering cannot keep up: then the
+  // steps grow so the newest frame is still shown as it is before the next one arrives. (Outside
+  // in-between frames the loop's interval follows the guest and says nothing about the display.)
+  const double display_ns = m_display_period_ns.load(std::memory_order_relaxed);
+  if (m_last_prepare_smooth && m_last_prepare_ns != 0u) {
+    const double d = static_cast<double>(now - m_last_prepare_ns);
+    if (d > 0.0 && d < 50e6) {
+      m_loop_period_ns = m_loop_period_ns <= 0.0 ? d : m_loop_period_ns + (d - m_loop_period_ns) * 0.2;
+    }
+  }
+  m_last_prepare_ns = now;
+  m_host_period_ns = std::max(display_ns, m_loop_period_ns);
   std::shared_ptr<Frame> frame;
+  bool more_ready = false;
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     frame = std::move(m_pending);
@@ -1270,8 +1321,45 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
       frame = std::move(m_ready_frames.front());
       m_ready_frames.pop_front();
     }
+    more_ready = !m_ready_frames.empty();
   }
   m_taken_cv.notify_all();
+  // Smooth Motion: a new frame is first drawn blended from its previous one, at a weight that
+  // follows the time since it arrived, until it is due as it is (or the next one arrives).
+  float blend = 1.0f;
+  if (frame) {
+    if (m_last_take_ns != 0u) {
+      const double d = static_cast<double>(now - m_last_take_ns);
+      if (d > 4e6 && d < 50e6) {
+        m_guest_period_ns += (d - m_guest_period_ns) * 0.1;
+      }
+    }
+    m_last_take_ns = now;
+    m_host_period_ms.store(static_cast<float>(m_host_period_ns / 1e6), std::memory_order_relaxed);
+    m_guest_period_ms.store(static_cast<float>(m_guest_period_ns / 1e6), std::memory_order_relaxed);
+    if (m_smooth_cur) {
+      m_smooth_replaced.fetch_add(1, std::memory_order_relaxed);
+    }
+    m_smooth_cur.reset();
+    if (m_smooth.load(std::memory_order_relaxed) && frame->interp && frame->prev_xf && !more_ready && m_efb_ready) {
+      blend = mpt::gx::smooth::blend_weight(0.0, m_host_period_ns, m_guest_period_ns);
+      if (blend < 1.0f) {
+        m_smooth_cur = frame;
+        m_smooth_arrival_ns = now;
+      }
+    }
+  } else if (m_smooth_cur) {
+    if (!m_smooth.load(std::memory_order_relaxed) || more_ready) {
+      blend = 1.0f;
+    } else {
+      blend = mpt::gx::smooth::blend_weight(static_cast<double>(now - m_smooth_arrival_ns), m_host_period_ns,
+                                            m_guest_period_ns);
+    }
+    frame = m_smooth_cur;
+    if (blend >= 1.0f) {
+      m_smooth_cur.reset();
+    }
+  }
   const bool first_use = !m_efb_ready;
   if (first_use) {
     // The white fallback texture and the initial EFB state.
@@ -1303,7 +1391,14 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     }
     return;
   }
-  Slot& slot = m_slots[slot_index];
+  m_last_prepare_smooth = m_smooth_cur != nullptr;
+  draw_frame(cmd, m_slots[slot_index], *frame, blend, first_use);
+}
+
+void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& frame_ref, float blend,
+                                  bool first_use) {
+  const Frame* frame = &frame_ref;
+  const bool interp = blend < 1.0f && frame->prev_xf != nullptr;
 
   // 1. Upload textures not yet on the GPU (one staging buffer per slot).
   VkDeviceSize staging_bytes = 0;
@@ -1412,14 +1507,21 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   // 3. Vertex and TEV buffers.
   const VkDeviceSize vbytes = std::max<VkDeviceSize>(frame->vertices.size() * sizeof(GpuVertex), sizeof(GpuVertex));
   const VkDeviceSize tbytes = std::max<VkDeviceSize>(frame->tevs.size() * sizeof(GpuTev), sizeof(GpuTev));
-  const VkDeviceSize xbytes = std::max<VkDeviceSize>(frame->xf_data.size() * 4u, mpt::gx::gx_xf::kStateWords * 4u);
+  // An in-between frame appends the previous frame's records; its draws find their counterparts there.
+  const std::size_t xf_words = frame->xf_data ? frame->xf_data->size() : 0u;
+  const std::size_t prev_words = interp ? frame->prev_xf->size() : 0u;
+  const VkDeviceSize xbytes =
+      std::max<VkDeviceSize>((xf_words + prev_words) * 4u, mpt::gx::gx_xf::kStateWords * 4u);
   if (!ensure_buffer(slot.vertices, vbytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
       !ensure_buffer(slot.tevs, tbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
       !ensure_buffer(slot.xf, xbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
     return;
   }
-  if (!frame->xf_data.empty()) {
-    std::memcpy(slot.xf.mapped, frame->xf_data.data(), frame->xf_data.size() * 4u);
+  if (xf_words != 0u) {
+    std::memcpy(slot.xf.mapped, frame->xf_data->data(), xf_words * 4u);
+    if (prev_words != 0u) {
+      std::memcpy(static_cast<std::uint32_t*>(slot.xf.mapped) + xf_words, frame->prev_xf->data(), prev_words * 4u);
+    }
   } else {
     // CPU-transformed frame: every draw is pass-through (state 0).
     std::memset(slot.xf.mapped, 0, mpt::gx::gx_xf::kStateWords * 4u);
@@ -1567,6 +1669,13 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     vkCmdSetDepthCompareOp(cmd, static_cast<VkCompareOp>(d.z_func & 7u));
     GxPush push{};
     std::copy(d.mvp.begin(), d.mvp.end(), push.mvp);
+    if (interp && d.prev_table != 0u) {
+      for (std::size_t k = 0; k < 16u; ++k) {
+        push.mvp[k] = d.prev_mvp[k] + (d.mvp[k] - d.prev_mvp[k]) * blend;
+      }
+      push.prev_table = d.prev_table + static_cast<std::uint32_t>(xf_words);
+      push.blend = blend;
+    }
     push.tev = d.tev;
     push.flags = d.flags;
     std::copy(d.fog.begin(), d.fog.end(), push.fog);
@@ -1584,7 +1693,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   m_present_rect = {frame->xfb_rect[0] / 640.0f, frame->xfb_rect[1] / 528.0f,
                     (frame->xfb_rect[0] + frame->xfb_rect[2]) / 640.0f,
                     (frame->xfb_rect[1] + frame->xfb_rect[3]) / 528.0f};
-  if (m_capture_requested &&
+  if (m_capture_requested && interp == m_capture_interp &&
       ensure_buffer(m_readback, static_cast<VkDeviceSize>(m_efb_width) * m_efb_height * 4u,
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
     image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1609,7 +1718,11 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
                   kColorAccess, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
   }
   m_efb_ready = true;
-  ++m_rendered_frames;
+  if (interp) {
+    ++m_interp_frames;
+  } else {
+    ++m_rendered_frames;
+  }
 }
 
 bool GxVulkanRenderer::take_capture(std::vector<std::uint8_t>& rgb, std::uint32_t& width, std::uint32_t& height) {

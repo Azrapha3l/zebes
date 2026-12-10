@@ -108,6 +108,8 @@ bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::
         out_config.window_height = std::clamp(parse_int(val, out_config.window_height), 480, 4320);
       } else if (key == "vsync") {
         out_config.vsync = parse_bool(val, out_config.vsync);
+      } else if (key == "smooth_motion") {
+        out_config.smooth_motion = parse_bool(val, out_config.smooth_motion);
       } else if (key == "frame_rate_limit") {
         const int fr = std::clamp(parse_int(val, static_cast<int>(out_config.frame_rate_limit)), 0, 2);
         out_config.frame_rate_limit = static_cast<FrameRateLimit>(fr);
@@ -170,6 +172,7 @@ bool save_config(const std::filesystem::path& path, const AppConfig& config, std
   out << "window_height=" << config.window_height << "\n";
   out << "vsync=" << (config.vsync ? 1 : 0) << "\n";
   out << "frame_rate_limit=" << static_cast<int>(config.frame_rate_limit) << "\n";
+  out << "smooth_motion=" << (config.smooth_motion ? 1 : 0) << "\n";
   out << "vulkan_validation=" << (config.vulkan_validation ? 1 : 0) << "\n";
   out << "aspect_ratio=" << static_cast<int>(config.aspect_ratio) << "\n";
   out << "internal_resolution=" << config.internal_resolution << "\n";

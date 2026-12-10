@@ -2,6 +2,7 @@
 
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/gx/gx_fifo.hpp"
+#include "mpt/gx/gx_smooth_motion.hpp"
 
 #include <vulkan/vulkan.h>
 
@@ -78,6 +79,8 @@ public:
 
   // Copies the presented rectangle of the next rendered frame to host memory (--screenshot).
   void request_capture() noexcept { m_capture_requested = true; }
+  // Captures come from Smooth Motion's in-between frames instead (--smooth-capture, for checking them).
+  void set_capture_interpolated(bool on) noexcept { m_capture_interp = on; }
   // Once the GPU is idle: the captured image as RGB8 rows. False if nothing was captured.
   bool take_capture(std::vector<std::uint8_t>& rgb, std::uint32_t& width, std::uint32_t& height);
 
@@ -86,6 +89,27 @@ public:
   std::uint64_t rendered_draws() const noexcept { return m_rendered_draws; }
   std::uint64_t textures_uploaded() const noexcept { return m_textures_uploaded; }
   std::uint64_t efb_copies() const noexcept { return m_efb_copies_done; }
+
+  // Smooth Motion (gx_smooth_motion.hpp): between guest frames, the newest frame is drawn again
+  // with each draw's matrices blended toward the frame before, once per presentation. Any thread.
+  void set_smooth_motion(bool on) noexcept { m_smooth.store(on, std::memory_order_relaxed); }
+  bool smooth_motion() const noexcept { return m_smooth.load(std::memory_order_relaxed); }
+  // The display's refresh period (the time between presentations Smooth Motion plans for). Any thread.
+  void set_display_period_ns(double ns) noexcept {
+    if (ns > 1e6 && ns < 50e6) {
+      m_display_period_ns.store(ns, std::memory_order_relaxed);
+    }
+  }
+  // Render thread: the newest frame has not been drawn as it is yet (in-between frames still to
+  // come), so the next host frame should render even without a new guest frame.
+  bool smooth_pending() const noexcept { return m_smooth_cur != nullptr; }
+  std::uint64_t interpolated_frames() const noexcept { return m_interp_frames; }
+  // Any thread: frames replaced by a newer one before they were drawn as they are, and the render
+  // thread's estimates of the host and guest frame periods (Pacing log).
+  std::uint64_t smooth_replaced() const noexcept { return m_smooth_replaced.load(std::memory_order_relaxed); }
+  float host_period_ms() const noexcept { return m_host_period_ms.load(std::memory_order_relaxed); }
+  float guest_period_ms() const noexcept { return m_guest_period_ms.load(std::memory_order_relaxed); }
+  std::uint64_t interpolation_cuts() const noexcept { return m_interp_cuts.load(std::memory_order_relaxed); }
 
 private:
   // gx.vert's vertex: a GxRawVertex (untransformed, with the slots of its draw's matrix table), or
@@ -142,6 +166,10 @@ private:
     std::uint32_t set_index = 0; // Frame::set_first_draw entry with this draw's textures and wraps
     std::uint32_t xf_state = 0;  // GxDrawBatch::xf_state, mtx_table (GPU transform)
     std::uint32_t mtx_table = 0;
+    // Smooth Motion: the same draw's matrix table in the previous frame's Xf records (0 = none)
+    // and its projection there.
+    std::uint32_t prev_table = 0;
+    std::array<float, 16> prev_mvp{};
   };
   struct CopyPass {
     std::uint32_t draw_end = 0;
@@ -151,7 +179,13 @@ private:
     std::vector<GpuVertex> vertices;
     std::vector<Draw> draws;
     std::vector<GpuTev> tevs;
-    std::vector<std::uint32_t> xf_data; // GxFrameSnapshot::xf_data (gx.vert's Xf buffer)
+    // GxFrameSnapshot::xf_data (gx.vert's Xf buffer); shared with the next frame's prev_xf.
+    std::shared_ptr<const std::vector<std::uint32_t>> xf_data;
+    // Smooth Motion: the previous frame's Xf records and each draw's key and projection (for
+    // matching the next frame). `interp`: some draws are matched and the frame is no camera cut.
+    std::shared_ptr<const std::vector<std::uint32_t>> prev_xf;
+    std::vector<mpt::gx::smooth::DrawRef> refs;
+    bool interp = false;
     std::vector<TexRef> textures;
     std::vector<CopyPass> copies;
     // One entry per distinct (textures, wraps) tuple, the first draw that uses it: one texture
@@ -233,6 +267,7 @@ private:
   std::vector<std::pair<std::uint64_t, GpuImage>> m_graveyard;
   std::uint64_t m_frame_counter = 0;
   bool m_capture_requested = false;
+  bool m_capture_interp = false;
   bool m_capture_ready = false;
   std::uint64_t m_capture_frame = 0; // m_frame_counter when the readback was recorded
   GpuBuffer m_readback;
@@ -264,6 +299,26 @@ private:
   bool rescale_efb(std::uint32_t scale);
   std::condition_variable m_taken_cv; // signalled when prepare() takes the pending frame
   std::shared_ptr<Frame> build_frame(const mpt::gx::GxFrameSnapshot& snap) const;
+  // Converter thread: the last frame built, matched against the next one.
+  mutable std::shared_ptr<const Frame> m_last_built;
+  // Render thread: records and draws `frame` (prepare's steps 1-5); `blend` < 1 draws an
+  // in-between frame at that weight toward it from its previous frame.
+  void draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& frame, float blend, bool first_use);
+  std::atomic<bool> m_smooth{false};
+  std::shared_ptr<Frame> m_smooth_cur;  // newest frame, not yet drawn as it is
+  std::uint64_t m_smooth_arrival_ns = 0; // when prepare() took it
+  double m_guest_period_ns = 16'666'667.0;
+  double m_host_period_ns = 16'666'667.0;
+  std::atomic<double> m_display_period_ns{16'666'667.0};
+  double m_loop_period_ns = 0.0;     // render loop interval while in-between frames are due
+  std::uint64_t m_last_prepare_ns = 0;
+  bool m_last_prepare_smooth = false;
+  std::uint64_t m_last_take_ns = 0;
+  std::uint64_t m_interp_frames = 0;
+  mutable std::atomic<std::uint64_t> m_interp_cuts{0};
+  std::atomic<std::uint64_t> m_smooth_replaced{0};
+  std::atomic<float> m_host_period_ms{16.67f};
+  std::atomic<float> m_guest_period_ms{16.67f};
 
   std::uint64_t m_submitted_frames = 0;
   std::uint64_t m_rendered_frames = 0;

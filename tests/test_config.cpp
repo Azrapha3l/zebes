@@ -20,6 +20,7 @@ MPT_TEST(config_save_and_load_roundtrip) {
   saved.window_height = 1080;
   saved.vsync = false;
   saved.frame_rate_limit = mpt::config::FrameRateLimit::MonitorRefresh;
+  saved.smooth_motion = true;
   saved.vulkan_validation = true;
   saved.left_stick_deadzone = 0.22f;
   saved.right_stick_deadzone = 0.18f;
@@ -49,6 +50,7 @@ MPT_TEST(config_save_and_load_roundtrip) {
   MPT_CHECK_EQ(loaded.window_height, 1080);
   MPT_CHECK_EQ(loaded.vsync, false);
   MPT_CHECK_EQ(static_cast<int>(loaded.frame_rate_limit), 1);
+  MPT_CHECK_EQ(loaded.smooth_motion, true);
   MPT_CHECK_EQ(loaded.vulkan_validation, true);
   MPT_CHECK_NEAR(loaded.left_stick_deadzone, 0.22f, 1e-4f);
   MPT_CHECK_NEAR(loaded.right_stick_deadzone, 0.18f, 1e-4f);

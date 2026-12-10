@@ -587,10 +587,14 @@ void GxFifoProcessor::decode_draw(const VtxLayout& lay, const std::uint8_t* ptr,
   std::array<std::uint8_t, 192> slot_of;
   slot_of.fill(0xFFu);
   std::uint32_t nslots = 0;
+  std::uint32_t position_slots = 0;
   auto slot = [&](std::uint32_t key) -> std::uint32_t {
     std::uint8_t& sl = slot_of[key];
     if (sl == 0xFFu) {
       sl = static_cast<std::uint8_t>(nslots++);
+      if (key < 64u && sl < 32u) {
+        position_slots |= 1u << sl;
+      }
       const std::size_t at = m_xf_data.size();
       m_xf_data.resize(at + gx_xf::kSlotWords, 0u);
       std::uint32_t* w = &m_xf_data[at];
@@ -698,6 +702,8 @@ void GxFifoProcessor::decode_draw(const VtxLayout& lay, const std::uint8_t* ptr,
     }
     r.slots = uniform ? uniform_slots : make_slots(mtx, tex_mtx);
   }
+  m_xf_data[table + 1u] = nslots; // for Smooth Motion's matching (gx_vk_renderer.cpp)
+  m_xf_data[table + 2u] = position_slots;
   if (m_gpu_transform) {
     return;
   }
