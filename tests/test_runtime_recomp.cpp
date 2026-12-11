@@ -554,17 +554,17 @@ MPT_TEST(code_patch_lists_cover_each_prime_with_its_own_groups) {
   }
   MPT_CHECK_EQ(hooks, 1u);
   const auto mp3 = mpt::recomp::code_patches_for("mpt_mp3");
-  MPT_CHECK_EQ(mp3.size(), 32u);
+  MPT_CHECK_EQ(mp3.size(), 34u);
   hooks = 0;
   for (const auto& p : mp3) {
-    MPT_CHECK(p.group >= pg::kMp3Fps && p.group <= pg::kMp3LassoAnim && p.group < pg::kCount);
+    MPT_CHECK(p.group >= pg::kMp3Fps && p.group <= pg::kMp3Rotary && p.group < pg::kCount);
     if (p.kind == mpt::recomp::CodePatch::Kind::Hook) {
       ++hooks;
       MPT_CHECK(p.hook >= mpt::rt::patch_hook::kMp3ControlState && p.hook < mpt::rt::patch_hook::kCount);
       MPT_CHECK(p.resume > p.addr);
     }
   }
-  MPT_CHECK_EQ(hooks, 6u);
+  MPT_CHECK_EQ(hooks, 8u);
 }
 
 MPT_TEST(recomp_emits_code_patches_behind_runtime_groups) {

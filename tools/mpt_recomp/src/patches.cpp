@@ -139,6 +139,11 @@ std::vector<CodePatch> mp3_trilogy_patches() {
       hook(0x80170CF0u, 0xEC432028u, 0x80170D0Cu, ph::kMp3LassoAnim, pg::kMp3LassoAnim),
       hook(0x80171AD8u, 0x80840028u, 0x80171ADCu, ph::kMp3TriggerGrapple, pg::kMp3Lasso),
       replace(0x80171ADCu, 0x7C651B78u, 0x4E800020u, pg::kMp3Lasso), // blr
+      // Combination locks and DNA scanners (ContextSensitiveControls::init_mod: 0x801F806C,
+      // 0x801FA28C): the virtual call that reads the turn speed from the Wii Remote twist is
+      // replaced by the runtime's speed from the stick (PrimeHack loads its rotary_velocity there).
+      hook(0x801F807Cu, 0x4E800421u, 0x801F8080u, ph::kMp3Rotary, pg::kMp3Rotary),
+      hook(0x801FA294u, 0x4E800421u, 0x801FA298u, ph::kMp3Rotary, pg::kMp3Rotary),
   };
 }
 

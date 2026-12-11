@@ -169,6 +169,8 @@ struct State {
   bool jump = false;
   bool in_ridley_fight = false;
   const char* mp3_mode = nullptr; // last logged control mode
+  float rotary_velocity = 0.0f;   // MP3 combination locks / DNA scanners (mp3_rotary_hook)
+  std::uint32_t puzzle_entity = 0, puzzle_state = 0xFFFFFFFFu; // last logged motion puzzle state
 
   std::atomic<bool> camera_active{false};
   std::atomic<bool> menu_active{true};
@@ -242,6 +244,7 @@ void PrimeControls::attach(RuntimeDispatcher& disp, Game game) {
     disp.set_patch_hook(patch_hook::kMp3LassoState, &PrimeControls::mp3_lasso_state_hook);
     disp.set_patch_hook(patch_hook::kMp3LassoAnim, &PrimeControls::mp3_lasso_anim_hook);
     disp.set_patch_hook(patch_hook::kMp3TriggerGrapple, &PrimeControls::mp3_trigger_grapple_hook);
+    disp.set_patch_hook(patch_hook::kMp3Rotary, &PrimeControls::mp3_rotary_hook);
   }
   const std::lock_guard<std::mutex> lock(s.mutex);
   s.settings_dirty = true;
@@ -276,9 +279,11 @@ void PrimeControls::apply_patch_groups(bool enabled) {
     return;
   }
   if (s.game == Game::Mp3) {
-    for (const unsigned group : {pg::kMp3Fps, pg::kMp3GunMove, pg::kMp3VisorMenu, pg::kMp3Lasso, pg::kMp3LassoAnim}) {
+    for (const unsigned group :
+         {pg::kMp3Fps, pg::kMp3GunMove, pg::kMp3VisorMenu, pg::kMp3Lasso, pg::kMp3LassoAnim, pg::kMp3Rotary}) {
       s.disp->set_patch_group(group, enabled);
     }
+    s.rotary_velocity = 0.0f;
     s.lasso = {};
     s.lasso_result = 0;
     s.trigger_grapple = false;
@@ -519,6 +524,7 @@ void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput&
   };
   s.trigger_grapple = false;
   s.jump = in.jump;
+  run_mp3_context(mem, in);
 
   if (mem.read_u8(kCursorDlgEnabled) != 0u) {
     // A menu with a cursor (pause, map, logbook, ship): the stick moves the pointer.
@@ -683,6 +689,60 @@ void PrimeControls::mp3_lasso_anim_hook(PpcContext& ctx, mpt::mem::GuestMemory& 
   ctx.fpr[0].set_s(x);
   ctx.fpr[2].set_s(x / 4.0f);
   mem.write_f32(ctx.gpr[23] + 0x1C8u, x / 4.0f);
+}
+
+// PrimeHack ContextSensitiveControls::run_mod (Prime 3 Trilogy): motion puzzles (levers, the ship
+// radio's frequency dial) are stepped with the move stick forward/back while they are being worked
+// (state 3), and combination locks and DNA scanners turn with it left/right. Walks the object list
+// as PrimeHack does; runs in every control mode (the cockpit is a cursor menu).
+void PrimeControls::run_mp3_context(mpt::mem::GuestMemory& mem, const PrimeControlInput& in) {
+  constexpr std::uint32_t kStateManager = 0x805C6C68u;
+  constexpr std::uint32_t kMotionVf = 0x802E0DACu;         // motion puzzle accept function
+  constexpr int kObjectListMaxSize = 2048;
+  State& s = st();
+  const bool forward = in.move_y > 0.5f, back = in.move_y < -0.5f;
+  const bool right = in.move_x > 0.5f, left = in.move_x < -0.5f;
+  s.rotary_velocity = (right ? 0.04f : 0.0f) - (left ? 0.04f : 0.0f);
+  const std::uint32_t sm = mem.read_u32(kStateManager);
+  const std::uint32_t object_list = guest_ptr(sm) ? mem.read_u32(sm + 0x1010u) : 0u;
+  if (!guest_ptr(object_list)) {
+    return;
+  }
+  std::uint32_t it = object_list + 4u;
+  for (int i = 0; i < kObjectListMaxSize; ++i) {
+    const std::uint32_t entity = mem.read_u32(it);
+    if (guest_ptr(entity)) {
+      const std::uint32_t flags = mem.read_u32(entity + 0x38u);
+      bool process = (flags & 0x20000000u) != 0u && ((flags >> 8) & 0x2000u) == 0u;
+      process |= ((flags >> 8) & 0x1000u) != 0u;
+      const std::uint32_t vf_table = process ? mem.read_u32(entity) : 0u;
+      if (guest_ptr(vf_table) && mem.read_u32(vf_table + 0xCu) == kMotionVf) {
+        const std::uint32_t state = mem.read_u32(entity + 0x14Cu);
+        if (state != s.puzzle_state || entity != s.puzzle_entity) {
+          if (state != 0u || s.puzzle_entity == entity) {
+            MPT_LOG_INFO(mpt::diag::LogCategory::Input, "MP3 motion puzzle {:06X} state {} step {:.2f}",
+                         mem.read_u32(entity + 0xCu) & 0xFFFFFFu, state, mem.read_f32(entity + 0x154u));
+            s.puzzle_entity = entity;
+            s.puzzle_state = state;
+          }
+        }
+        if (state == 3u) {
+          float step = mem.read_f32(entity + 0x154u);
+          step += (forward ? 0.05f : 0.0f) - (back ? 0.05f : 0.0f);
+          mem.write_f32(entity + 0x154u, std::clamp(step, 0.0f, 1.0f));
+        }
+      }
+    }
+    const std::uint16_t next = mem.read_u16(it + 6u);
+    if (next == 0xFFFFu) {
+      break;
+    }
+    it = object_list + 4u + static_cast<std::uint32_t>(next) * 8u;
+  }
+}
+
+void PrimeControls::mp3_rotary_hook(PpcContext& ctx, mpt::mem::GuestMemory&) {
+  ctx.fpr[1].set_s(st().rotary_velocity); // bctrl -> f1: the rotary's turn speed this frame
 }
 
 void PrimeControls::mp3_trigger_grapple_hook(PpcContext& ctx, mpt::mem::GuestMemory&) {

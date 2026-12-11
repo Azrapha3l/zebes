@@ -27,7 +27,8 @@ inline constexpr unsigned kMp3GunMove = 12;    // arm cannon follows the camera 
 inline constexpr unsigned kMp3VisorMenu = 13;  // no visor menu: visors are picked directly
 inline constexpr unsigned kMp3Lasso = 14;      // grapple lasso thrown and pulled from a button
 inline constexpr unsigned kMp3LassoAnim = 15;  // lasso pull animation from the runtime
-inline constexpr unsigned kCount = 16;
+inline constexpr unsigned kMp3Rotary = 16;     // combination locks and DNA scanners turned from the stick
+inline constexpr unsigned kCount = 17;
 } // namespace patch_group
 
 namespace patch_hook {
@@ -40,6 +41,7 @@ inline constexpr unsigned kMp3LassoHand = 5;    // lasso tension (f2)
 inline constexpr unsigned kMp3LassoState = 6;   // ProcessGrappleLasso result (r30)
 inline constexpr unsigned kMp3LassoAnim = 7;    // pull animation (f0, f2)
 inline constexpr unsigned kMp3TriggerGrapple = 8; // grapple throw (r3)
+inline constexpr unsigned kMp3Rotary = 9;         // rotary turn speed (f1) instead of the Wii Remote twist
 inline constexpr unsigned kCount = 16;
 } // namespace patch_hook
 

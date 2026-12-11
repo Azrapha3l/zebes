@@ -1570,6 +1570,8 @@ int main(int argc, char** argv) {
           look.grapple = grapple;
           look.jump = in_play && (pad_buttons & pm::kA) != 0u;
           look.forward_back = std::abs(pad.left_stick.y) > 0.5f;
+          look.move_x = pad.left_stick.x;
+          look.move_y = -pad.left_stick.y;
         }
         prime.publish_input(look);
       } else {

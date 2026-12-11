@@ -25,6 +25,9 @@ struct PrimeControlInput {
   bool grapple = false;
   bool jump = false;
   bool forward_back = false;
+  // Move stick [-1, 1] (positive = right / forward): motion puzzles, rotary locks.
+  float move_x = 0.0f;
+  float move_y = 0.0f;
 };
 
 struct PrimeControlSettings {
@@ -68,6 +71,8 @@ public:
   static void mp3_lasso_state_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
   static void mp3_lasso_anim_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
   static void mp3_trigger_grapple_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp3_rotary_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  void run_mp3_context(mpt::mem::GuestMemory& mem, const PrimeControlInput& in);
 
 private:
   PrimeControls() = default;
