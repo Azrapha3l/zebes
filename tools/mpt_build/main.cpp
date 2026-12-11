@@ -104,9 +104,9 @@ std::string file_stamp_string(const std::filesystem::path& p, std::string_view e
 
 std::string game_exe_filename() {
 #if defined(_WIN32)
-  return "MetroidPrimeTrilogy.exe";
+  return "Zebes.exe";
 #else
-  return "MetroidPrimeTrilogy";
+  return "Zebes";
 #endif
 }
 
@@ -123,9 +123,9 @@ std::string game_dll_filename(std::string_view mod_id) {
 std::filesystem::path find_mpt_recomp() {
   const auto exe_dir = mpt::platform::get_executable_dir();
 #if defined(_WIN32)
-  constexpr const char* name = "mpt_recomp.exe";
+  constexpr const char* name = "zebes-recomp.exe";
 #else
-  constexpr const char* name = "mpt_recomp";
+  constexpr const char* name = "zebes-recomp";
 #endif
   const std::filesystem::path candidates[] = {
       exe_dir / name,
@@ -196,7 +196,7 @@ std::string make_import_record(const std::filesystem::path& source_path, std::st
 int cmd_check(const std::filesystem::path& data_dir,
               const std::filesystem::path& source_path,
               std::string_view target) {
-  mpt::proto::emit_protocol("mpt-build", MPT_VERSION);
+  mpt::proto::emit_protocol("zebes-build", MPT_VERSION);
   if (source_path.empty()) {
     mpt::proto::emit_check(false, "No game RVZ/ISO file selected.");
     mpt::proto::emit_extracted("none", "No source chosen.");
@@ -277,7 +277,7 @@ int cmd_check(const std::filesystem::path& data_dir,
 int cmd_files(const std::filesystem::path& data_dir,
               const std::filesystem::path& source_path,
               std::string_view target) {
-  mpt::proto::emit_protocol("mpt-build", MPT_VERSION);
+  mpt::proto::emit_protocol("zebes-build", MPT_VERSION);
   mpt::proto::emit_stage("files", "Preparing game files");
 
   const auto targets = resolve_targets(target);
@@ -422,7 +422,7 @@ bool link_host_exe(const std::filesystem::path& data_dir,
   std::vector<std::string> args = cxx_cmd;
   const auto exe_final = data_dir / game_exe_filename();
   // Stage with the real executable filename inside a temp directory so --out-implib
-  // records 'MetroidPrimeTrilogy.exe' (never '.tmp') as the Windows import module name.
+  // records 'Zebes.exe' (never '.tmp') as the Windows import module name.
   const auto exe_tmp = stage_dir / game_exe_filename();
   args.push_back("-std=c++23");
   args.push_back("-o");
@@ -500,7 +500,7 @@ int cmd_code(const std::filesystem::path& data_dir,
              std::string_view target,
              bool poc_subset,
              int jobs) {
-  mpt::proto::emit_protocol("mpt-build", MPT_VERSION);
+  mpt::proto::emit_protocol("zebes-build", MPT_VERSION);
 
   const auto targets = resolve_targets(target);
   if (targets.empty()) {
@@ -511,7 +511,7 @@ int cmd_code(const std::filesystem::path& data_dir,
   const auto recomp_exe = find_mpt_recomp();
   const auto link_kit = find_link_kit();
   if (recomp_exe.empty()) {
-    mpt::proto::emit_error("Could not locate mpt_recomp executable.");
+    mpt::proto::emit_error("Could not locate zebes-recomp executable.");
     return 1;
   }
   if (link_kit.empty()) {
@@ -579,7 +579,7 @@ int cmd_code(const std::filesystem::path& data_dir,
       cmdline += rargs[k];
     }
     const auto log_p = logs_dir / (std::string(mod->id) + "_recomp.log");
-    mpt::proto::emit_tool_start("mpt_recomp", cmdline);
+    mpt::proto::emit_tool_start("zebes-recomp", cmdline);
 
     std::ofstream logf(log_p, std::ios::binary | std::ios::trunc);
     std::vector<std::string> out_lines;
@@ -589,7 +589,7 @@ int cmd_code(const std::filesystem::path& data_dir,
     };
     const auto pr = mpt::platform::run_process(rargs, {}, on_line, on_line);
     logf.close();
-    mpt::proto::emit_tool_end("mpt_recomp", pr.exit_code, log_p.string());
+    mpt::proto::emit_tool_end("zebes-recomp", pr.exit_code, log_p.string());
 
     if (!pr.launched || pr.exit_code != 0) {
       mpt::proto::emit_error("mpt_recomp failed for " + std::string(mod->dol_filename));
@@ -630,7 +630,7 @@ int cmd_code(const std::filesystem::path& data_dir,
         rso_cmdline += (rso_cmdline.empty() ? "" : " ") + a;
       }
       const auto rso_log_p = logs_dir / (prefix + "_recomp.log");
-      mpt::proto::emit_tool_start("mpt_recomp", rso_cmdline);
+      mpt::proto::emit_tool_start("zebes-recomp", rso_cmdline);
       std::ofstream rso_logf(rso_log_p, std::ios::binary | std::ios::trunc);
       std::string last_line;
       auto on_rso_line = [&](std::string_view line) {
@@ -639,7 +639,7 @@ int cmd_code(const std::filesystem::path& data_dir,
       };
       const auto rpr = mpt::platform::run_process(rso_args, {}, on_rso_line, on_rso_line);
       rso_logf.close();
-      mpt::proto::emit_tool_end("mpt_recomp", rpr.exit_code, rso_log_p.string());
+      mpt::proto::emit_tool_end("zebes-recomp", rpr.exit_code, rso_log_p.string());
       if (!rpr.launched || rpr.exit_code != 0) {
         mpt::proto::emit_error("mpt_recomp failed for " + rso_files[ri].filename().string());
         return 1;
@@ -651,7 +651,7 @@ int cmd_code(const std::filesystem::path& data_dir,
     }
     {
       std::ostringstream idx;
-      idx << "// Generated by mpt-build: index of recompiled RSO modules.\n"
+      idx << "// Generated by zebes-build: index of recompiled RSO modules.\n"
           << "#include \"mpt/runtime/gamelib_abi.hpp\"\n\n";
       for (const auto& p : rso_prefixes) {
         idx << "namespace mpt::generated::" << p << " { extern const mpt::rt::MptRsoModule kRsoModule; }\n";
@@ -857,7 +857,7 @@ int cmd_code(const std::filesystem::path& data_dir,
     mpt::proto::emit_info("Built " + dll_name + " (" + std::to_string(objs.size()) + " object(s))");
   }
 
-  // Record mpt-install.json
+  // Record zebes-install.json
   char inst_json[512]{};
   std::snprintf(inst_json, sizeof(inst_json),
                 "{\n  \"version\": \"%s\",\n  \"gamelib_id\": \"%s\",\n"
@@ -868,7 +868,16 @@ int cmd_code(const std::filesystem::path& data_dir,
                 MPT_GAMEBUILD_ID,
                 static_cast<int>(target.size()), target.data(),
                 poc_subset ? "true" : "false");
-  write_text_file(data_dir / "mpt-install.json", inst_json);
+  write_text_file(data_dir / "zebes-install.json", inst_json);
+  {
+    // Files from before the project was named Zebes: the old executable no longer
+    // matches the game modules (they import from Zebes.exe).
+    std::error_code rm_ec;
+    for (const char* old_name : {"mpt-install.json", "MetroidPrimeTrilogy.exe", "MetroidPrimeTrilogy.exe.id",
+                                 "MetroidPrimeTrilogy"}) {
+      std::filesystem::remove(data_dir / old_name, rm_ec);
+    }
+  }
 
   mpt::proto::emit_progress(1.0, "Build complete");
   mpt::proto::emit_done();
@@ -880,13 +889,13 @@ int cmd_code(const std::filesystem::path& data_dir,
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
-                 "Usage: mpt-build <check|files|code|--version> --data <dir> [--source <rvz>] [--target <fe|mp1|mp2|mp3|all>] [--poc-subset] [--jobs N]\n");
+                 "Usage: zebes-build <check|files|code|--version> --data <dir> [--source <rvz>] [--target <fe|mp1|mp2|mp3|all>] [--poc-subset] [--jobs N]\n");
     return 2;
   }
 
   const std::string subcmd = argv[1];
   if (subcmd == "--version") {
-    std::printf("mpt-build %s gamelib=%s gamebuild=%s\n",
+    std::printf("zebes-build %s gamelib=%s gamebuild=%s\n",
                 MPT_VERSION, MPT_GAMELIB_ID, MPT_GAMEBUILD_ID);
     return 0;
   }

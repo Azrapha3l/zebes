@@ -104,10 +104,10 @@ std::filesystem::path get_executable_dir() {
 
 std::filesystem::path get_user_data_dir() {
   if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-    return std::filesystem::path(xdg) / "MetroidPrimeTrilogyRecomp";
+    return std::filesystem::path(xdg) / "Zebes";
   }
   if (const char* home = std::getenv("HOME"); home && *home) {
-    return std::filesystem::path(home) / ".local/share/MetroidPrimeTrilogyRecomp";
+    return std::filesystem::path(home) / ".local/share/Zebes";
   }
   return get_executable_dir();
 }

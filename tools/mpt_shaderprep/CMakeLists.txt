@@ -13,3 +13,4 @@ target_link_libraries(mpt-shaderprep PRIVATE
   mpt_vk
 )
 mpt_set_warnings(mpt-shaderprep)
+set_target_properties(mpt-shaderprep PROPERTIES OUTPUT_NAME "zebes-shaderprep")

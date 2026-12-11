@@ -15,3 +15,4 @@ add_executable(mpt_recomp
 )
 target_link_libraries(mpt_recomp PRIVATE mpt_recomp_lib)
 mpt_set_warnings(mpt_recomp)
+set_target_properties(mpt_recomp PROPERTIES OUTPUT_NAME "zebes-recomp")

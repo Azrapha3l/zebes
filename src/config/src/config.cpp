@@ -157,7 +157,7 @@ bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::
 
 bool save_config(const std::filesystem::path& path, const AppConfig& config, std::string* error_out) {
   std::ostringstream out;
-  out << "; Metroid Prime Trilogy Recompiled Configuration\n";
+  out << "; Zebes Configuration\n";
   out << "schema_version=" << AppConfig::kSchemaVersion << "\n\n";
 
   out << "[General]\n";

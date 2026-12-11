@@ -304,7 +304,8 @@ std::filesystem::path resolve_rvz_path(const CliOptions& cli, const std::filesys
   if (!cli.rvz_path.empty()) {
     return cli.rvz_path;
   }
-  const std::filesystem::path manifest = data_dir / "mpt-install.json";
+  const std::filesystem::path manifest =
+      mpt::platform::renamed_data_file(data_dir, "zebes-install.json", "mpt-install.json");
   std::ifstream mf(manifest);
   if (mf.is_open()) {
     std::string text((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
@@ -360,7 +361,7 @@ std::vector<std::string> exec_relaunch_args(int argc, char** argv, const std::st
 int main(int argc, char** argv) {
   const CliOptions cli = parse_cli(argc, argv);
   if (cli.version) {
-    std::printf("MetroidPrimeTrilogy %s gamelib=%s gamebuild=%s\n",
+    std::printf("Zebes %s gamelib=%s gamebuild=%s\n",
                 MPT_VERSION, MPT_GAMELIB_ID, MPT_GAMEBUILD_ID);
     return 0;
   }
@@ -371,11 +372,11 @@ int main(int argc, char** argv) {
 
   const std::filesystem::path data_dir =
       cli.data_dir.empty() ? mpt::platform::get_user_data_dir() : cli.data_dir;
-  const std::filesystem::path log_path = data_dir / "mpt.log";
-  const std::filesystem::path config_path = data_dir / "mpt.ini";
+  const std::filesystem::path log_path = mpt::platform::renamed_data_file(data_dir, "zebes.log", "mpt.log");
+  const std::filesystem::path config_path = mpt::platform::renamed_data_file(data_dir, "zebes.ini", "mpt.ini");
   const std::filesystem::path cache_dir = data_dir / "cache";
 
-  mpt::platform::install_crash_handler(data_dir / "mpt_crash.log");
+  mpt::platform::install_crash_handler(data_dir / "zebes_crash.log");
 
   mpt::config::AppConfig cfg{};
   mpt::config::load_config(config_path, cfg);
@@ -705,7 +706,7 @@ int main(int argc, char** argv) {
   os_runtime.init_boot_memory(mem, "R3ME01", mem1_arena_lo);
 
   // The disc: the game partition extracted next to the executable (`<data>/game`, written by
-  // `mpt-build files`). Reading the original image directly is only a fallback for older installs.
+  // `zebes-build files`). Reading the original image directly is only a fallback for older installs.
   mpt::disc::ExtractedDisc extracted_disc;
   mpt::disc::RvzReader rvz;
   std::function<bool(std::uint64_t, std::uint8_t*, std::uint32_t)> disc_read;
@@ -738,7 +739,7 @@ int main(int argc, char** argv) {
       disc_header.assign(rvz.metadata().disc_header.begin(), rvz.metadata().disc_header.end());
       disc_source = "image";
       MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
-                   "Disc: no extracted game files in '{}'; reading '{}' directly (run `mpt-build files` to extract)",
+                   "Disc: no extracted game files in '{}'; reading '{}' directly (run `zebes-build files` to extract)",
                    game_root.string(), rvz_path.string());
     } else if (!rvz_path.empty()) {
       MPT_LOG_WARN(mpt::diag::LogCategory::Disc, "Failed opening disc image '{}': {}", rvz_path.string(), rvz_err);
@@ -1091,7 +1092,7 @@ int main(int argc, char** argv) {
   }
 
   SDL_Window* window = SDL_CreateWindow(
-      "Metroid Prime Trilogy - Native Recompilation",
+      "Zebes",
       cfg.window_width,
       cfg.window_height,
       win_flags);
@@ -1795,7 +1796,7 @@ int main(int argc, char** argv) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report: GPU image {}x{} -> '{}'", shot.width, shot.height,
                    report_gpu_dir.string());
       std::error_code ec;
-      std::filesystem::copy_file(log_path, report_gpu_dir / "mpt.log",
+      std::filesystem::copy_file(log_path, report_gpu_dir / "zebes.log",
                                  std::filesystem::copy_options::overwrite_existing, ec);
     }
 

@@ -1,6 +1,6 @@
 # Note: CMake builds mpt_app_runtime (static archive) and stages link-kit/,
-# NEVER the final MetroidPrimeTrilogy game executable.
-# The game executable and game module DLLs are built on the user's machine by MPT-Launcher / mpt-build.
+# NEVER the final Zebes game executable.
+# The game executable and game module DLLs are built on the user's machine by Zebes-Launcher / zebes-build.
 
 add_library(mpt_app_runtime STATIC
   main.cpp

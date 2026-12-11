@@ -1,4 +1,4 @@
-# Metroid Prime Trilogy — Native PC Recompilation
+# Zebes — Native PC Recompilation of Metroid Prime Trilogy
 
 A standalone native PC recompilation project for the Nintendo Wii release of **Metroid Prime Trilogy** (`R3ME01`), targeting Windows x64 first with a portable architecture designed for Linux and Steam Deck.
 

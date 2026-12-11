@@ -277,9 +277,9 @@ bool VkContext::create_instance(bool enable_validation, bool headless, std::stri
 
   VkApplicationInfo app_info{};
   app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-  app_info.pApplicationName = "Metroid Prime Trilogy Recompiled";
+  app_info.pApplicationName = "Zebes";
   app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
-  app_info.pEngineName = "MPT-Runtime";
+  app_info.pEngineName = "Zebes-Runtime";
   app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
   app_info.apiVersion = VK_API_VERSION_1_3;
 

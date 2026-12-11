@@ -1,7 +1,7 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Metroid Prime Trilogy",
+  "name": "Zebes",
   "repo": "Azrapha3l/mpt-recomp",
   "inputs": [
     {
@@ -13,14 +13,14 @@
     }
   ],
   "prepare": {
-    "program": ["MPT-Launcher.exe"],
+    "program": ["Zebes-Launcher.exe"],
     "args": ["--prepare", "--data", "{data}", "--game={input:game}", "--target", "all"],
     "label": "Extracting, recompiling, linking, and preparing shaders from your disc image",
-    "done": ["{data}/mpt-install.json"],
+    "done": ["{data}/zebes-install.json"],
     "keeps_copy": false
   },
   "start": {
-    "program": ["MPT-Launcher.exe"],
+    "program": ["Zebes-Launcher.exe"],
     "args": ["--play", "--data", "{data}", "--game", "fe"]
   },
   "folders": {
@@ -33,13 +33,13 @@
     {
       "id": "main",
       "format": "ini",
-      "file": [{ "path": "{data}/mpt.ini" }]
+      "file": [{ "path": "{data}/zebes.ini" }]
     }
   ],
   "exit_codes": {
     "0": "ok",
     "20": "The game executable or module is missing or built for another runtime version. Run Setup/Prepare again.",
-    "21": "MetroidPrimeTrilogy.exe failed to launch. Run Setup/Prepare again."
+    "21": "Zebes.exe failed to launch. Run Setup/Prepare again."
   },
   "system": {
     "windows": { "version": "10", "graphics": { "vulkan": "1.3" } }

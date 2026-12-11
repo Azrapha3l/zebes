@@ -1,4 +1,4 @@
-# Architecture — Metroid Prime Trilogy Native Recompilation
+# Architecture — Zebes
 
 ## 1. High-Level Overview
 
@@ -12,7 +12,7 @@ To avoid duplicating Wii hardware, GX graphics, audio, input, and UI code four t
 
 ```
 +-------------------------------------------------------------------+
-| MetroidPrimeTrilogy.exe (Host Runtime & Launcher Shell)           |
+| Zebes.exe (Host Runtime & Launcher Shell)           |
 |  - Platform Abstraction (mpt_platform: Win32 / POSIX)             |
 |  - Diagnostics & Crash Handler (mpt_diagnostics)                  |
 |  - Guest Memory & MMIO Bus (mpt_memory: MEM1, MEM2, LC, HW regs)  |
@@ -46,7 +46,7 @@ To avoid duplicating Wii hardware, GX graphics, audio, input, and UI code four t
 | `src/gfx/vulkan/` | `mpt_vk` | Vulkan 1.3 instance/device/swapchain, GPU UUID selection, validation & `VK_EXT_debug_utils` markers, VMA allocator, persistent `VkPipelineCache`, dynamic rendering. |
 | `src/gfx/gx/` | `mpt_gx` | (M1: shared GX register/shader-key types; M3+: GX FIFO / WGP command processor, TEV/XF/BP state machine, GLSL->SPIR-V shader generator, EFB/XFB management). |
 | `src/ui/` | `mpt_ui` | Metroid Prime Visor F1 menu adapted from TriRod `option_rows`, Dear ImGui Vulkan/SDL3 integration, controller-only navigation & dynamic glyph prompts. |
-| `src/app/` | `MetroidPrimeTrilogy` | Main entry point, CLI flags (`--smoke-test`, `--console`, `--verbose`, `--vk-validation`), window/frame loop, module lifecycle. |
+| `src/app/` | `Zebes` | Main entry point, CLI flags (`--smoke-test`, `--console`, `--verbose`, `--vk-validation`), window/frame loop, module lifecycle. |
 | `tools/mpt_inspect/` | `mpt_inspect` | CLI diagnostic tool for validating RVZ/ISO/DOL/REL headers and disc metadata. |
 | `tools/mpt_recomp/` | *(Planned M2)* | Static Broadway PowerPC -> C++23 recompiler (paired singles, GQR, jump-table recovery, chunked C++ emitter). |
 | `tools/mpt_shaderprep/` | *(Planned M6)* | Headless Vulkan shader/pipeline precompilation tool consuming portable GX shader-key catalogs. |

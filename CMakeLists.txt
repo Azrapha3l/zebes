@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(MetroidPrimeTrilogyRecomp
+project(Zebes
   VERSION 0.1.0
-  DESCRIPTION "Metroid Prime Trilogy Native PC Recompilation"
+  DESCRIPTION "Zebes: native PC recompilation of Metroid Prime Trilogy"
   LANGUAGES C CXX
 )
 
@@ -49,7 +49,7 @@ endif()
 add_library(mpt_vma INTERFACE)
 target_include_directories(mpt_vma SYSTEM INTERFACE "${MPT_VMA_HEADER_DIR}")
 
-# Deterministic build IDs shared by mpt-build, mpt-shaderprep, MPT-Launcher, and mpt_app_runtime
+# Deterministic build IDs shared by zebes-build, zebes-shaderprep, Zebes-Launcher, and mpt_app_runtime
 set(_mpt_gamelib_inputs
   "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include/mpt/runtime/ppc_context.hpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/include/mpt/runtime/ppc_helpers.hpp"
@@ -83,7 +83,7 @@ endforeach()
 string(SHA256 _mpt_gamebuild_sha "${_mpt_gamebuild_hash_concat}")
 string(SUBSTRING "${_mpt_gamebuild_sha}" 0 16 MPT_GAMEBUILD_ID)
 
-file(WRITE "${CMAKE_BINARY_DIR}/mpt-build.json"
+file(WRITE "${CMAKE_BINARY_DIR}/zebes-build.json"
   "{\n  \"version\": \"${PROJECT_VERSION}\",\n  \"gamelib_id\": \"${MPT_GAMELIB_ID}\",\n  \"gamebuild_id\": \"${MPT_GAMEBUILD_ID}\",\n  \"protocol\": 1\n}\n")
 
 add_library(mpt_build_ids INTERFACE)

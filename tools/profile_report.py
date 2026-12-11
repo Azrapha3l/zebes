@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize a MetroidPrimeTrilogy.exe --profile sample file.
+"""Summarize a Zebes.exe --profile sample file.
 
 Each line of the sample file is: guest_frame module+rva [module+rva ...] (leaf first).
 Addresses are resolved with `nm` against the modules found in --bin-dir (the exe and

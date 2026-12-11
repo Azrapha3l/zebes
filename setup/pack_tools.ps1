@@ -6,7 +6,7 @@ param(
 )
 
 # Stages a redistributable MPT tools package (launcher, headless builder, recompiler,
-# shaderprep, link-kit, and runtime DLLs). NEVER includes MetroidPrimeTrilogy.exe,
+# shaderprep, link-kit, and runtime DLLs). NEVER includes Zebes.exe,
 # recompiled game DLLs, ROMs, DOLs, RSOs, or extracted assets.
 
 $ErrorActionPreference = 'Stop'
@@ -27,29 +27,29 @@ function Require-File([string]$Path, [string]$Label) {
     }
 }
 
-$launcherExe = Join-Path $build 'tools\mpt_launcher\MPT-Launcher.exe'
-$buildExe    = Join-Path $build 'tools\mpt_build\mpt-build.exe'
-$recompExe   = Join-Path $build 'tools\mpt_recomp\mpt_recomp.exe'
-$shaderExe   = Join-Path $build 'tools\mpt_shaderprep\mpt-shaderprep.exe'
-$buildJson   = Join-Path $build 'mpt-build.json'
+$launcherExe = Join-Path $build 'tools\mpt_launcher\Zebes-Launcher.exe'
+$buildExe    = Join-Path $build 'tools\mpt_build\zebes-build.exe'
+$recompExe   = Join-Path $build 'tools\mpt_recomp\zebes-recomp.exe'
+$shaderExe   = Join-Path $build 'tools\mpt_shaderprep\zebes-shaderprep.exe'
+$buildJson   = Join-Path $build 'zebes-build.json'
 $linkKit     = Join-Path $build 'link-kit'
 
-Require-File $launcherExe 'MPT-Launcher.exe'
-Require-File $buildExe    'mpt-build.exe'
-Require-File $recompExe   'mpt_recomp.exe'
-Require-File $shaderExe   'mpt-shaderprep.exe'
-Require-File $buildJson   'mpt-build.json'
+Require-File $launcherExe 'Zebes-Launcher.exe'
+Require-File $buildExe    'zebes-build.exe'
+Require-File $recompExe   'zebes-recomp.exe'
+Require-File $shaderExe   'zebes-shaderprep.exe'
+Require-File $buildJson   'zebes-build.json'
 Require-File (Join-Path $linkKit 'link.args') 'link-kit\link.args'
 
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 $outTools = Join-Path $out 'tools'
 New-Item -ItemType Directory -Force -Path $outTools | Out-Null
 
-Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $out 'MPT-Launcher.exe') -Force
-Copy-Item -LiteralPath $buildExe    -Destination (Join-Path $out 'mpt-build.exe') -Force
-Copy-Item -LiteralPath $recompExe   -Destination (Join-Path $out 'mpt_recomp.exe') -Force
-Copy-Item -LiteralPath $shaderExe   -Destination (Join-Path $out 'mpt-shaderprep.exe') -Force
-Copy-Item -LiteralPath $buildJson   -Destination (Join-Path $outTools 'mpt-build.json') -Force
+Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $out 'Zebes-Launcher.exe') -Force
+Copy-Item -LiteralPath $buildExe    -Destination (Join-Path $out 'zebes-build.exe') -Force
+Copy-Item -LiteralPath $recompExe   -Destination (Join-Path $out 'zebes-recomp.exe') -Force
+Copy-Item -LiteralPath $shaderExe   -Destination (Join-Path $out 'zebes-shaderprep.exe') -Force
+Copy-Item -LiteralPath $buildJson   -Destination (Join-Path $outTools 'zebes-build.json') -Force
 Copy-Item -LiteralPath $linkKit     -Destination (Join-Path $outTools 'link-kit') -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $root 'recomplauncher.json') -Destination (Join-Path $out 'recomplauncher.json') -Force
 
@@ -62,7 +62,7 @@ foreach ($dll in $runtimeDlls) {
 }
 
 # Safety invariant check: refuse any proprietary/game artifacts in the staged package.
-$forbidden = @('MetroidPrimeTrilogy.exe', '*.dol', '*.rso', '*.rvz', '*.iso', 'mpt_fe.dll', 'mpt_mp1.dll', 'mpt_mp2.dll', 'mpt_mp3.dll')
+$forbidden = @('Zebes.exe', '*.dol', '*.rso', '*.rvz', '*.iso', 'mpt_fe.dll', 'mpt_mp1.dll', 'mpt_mp2.dll', 'mpt_mp3.dll')
 foreach ($pat in $forbidden) {
     $hits = Get-ChildItem -LiteralPath $out -Filter $pat -Recurse -ErrorAction SilentlyContinue
     if ($hits) {

@@ -13,3 +13,4 @@ target_link_libraries(mpt-build PRIVATE
   mpt_disc
 )
 mpt_set_warnings(mpt-build)
+set_target_properties(mpt-build PROPERTIES OUTPUT_NAME "zebes-build")

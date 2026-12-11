@@ -45,9 +45,9 @@ constexpr const char* kTargetLabels[] = {
 
 std::string game_exe_filename() {
 #if defined(_WIN32)
-  return "MetroidPrimeTrilogy.exe";
+  return "Zebes.exe";
 #else
-  return "MetroidPrimeTrilogy";
+  return "Zebes";
 #endif
 }
 
@@ -287,15 +287,15 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
                               bool poc_subset,
                               BuildUiState* ui_state,
                               bool print_console) {
-  const auto build_exe = find_tool_exe("mpt-build", "mpt_build");
-  const auto shader_exe = find_tool_exe("mpt-shaderprep", "mpt_shaderprep");
+  const auto build_exe = find_tool_exe("zebes-build", "mpt_build");
+  const auto shader_exe = find_tool_exe("zebes-shaderprep", "mpt_shaderprep");
   if (build_exe.empty()) {
     if (ui_state) {
       std::lock_guard lk(ui_state->mtx);
-      ui_state->error_message = "Missing mpt-build executable beside launcher.";
+      ui_state->error_message = "Missing zebes-build executable beside launcher.";
       ui_state->last_ok = false;
     } else {
-      std::fprintf(stderr, "Missing mpt-build executable beside launcher.\n");
+      std::fprintf(stderr, "Missing zebes-build executable beside launcher.\n");
     }
     return false;
   }
@@ -304,7 +304,7 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
   std::filesystem::create_directories(data_dir / "logs", ec);
   std::ofstream blog(data_dir / "logs" / "last-build.log", std::ios::binary | std::ios::trunc);
 
-  // 1. mpt-build files
+  // 1. zebes-build files
   int rc = 1;
   std::vector<std::string> files_args = {
       build_exe.string(), "files",
@@ -323,7 +323,7 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
     return false;
   }
 
-  // 2. mpt-build code
+  // 2. zebes-build code
   std::vector<std::string> code_args = {
       build_exe.string(), "code",
       "--data", data_dir.string(),
@@ -343,7 +343,7 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
     return false;
   }
 
-  // 3. mpt-shaderprep (exit 3 or failure warns without failing build, matching TriRod)
+  // 3. zebes-shaderprep (exit 3 or failure warns without failing build, matching TriRod)
   if (!shader_exe.empty()) {
     std::vector<std::string> sp_args = {
         shader_exe.string(),
@@ -500,7 +500,7 @@ int cmd_install_texture_packs(const std::filesystem::path& data_dir, const CliOp
 int main(int argc, char** argv) {
   const CliOpts cli = parse_cli(argc, argv);
   if (cli.version) {
-    std::printf("MPT-Launcher %s gamelib=%s gamebuild=%s\n",
+    std::printf("Zebes-Launcher %s gamelib=%s gamebuild=%s\n",
                 MPT_VERSION, MPT_GAMELIB_ID, MPT_GAMEBUILD_ID);
     return 0;
   }
@@ -524,9 +524,9 @@ int main(int argc, char** argv) {
   }
 
   if (cli.prepare_shaders) {
-    const auto shader_exe = find_tool_exe("mpt-shaderprep", "mpt_shaderprep");
+    const auto shader_exe = find_tool_exe("zebes-shaderprep", "mpt_shaderprep");
     if (shader_exe.empty()) {
-      std::fprintf(stderr, "Missing mpt-shaderprep executable.\n");
+      std::fprintf(stderr, "Missing zebes-shaderprep executable.\n");
       return 1;
     }
     int rc = 1;
@@ -555,7 +555,7 @@ int main(int argc, char** argv) {
   }
 
   SDL_Window* window = SDL_CreateWindow(
-      "Metroid Prime Trilogy — Launcher & Setup", 860, 660, win_flags);
+      "Zebes — Launcher & Setup", 860, 660, win_flags);
   SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, nullptr) : nullptr;
   if (!window || !renderer) {
     std::fprintf(stderr, "SDL window/renderer creation failed: %s\n", SDL_GetError());
@@ -574,7 +574,7 @@ int main(int argc, char** argv) {
   ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
   ImGui_ImplSDLRenderer3_Init(renderer);
 
-  const auto ini_path = data_dir / "mpt-launcher.ini";
+  const auto ini_path = mpt::platform::renamed_data_file(data_dir, "zebes-launcher.ini", "mpt-launcher.ini");
   LauncherIni ini = load_launcher_ini(ini_path);
   char source_buf[1024]{};
   std::snprintf(source_buf, sizeof(source_buf), "%s", ini.game_source.c_str());
@@ -602,7 +602,7 @@ int main(int argc, char** argv) {
 
   auto trigger_check = [&](const std::string& src_path, const std::string& tgt) {
     join_worker_if_finished();
-    const auto build_exe = find_tool_exe("mpt-build", "mpt_build");
+    const auto build_exe = find_tool_exe("zebes-build", "mpt_build");
     if (build_exe.empty() || src_path.empty()) return;
     {
       std::lock_guard lk(ui_state.mtx);
@@ -809,7 +809,7 @@ int main(int argc, char** argv) {
     ImGui::BeginDisabled(busy);
     if (ImGui::Button("Prepare Shaders", ImVec2(160.0f, 38.0f))) {
       join_worker_if_finished();
-      const auto shader_exe = find_tool_exe("mpt-shaderprep", "mpt_shaderprep");
+      const auto shader_exe = find_tool_exe("zebes-shaderprep", "mpt_shaderprep");
       if (!shader_exe.empty()) {
         std::lock_guard lk(ui_state.mtx);
         ui_state.running = true;
@@ -953,7 +953,7 @@ int main(int argc, char** argv) {
   SDL_Quit();
 
   if (cli.smoke_test) {
-    std::printf("MPT-Launcher smoke test OK (frames=%d, data_dir=%s)\n",
+    std::printf("Zebes-Launcher smoke test OK (frames=%d, data_dir=%s)\n",
                 frames, data_dir.string().c_str());
   }
   return 0;

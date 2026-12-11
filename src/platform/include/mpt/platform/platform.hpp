@@ -39,6 +39,24 @@ bool protect_memory(void* addr, std::size_t size, MemoryProtect prot);
 
 // Directory paths.
 std::filesystem::path get_executable_dir();
+
+// Data files renamed with the project (Zebes): returns dir/new_name, first moving
+// dir/old_name there when only the old file exists, so earlier installs keep their
+// settings, logs and manifest.
+inline std::filesystem::path renamed_data_file(const std::filesystem::path& dir,
+                                               std::string_view new_name,
+                                               std::string_view old_name) {
+  const std::filesystem::path fresh = dir / std::filesystem::path(new_name);
+  const std::filesystem::path old = dir / std::filesystem::path(old_name);
+  std::error_code ec;
+  if (!std::filesystem::exists(fresh, ec) && std::filesystem::exists(old, ec)) {
+    std::filesystem::rename(old, fresh, ec);
+    if (ec) {
+      return old;
+    }
+  }
+  return fresh;
+}
 std::filesystem::path get_user_data_dir();
 // A bold sans-serif TrueType font installed with the OS (button prompt labels); empty if none.
 std::filesystem::path get_system_bold_font();

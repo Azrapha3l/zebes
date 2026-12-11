@@ -9,7 +9,7 @@
 ## ADR-002: Shared Native Runtime + Loadable Per-DOL Game Modules
 - **Status**: Accepted (Milestone 0)
 - **Context**: *Metroid Prime Trilogy* consists of 4 distinct DOLs (`rs5fe_p.dol`, `rs5mp1_p.dol`, `rs5mp2_p.dol`, `rs5mp3_p.dol`) plus dynamic `.rso`/`.rel` modules.
-- **Decision**: Compile each DOL (and pre-extracted static modules) into a separate native dynamic module (`mpt_fe`, `mpt_mp1`, `mpt_mp2`, `mpt_mp3`) loaded by one shared `MetroidPrimeTrilogy` runtime executable. `OSExec` transitions cleanly swap the active module and reset MEM1/MEM2/GX while preserving shared Trilogy NAND/save state.
+- **Decision**: Compile each DOL (and pre-extracted static modules) into a separate native dynamic module (`mpt_fe`, `mpt_mp1`, `mpt_mp2`, `mpt_mp3`) loaded by one shared `Zebes` runtime executable. `OSExec` transitions cleanly swap the active module and reset MEM1/MEM2/GX while preserving shared Trilogy NAND/save state.
 - **Consequences**: Zero duplication of Wii OS, GX, Vulkan, audio, input, or UI subsystems across the four binaries; clean separation between generated code and manually maintained runtime code.
 
 ## ADR-003: Direct Native Vulkan 1.3 Backend Instead of Aurora/Dawn WebGPU

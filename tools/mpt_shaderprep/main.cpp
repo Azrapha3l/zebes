@@ -62,13 +62,13 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  mpt::proto::emit_protocol("mpt-shaderprep", MPT_VERSION);
+  mpt::proto::emit_protocol("zebes-shaderprep", MPT_VERSION);
   mpt::proto::emit_stage("shaders", "Preparing shaders for the graphics device");
 
   const std::filesystem::path data_dir =
       cli.data_dir.empty() ? mpt::platform::get_user_data_dir() : cli.data_dir;
   const std::filesystem::path cache_dir = data_dir / "cache";
-  const std::filesystem::path config_path = data_dir / "mpt.ini";
+  const std::filesystem::path config_path = mpt::platform::renamed_data_file(data_dir, "zebes.ini", "mpt.ini");
 
   std::error_code ec;
   std::filesystem::create_directories(cache_dir, ec);

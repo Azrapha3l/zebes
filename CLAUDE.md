@@ -1,4 +1,4 @@
-# Metroid Prime Trilogy developer handoff
+# Zebes developer handoff
 
 Follow [AGENTS.md](AGENTS.md) for repository rules and [docs/Build.md](docs/Build.md) for the build. Keep investigation and verification results in [docs/Status.md](docs/Status.md).
 

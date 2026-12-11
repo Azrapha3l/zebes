@@ -10,11 +10,11 @@
 MPT_TEST(tool_protocol_parse_events) {
   MPT_CHECK(!mpt::proto::parse_protocol_line("plain log line").has_value());
 
-  const auto p = mpt::proto::parse_protocol_line("@@protocol 1 mpt-build 0.1.0");
+  const auto p = mpt::proto::parse_protocol_line("@@protocol 1 zebes-build 0.1.0");
   MPT_CHECK(p.has_value());
   MPT_CHECK(p->kind == mpt::proto::EventKind::Protocol);
   MPT_CHECK_EQ(p->version, 1);
-  MPT_CHECK_EQ(p->key, std::string("mpt-build"));
+  MPT_CHECK_EQ(p->key, std::string("zebes-build"));
   MPT_CHECK_EQ(p->text, std::string("0.1.0"));
 
   const auto st = mpt::proto::parse_protocol_line("@@stage compile Compiling and linking");

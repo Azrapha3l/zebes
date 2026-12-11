@@ -14,3 +14,4 @@ target_link_libraries(MPT-Launcher PRIVATE
   SDL3::SDL3
 )
 mpt_set_warnings(MPT-Launcher)
+set_target_properties(MPT-Launcher PROPERTIES OUTPUT_NAME "Zebes-Launcher")

@@ -32,7 +32,7 @@
 
 ## 3. Configure, Build, and Test (Command Line)
 
-CMake builds only runtime libraries, `link-kit/`, and tools (`MPT-Launcher`, `mpt-build`, `mpt_recomp`, `mpt-shaderprep`, `mpt_inspect`, `mpt_tests`). **CMake never builds the final `MetroidPrimeTrilogy` game executable** — that is linked on the user's machine by `mpt-build` / `MPT-Launcher` from the user's disc image.
+CMake builds only runtime libraries, `link-kit/`, and tools (`Zebes-Launcher`, `zebes-build`, `mpt_recomp`, `zebes-shaderprep`, `mpt_inspect`, `mpt_tests`). **CMake never builds the final `Zebes` game executable** — that is linked on the user's machine by `zebes-build` / `Zebes-Launcher` from the user's disc image.
 
 ```powershell
 # Configure (Debug)
@@ -55,16 +55,16 @@ ctest --preset windows-ucrt64-clang-release --output-on-failure
 powershell -ExecutionPolicy Bypass -File setup\pack_tools.ps1
 ```
 
-## 4. Launcher & Preparer Workflow (`MPT-Launcher`)
+## 4. Launcher & Preparer Workflow (`Zebes-Launcher`)
 
-Launch `MPT-Launcher.exe` (or run headless CLI mode) to select a `Metroid Prime Trilogy` `.rvz` image, extract game files, recompile game modules (`mpt_<mod>.dll`), link `MetroidPrimeTrilogy.exe` from `link-kit/`, and prepare Vulkan pipeline caches:
+Launch `Zebes-Launcher.exe` (or run headless CLI mode) to select a `Metroid Prime Trilogy` `.rvz` image, extract game files, recompile game modules (`mpt_<mod>.dll`), link `Zebes.exe` from `link-kit/`, and prepare Vulkan pipeline caches:
 
 ```powershell
-MPT-Launcher.exe --prepare --data <install-dir> --game=<path-to-rvz> --target fe
-MPT-Launcher.exe --play --data <install-dir> --game fe
+Zebes-Launcher.exe --prepare --data <install-dir> --game=<path-to-rvz> --target fe
+Zebes-Launcher.exe --play --data <install-dir> --game fe
 ```
 
-Runtime CLI flags supported by the generated `MetroidPrimeTrilogy` executable:
+Runtime CLI flags supported by the generated `Zebes` executable:
 
 - `--data <dir>`: Override user data / install directory holding `extracted/` and `cache/`
 - `--game <fe|mp1|mp2|mp3>`: Select initial module DLL (`mpt_<game>.dll`, default `fe`)

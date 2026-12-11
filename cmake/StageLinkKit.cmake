@@ -1,4 +1,4 @@
-# Stages a self-contained link-kit directory for mpt-build.exe.
+# Stages a self-contained link-kit directory for zebes-build.exe.
 # Invoked by CMake custom target mpt_link_kit after all runtime static libraries build.
 
 file(MAKE_DIRECTORY "${LINK_KIT_DIR}/lib")

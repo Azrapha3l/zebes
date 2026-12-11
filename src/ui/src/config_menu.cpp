@@ -469,7 +469,7 @@ void ConfigMenu::draw_tab_general(mpt::config::AppConfig& cfg,
   static constexpr std::array<const char*, 6> kLogLevels = {
       "Trace", "Debug", "Info", "Warning", "Error", "Fatal"};
   if (opt_choice("Log Level", &cfg.log_level, kLogLevels.data(), 6, 2,
-                 "Minimum severity written to console, mpt.log, and the diagnostics overlay.", false)) {
+                 "Minimum severity written to console, zebes.log, and the diagnostics overlay.", false)) {
     mpt::diag::set_log_level(static_cast<mpt::diag::LogLevel>(cfg.log_level));
   }
   opt_toggle("Show Diagnostics Overlay", &cfg.show_diagnostics_overlay, false,
