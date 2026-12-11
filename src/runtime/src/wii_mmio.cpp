@@ -74,6 +74,10 @@ constexpr std::uint32_t kDspMailTaskInit = 0xDCD10000u;      // DSP_INIT reply f
 constexpr std::uint32_t kIrqDspDsp = 7u;                     // __OS_INTERRUPT_DSP_DSP
 constexpr std::uint32_t kIrqDspAi = 5u;                      // __OS_INTERRUPT_DSP_AI (AI DMA)
 constexpr std::uint32_t kDspCsrAidIntMask = 0x0010u;
+// Dolphin DVDInterface's command latency and buffered transfer rate. The extracted disc
+// backend models a buffered drive and does not currently simulate seeks or rotation.
+constexpr std::uint64_t kDiReadCommandNs = 600'000u;
+constexpr std::uint64_t kDiBufferedBytesPerSecond = 32u * 1024u * 1024u;
 constexpr std::uint32_t kAiDmaControl = 0xCC005034u;         // AI_DMA_CONTROL_LEN in the low half
 constexpr std::uint32_t kIrqAiAi = 8u;                       // __OS_INTERRUPT_AI_AI
 constexpr std::uint32_t kIrqPiCp = 17u;                      // __OS_INTERRUPT_PI_CP
@@ -133,6 +137,7 @@ void WiiHardwareMmio::reset() {
   m_ipc_replies.clear();
   m_ipc_round = 0;
   m_ipc_poll_reads = 0;
+  m_ipc_simulated_ns = 0;
   m_vi_retraces = 0;
   m_di_reads = 0;
   m_di_bytes_read = 0;
@@ -828,6 +833,7 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
 
   std::int32_t result = 0;
   bool send_reply = true;
+  DiscTransfer disc_transfer;
 
   switch (cmd) {
   case 1u: { // IOS_OPEN
@@ -1025,31 +1031,7 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
                           byte_off, n);
             break;
           }
-          std::vector<std::uint8_t> buf(n, 0u);
-          bool ok = false;
-          if (arg0 == 0x8Du) {
-            if (byte_off < m_disc_header.size()) {
-              const std::size_t avail = m_disc_header.size() - static_cast<std::size_t>(byte_off);
-              const std::size_t copy_n = std::min<std::size_t>(n, avail);
-              std::copy_n(m_disc_header.begin() + static_cast<std::ptrdiff_t>(byte_off), copy_n, buf.begin());
-            }
-            ok = true;
-          } else if (m_disc_read_cb) {
-            ok = m_disc_read_cb(byte_off, buf.data(), n);
-          }
-          m_mem->write_bytes(out_va, buf.data(), n);
-          if (ok) {
-            ++m_di_reads;
-            m_di_bytes_read += n;
-            m_di_last_error = 0u;
-            MPT_LOG_DEBUG(mpt::diag::LogCategory::Disc,
-                          "/dev/di read ioctl=0x{:X} off=0x{:X} len=0x{:X}",
-                          arg0, byte_off, n);
-          } else {
-            MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
-                         "/dev/di read ioctl=0x{:X} off=0x{:X} len=0x{:X} had no backing data",
-                         arg0, byte_off, n);
-          }
+          disc_transfer = {byte_off, out_va, n, arg0};
         }
         break;
       }
@@ -1188,14 +1170,49 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
   }
 
   if (send_reply) {
-    // The request block is completed now; IOS announces it later (advance_ipc).
-    m_mem->write_u32(va + 0u, 8u); // IPC_REPLY
-    m_mem->write_u32(va + 4u, static_cast<std::uint32_t>(result));
-    m_mem->write_u32(va + 8u, cmd); // orig_cmd expected by __IpcReplyHandler
-    m_ipc_replies.push_back(IpcReply{phys, m_ipc_round});
+    IpcReply reply{phys, m_ipc_round};
+    if (disc_transfer.ioctl != 0u) {
+      // DVDReadAsync callers may park their thread after submitting the command. The
+      // drive completes the transfer later, allowing the callback to wake that thread.
+      reply.ready_ns = ipc_now_ns() + kDiReadCommandNs +
+                       1'000'000'000u * static_cast<std::uint64_t>(disc_transfer.length) / kDiBufferedBytesPerSecond;
+      reply.command = cmd;
+      reply.disc = disc_transfer;
+    } else {
+      m_mem->write_u32(va + 0u, 8u); // IPC_REPLY
+      m_mem->write_u32(va + 4u, static_cast<std::uint32_t>(result));
+      m_mem->write_u32(va + 8u, cmd); // orig_cmd expected by __IpcReplyHandler
+    }
+    m_ipc_replies.push_back(reply);
   }
   ctrl_reg |= 0x02u; // Y2: request accepted
   m_pending_irqs |= (1u << 27);
+}
+
+void WiiHardwareMmio::finish_disc_transfer(const DiscTransfer& transfer) {
+  std::vector<std::uint8_t> buf(transfer.length, 0u);
+  bool ok = false;
+  if (transfer.ioctl == 0x8Du) {
+    if (transfer.offset < m_disc_header.size()) {
+      const std::size_t offset = static_cast<std::size_t>(transfer.offset);
+      const std::size_t bytes = std::min(buf.size(), m_disc_header.size() - offset);
+      std::copy_n(m_disc_header.data() + offset, bytes, buf.data());
+    }
+    ok = true;
+  } else if (m_disc_read_cb) {
+    ok = m_disc_read_cb(transfer.offset, buf.data(), transfer.length);
+  }
+  m_mem->write_bytes(transfer.address, buf.data(), buf.size());
+  if (ok) {
+    ++m_di_reads;
+    m_di_bytes_read += transfer.length;
+    m_di_last_error = 0u;
+    MPT_LOG_DEBUG(mpt::diag::LogCategory::Disc, "/dev/di read complete ioctl=0x{:X} off=0x{:X} len=0x{:X}",
+                  transfer.ioctl, transfer.offset, transfer.length);
+  } else {
+    MPT_LOG_WARN(mpt::diag::LogCategory::Disc, "/dev/di read ioctl=0x{:X} off=0x{:X} len=0x{:X} had no backing data",
+                 transfer.ioctl, transfer.offset, transfer.length);
+  }
 }
 
 void WiiHardwareMmio::deliver_ipc_reply() {
@@ -1203,7 +1220,18 @@ void WiiHardwareMmio::deliver_ipc_reply() {
   if (m_ipc_replies.empty() || (ctrl & 0x04u) != 0u) {
     return; // nothing queued, or the previous reply has not been acknowledged yet
   }
-  m_regs[0xCD000008u] = m_ipc_replies.front().phys; // IPC_ARMMSG
+  const IpcReply& reply = m_ipc_replies.front();
+  if (reply.disc.ioctl != 0u) {
+    if (ipc_now_ns() < reply.ready_ns) {
+      return;
+    }
+    finish_disc_transfer(reply.disc);
+    const std::uint32_t va = reply.phys | 0x80000000u;
+    m_mem->write_u32(va, 8u); // IPC_REPLY
+    m_mem->write_u32(va + 4u, 1u); // DI_RETURN_SUCCESS
+    m_mem->write_u32(va + 8u, reply.command);
+  }
+  m_regs[0xCD000008u] = reply.phys; // IPC_ARMMSG
   m_ipc_replies.pop_front();
   m_ipc_poll_reads = 0;
   ctrl |= 0x04u; // Y1
@@ -1212,6 +1240,7 @@ void WiiHardwareMmio::deliver_ipc_reply() {
 
 void WiiHardwareMmio::advance_ipc() {
   ++m_ipc_round;
+  m_ipc_simulated_ns += 50'000u;
   if (!m_ipc_replies.empty() && m_ipc_replies.front().round + kIpcReplyRounds <= m_ipc_round) {
     deliver_ipc_reply();
   }
@@ -1262,6 +1291,7 @@ std::uint32_t WiiHardwareMmio::compute_word_read(std::uint32_t aligned_addr) {
     return scnt;
   }
   case 0xCD000004u:
+    m_ipc_simulated_ns += 1'000u; // deterministic polling also advances the device clock
     if (!m_ipc_replies.empty() && ++m_ipc_poll_reads >= kIpcReplyPollReads) {
       deliver_ipc_reply();
     }

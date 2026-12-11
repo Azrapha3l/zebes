@@ -1061,6 +1061,8 @@ MPT_TEST(wii_mmio_di_ioctls_and_setting_txt) {
   mpt::mem::GuestMemory mem;
   mpt::rt::WiiHardwareMmio mmio;
   mmio.attach(mem);
+  std::uint64_t ipc_now_ns = 0;
+  mmio.set_ipc_clock([&ipc_now_ns] { return ipc_now_ns; });
 
   std::array<std::uint8_t, 0x20> hdr{};
   hdr[0] = 'R'; hdr[1] = '3'; hdr[2] = 'M'; hdr[3] = 'E'; hdr[4] = '0'; hdr[5] = '1';
@@ -1086,9 +1088,14 @@ MPT_TEST(wii_mmio_di_ioctls_and_setting_txt) {
   const std::uint32_t out_phys = 0x133E0400u;
   const std::uint32_t out_va = out_phys | 0x80000000u;
 
-  auto submit = [&]() {
+  auto submit = [&](bool wait_for_reply = true) {
     mem.write_u32(0xCD000000u, req_phys);
     mem.write_u32(0xCD000004u, 0x01u);
+    if (wait_for_reply) {
+      mmio.advance_ipc();
+      mmio.advance_ipc();
+      mem.write_u32(0xCD000004u, 0x06u); // acknowledge Y1 and Y2
+    }
     return static_cast<std::int32_t>(mem.read_u32(req_va + 4u));
   };
 
@@ -1100,7 +1107,7 @@ MPT_TEST(wii_mmio_di_ioctls_and_setting_txt) {
   const std::int32_t di_fd = submit();
   MPT_CHECK(di_fd >= 1);
 
-  auto submit_di_ioctl = [&](std::uint32_t ioctl_op, std::uint32_t out_len) {
+  auto submit_di_ioctl = [&](std::uint32_t ioctl_op, std::uint32_t out_len, bool wait_for_reply = true) {
     mem.write_u32(req_va + 0u, 6u);
     mem.write_u32(req_va + 8u, static_cast<std::uint32_t>(di_fd));
     mem.write_u32(req_va + 12u, ioctl_op);
@@ -1108,7 +1115,7 @@ MPT_TEST(wii_mmio_di_ioctls_and_setting_txt) {
     mem.write_u32(req_va + 20u, 0x20u);
     mem.write_u32(req_va + 24u, out_phys);
     mem.write_u32(req_va + 28u, out_len);
-    return submit();
+    return submit(wait_for_reply);
   };
 
   // 2) DVDLowInquiry (0x12) -> result=1, dev code 0x0002
@@ -1130,15 +1137,33 @@ MPT_TEST(wii_mmio_di_ioctls_and_setting_txt) {
   MPT_CHECK_EQ(submit_di_ioctl(0x7Au, 4u), 1);
   MPT_CHECK_EQ(mem.read_u32(out_va + 0u), 0u);
 
-  // 5) DVDLowRead (0x71) from word offset (0x100 >> 2)
+  // 5) DVDLowRead stages the transfer. An early interrupt check or ack poll must not
+  // deliver the callback while DVDReadAsync's caller is still preparing to sleep.
   mem.write_u32(in_va + 4u, 0x40u);
   mem.write_u32(in_va + 8u, 0x100u >> 2);
-  MPT_CHECK_EQ(submit_di_ioctl(0x71u, 0x40u), 1);
+  submit_di_ioctl(0x71u, 0x40u, false);
+  MPT_CHECK_EQ(mem.read_u32(0xCD000004u) & 0x06u, 0x02u); // Y2 only
+  ipc_now_ns = 600'000u; // command received, transfer still in flight
+  mmio.advance_ipc();
+  mmio.advance_ipc();
+  for (std::uint32_t i = 0; i < mmio.kIpcReplyPollReads; ++i) {
+    MPT_CHECK_EQ(mem.read_u32(0xCD000004u) & 0x04u, 0u);
+  }
+  MPT_CHECK_EQ(mem.read_u32(req_va), 6u);
+  MPT_CHECK_EQ(mem.read_u32(out_va), 0u);
+  MPT_CHECK_EQ(mmio.stats().di_reads, 0u);
+  ipc_now_ns = 602'000u;
+  mmio.advance_ipc();
+  MPT_CHECK_EQ(mem.read_u32(0xCD000004u) & 0x04u, 0x04u);
+  MPT_CHECK_EQ(mem.read_u32(req_va), 8u);
+  MPT_CHECK_EQ(mem.read_u32(req_va + 4u), 1u);
+  MPT_CHECK_EQ(mem.read_u32(req_va + 8u), 6u);
   MPT_CHECK_EQ(mmio.stats().di_reads, 1u);
   MPT_CHECK_EQ(mmio.stats().di_bytes_read, 0x40u);
   for (std::uint32_t i = 0; i < 0x40u; ++i) {
     MPT_CHECK_EQ(mem.read_u8(out_va + i), disc_payload[0x100u + i]);
   }
+  mem.write_u32(0xCD000004u, 0x06u);
 
   // 6) Open & decrypt /title/00000001/00000002/data/setting.txt
   const char setting_path[] = "/title/00000001/00000002/data/setting.txt";
@@ -2453,20 +2478,20 @@ void ax_write_test_pb(mpt::mem::GuestMemory& mem, std::uint32_t pb, std::uint32_
   mem.write_u16(pb + 0x10u, 1u);       // running
   mem.write_u16(pb + 0x14u, 0x8000u);  // main left volume (1.0)
   mem.write_u16(pb + 0x18u, 0x4000u);  // main right volume (0.5)
-  mem.write_u16(pb + 0x74u, 0x8000u);  // envelope volume (1.0)
-  mem.write_u16(pb + 0x7Au, 0x000Au);  // PCM16
-  mem.write_u16(pb + 0x80u, static_cast<std::uint16_t>(end >> 16));
-  mem.write_u16(pb + 0x82u, static_cast<std::uint16_t>(end));
-  mem.write_u16(pb + 0x84u, static_cast<std::uint16_t>(start >> 16));
-  mem.write_u16(pb + 0x86u, static_cast<std::uint16_t>(start));
+  mem.write_u16(pb + 0x6Au, 0x8000u);  // new Wii PB envelope volume (1.0)
+  mem.write_u16(pb + 0x70u, 0x000Au);  // PCM16
+  mem.write_u32(pb + 0x76u, end);
+  mem.write_u32(pb + 0x7Au, start);
 }
 } // namespace
 
 MPT_TEST(ax_hle_command_list_mixes_pcm16_voice_and_replies) {
   mpt::mem::GuestMemory mem;
-  constexpr std::uint32_t kSamples = 0x10000u; // sample address -> byte 0x20000
+  // The upper word looks like PCM16 at the old PB's format offset. Only the command
+  // dialect distinguishes the layouts when both offsets contain a valid format word.
+  constexpr std::uint32_t kSamples = 0xA0000u;
   for (std::uint32_t i = 0; i < 256u; ++i) {
-    mem.write_u16(0x80020000u + i * 2u, 1000u);
+    mem.write_u16(0x80000000u + (kSamples + i) * 2u, 1000u);
   }
   ax_write_test_pb(mem, 0x80012000u, kSamples, kSamples + 199u);
 
@@ -2497,7 +2522,7 @@ MPT_TEST(ax_hle_command_list_mixes_pcm16_voice_and_replies) {
   MPT_CHECK_EQ(mem.read_u16(0x80014002u + 95u * 4u), 1000u);
   MPT_CHECK_EQ(ax.stats().peak, 1000);
   // The DSP advanced the voice by one frame and kept it running.
-  MPT_CHECK_EQ(mem.read_u16(0x80012086u), static_cast<std::uint16_t>(kSamples + 96u));
+  MPT_CHECK_EQ(mem.read_u32(0x8001207Au), kSamples + 96u);
   MPT_CHECK_EQ(mem.read_u16(0x80012010u), 1u);
 
   // A one-shot voice ending mid-frame stops, and the rest of the frame is silent.

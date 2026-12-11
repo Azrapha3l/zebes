@@ -312,22 +312,15 @@ void AxDspHle::clear_buses() {
 }
 
 void AxDspHle::mix_pb_list(mpt::mem::GuestMemory& mem, std::uint32_t pb_addr) {
-  // Two PB variants exist: with a 10-byte "updates" block before the volume envelope, and
-  // without it (every later field 10 bytes earlier). Pick the one whose sample format is valid.
-  PbLayout with_updates{};
-  PbLayout without_updates{0x6A, 0x6E, 0x7E, 0xA6, 0xB4};
+  // Only the old Wii command dialect has the 10-byte PB updates block. In the newer
+  // layout, the old format offset lands on the high half of the current sample address.
+  const PbLayout layout = m_format == kFormatOld ? PbLayout{} : PbLayout{0x6A, 0x6E, 0x7E, 0xA6, 0xB4};
   std::uint32_t walked = 0;
   for (int n = 0; n < kMaxVoices && plausible_ram(pb_addr); ++n) {
     const std::uint32_t va = to_va(pb_addr);
     ++walked;
-    if (mem.read_u16(va + kPbRunning) == 1u) {
-      const std::uint16_t f1 = mem.read_u16(va + with_updates.audio_addr + 2u);
-      const std::uint16_t f2 = mem.read_u16(va + without_updates.audio_addr + 2u);
-      if (valid_format(f1)) {
-        mix_voice(mem, va, with_updates);
-      } else if (valid_format(f2)) {
-        mix_voice(mem, va, without_updates);
-      }
+    if (mem.read_u16(va + kPbRunning) == 1u && valid_format(mem.read_u16(va + layout.audio_addr + 2u))) {
+      mix_voice(mem, va, layout);
     }
     pb_addr = hilo(mem.read_u16(va + kPbNext), mem.read_u16(va + kPbNext + 2u));
   }

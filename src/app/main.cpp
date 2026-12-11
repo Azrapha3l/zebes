@@ -86,6 +86,7 @@ struct CliOptions {
   bool smoke_test = false;
   bool boot_test = false;
   bool trace_calls = false;
+  bool trace_mp3_cockpit = false; // --trace-mp3-cockpit: selected Trilogy MP3 cockpit objects
   bool halt_on_unmapped = false;
   bool version = false;
   bool no_guest = false;    // --no-guest: windowed shell without running the game
@@ -179,6 +180,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.boot_test = true;
     } else if (std::strcmp(argv[i], "--trace-calls") == 0) {
       opts.trace_calls = true;
+    } else if (std::strcmp(argv[i], "--trace-mp3-cockpit") == 0) {
+      opts.trace_mp3_cockpit = true;
     } else if (std::strcmp(argv[i], "--dump-mem") == 0 && i + 1 < argc) {
       const char* spec = argv[++i];
       char* end = nullptr;
@@ -650,8 +653,10 @@ int main(int argc, char** argv) {
     if (realtime) {
       const std::uint32_t bus_hz = mem.read_u32(0x800000F8u);
       guest_clock.start_realtime(ppc_ctx, mpt::platform::now_ns(), bus_hz != 0u ? bus_hz / 4u : 60750000u);
+      mmio.set_ipc_clock(&mpt::platform::now_ns);
     } else {
       guest_clock.set_deterministic(ppc_ctx);
+      mmio.set_ipc_clock({});
     }
     MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Guest clock: {}",
                  realtime ? "real time (host clock)" : "deterministic (call count)");
@@ -786,9 +791,9 @@ int main(int argc, char** argv) {
     os_runtime.init_context_defaults(ppc_ctx, entry);
     if (game_module == "mp1" || game_module == "mp2" || game_module == "mp3") {
       // PrimeHack-style controls; the windowed runtime enables them from the config.
-      mpt::rt::PrimeControls::instance().attach(dispatcher, game_module == "mp1"   ? mpt::rt::PrimeControls::Game::Mp1
-                                                            : game_module == "mp2" ? mpt::rt::PrimeControls::Game::Mp2
-                                                                                   : mpt::rt::PrimeControls::Game::Mp3);
+      using Game = mpt::rt::PrimeControls::Game;
+      const auto game = game_module == "mp1" ? Game::Mp1 : game_module == "mp2" ? Game::Mp2 : Game::Mp3;
+      mpt::rt::PrimeControls::instance().attach(dispatcher, game, cli.trace_mp3_cockpit);
     }
   } else {
     MPT_LOG_WARN(mpt::diag::LogCategory::Core,
@@ -1551,6 +1556,7 @@ int main(int argc, char** argv) {
         wpad_input.set_pointer_motion(menu_pointer, kCursorUnitsPerSecond * cfg.cursor_speed, dt);
       }
       // SDL stick Y grows downward; WpadHle expects positive = up.
+      mpt::rt::PrimeControlInput look{};
       if (prime_layout) {
         // Metroid Prime 3: Y throws and pulls the grapple lasso (PrimeHack's grapple bind) in play.
         const bool in_play = !menu.is_open() && !prime.menu_active();
@@ -1560,7 +1566,6 @@ int main(int argc, char** argv) {
         const auto ctl = wpad_input.update_from_gamepad_prime(
             pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x, -pad.right_stick.y, game_buttons,
             prime.menu_active(), prime.camera_active());
-        mpt::rt::PrimeControlInput look{};
         if (!menu.is_open()) {
           look.look_x = pad.right_stick.x;
           look.look_y = -pad.right_stick.y;
@@ -1570,10 +1575,7 @@ int main(int argc, char** argv) {
           look.grapple = grapple;
           look.jump = in_play && (pad_buttons & pm::kA) != 0u;
           look.forward_back = std::abs(pad.left_stick.y) > 0.5f;
-          look.move_x = pad.left_stick.x;
-          look.move_y = -pad.left_stick.y;
         }
-        prime.publish_input(look);
       } else {
         wpad_input.update_from_gamepad(pad.left_stick.x, -pad.left_stick.y, pad.right_stick.x,
                                        -pad.right_stick.y, menu.is_open() ? 0u : pad_buttons, true);
@@ -1644,7 +1646,7 @@ int main(int argc, char** argv) {
           float sy = 0.0f;
           float lx = 0.0f;
           float ly = 0.0f;
-          bool look = false;
+          bool scripted_look = false;
           std::uint16_t held = 0;
           const std::uint64_t guest_frame = guest_xfb_copies.load(std::memory_order_relaxed);
           const std::uint64_t presses = mpt::rt::SdkHleManager::wpad_pulse_presses();
@@ -1659,7 +1661,7 @@ int main(int argc, char** argv) {
               if (step.look) {
                 lx = step.x;
                 ly = step.y;
-                look = true;
+                scripted_look = true;
                 continue;
               }
               (step.stick ? sx : px) = step.x;
@@ -1684,14 +1686,20 @@ int main(int argc, char** argv) {
           km.pointer_valid = true;
           km.pointer_x = px;
           km.pointer_y = py;
-          if (look && prime_layout) {
-            mpt::rt::PrimeControlInput scripted{};
-            scripted.look_x = lx;
-            scripted.look_y = ly;
-            prime.publish_input(scripted);
+          if (scripted_look && prime_layout) {
+            look.look_x = lx;
+            look.look_y = ly;
           }
         }
         wpad_input.apply_keyboard_mouse(km);
+      }
+      if (prime_layout) {
+        if (prime_mp3 && !menu.is_open()) {
+          // The motion controls use the same movement input as the virtual Nunchuk.
+          look.move_x = static_cast<float>(wpad_input.state().stick_x) / 127.0f;
+          look.move_y = static_cast<float>(wpad_input.state().stick_y) / 127.0f;
+        }
+        prime.publish_input(look);
       }
       mpt::rt::SdkHleManager::publish_wpad_input(wpad_input);
       if (!guest_end_logged && guest_finished.load(std::memory_order_acquire)) {

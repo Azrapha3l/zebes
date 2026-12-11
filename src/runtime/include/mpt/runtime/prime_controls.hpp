@@ -50,7 +50,7 @@ public:
 
   // Guest-thread setup once the game module is known (registers hooks; patches stay off until
   // the settings enable them).
-  void attach(RuntimeDispatcher& disp, Game game);
+  void attach(RuntimeDispatcher& disp, Game game, bool trace_mp3_cockpit = false);
   void set_settings(const PrimeControlSettings& settings);   // any thread
   void publish_input(const PrimeControlInput& input);        // window thread
   // Guest thread, from WPADRead: one input sample.
@@ -72,12 +72,12 @@ public:
   static void mp3_lasso_anim_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
   static void mp3_trigger_grapple_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
   static void mp3_rotary_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
-  void run_mp3_context(mpt::mem::GuestMemory& mem, const PrimeControlInput& in);
 
 private:
   PrimeControls() = default;
   void run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt, std::uint32_t r13);
   void run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt);
+  void run_mp3_context(mpt::mem::GuestMemory& mem, const PrimeControlInput& in);
   void apply_patch_groups(bool enabled);
 };
 

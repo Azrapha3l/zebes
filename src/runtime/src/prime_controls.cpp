@@ -137,6 +137,18 @@ bool guest_ptr(std::uint32_t a) noexcept {
   return a >= 0x80000000u && a < 0x81800000u;
 }
 
+// Editor IDs in the Trilogy Olympus cockpit area. These are used only for diagnostic logging.
+constexpr std::array kCockpitTraceIds{
+    0x18036Fu, 0x180263u, 0x1802A4u, 0x180359u, 0x180208u, 0x180356u,
+    0x1802B5u, 0x180453u, 0x180232u,
+};
+
+struct CockpitTraceSample {
+  std::uint32_t entity = 0, flags = 0, state = 0;
+  std::uint32_t stream = 0, channel = 0;
+  unsigned reports = 0;
+};
+
 struct State {
   std::mutex mutex;
   PrimeControlInput input{};
@@ -171,6 +183,8 @@ struct State {
   const char* mp3_mode = nullptr; // last logged control mode
   float rotary_velocity = 0.0f;   // MP3 combination locks / DNA scanners (mp3_rotary_hook)
   std::uint32_t puzzle_entity = 0, puzzle_state = 0xFFFFFFFFu; // last logged motion puzzle state
+  bool trace_cockpit = false;
+  std::array<CockpitTraceSample, kCockpitTraceIds.size()> cockpit_trace{};
 
   std::atomic<bool> camera_active{false};
   std::atomic<bool> menu_active{true};
@@ -191,6 +205,35 @@ void write_xf(mpt::mem::GuestMemory& mem, std::uint32_t addr, const float m[3][4
   for (std::uint32_t i = 0; i < 12u; ++i) {
     mem.write_f32(addr + i * 4u, m[i / 4u][i % 4u]);
   }
+}
+
+void trace_cockpit_object(const mpt::mem::GuestMemory& mem, std::uint32_t entity, std::uint32_t flags,
+                          std::uint32_t vtable, bool context_action, const PrimeControlInput& in) {
+  State& s = st();
+  const auto id = mem.read_u32(entity + 0xCu) & 0xFFFFFFu;
+  const auto id_position = std::find(kCockpitTraceIds.begin(), kCockpitTraceIds.end(), id);
+  if (id_position == kCockpitTraceIds.end() || !guest_ptr(vtable)) {
+    return;
+  }
+  auto& last = s.cockpit_trace[static_cast<std::size_t>(id_position - kCockpitTraceIds.begin())];
+  // CScriptStreamedAudio::Think (Trilogy NTSC-U 0x80257E9C) reads these fields.
+  const bool streamed_audio = mem.read_u32(vtable + 0x14u) == 0x80257E9Cu;
+  const auto state = context_action ? mem.read_u32(entity + 0x14Cu)
+                                   : streamed_audio ? mem.read_u8(entity + 0xDCu) : 0u;
+  const auto stream = streamed_audio ? mem.read_u32(entity + 0x10Cu) : 0u;
+  const auto channel = streamed_audio ? mem.read_u32(entity + 0x110u) : 0u;
+  if (last.reports >= 24u || (last.entity == entity && last.flags == flags && last.state == state &&
+                              last.stream == stream && last.channel == channel)) {
+    return;
+  }
+  last = {entity, flags, state, stream, channel, last.reports + 1u};
+  MPT_LOG_INFO(mpt::diag::LogCategory::Input,
+               "MP3 cockpit tb={} id={:06X} entity={:08X} flags={:08X} vtable={:08X} "
+               "virtual[3..6]={:08X},{:08X},{:08X},{:08X} state={} progress={:.3f} move=({:.2f},{:.2f}) "
+               "stream={:08X} channel={:08X}",
+               s.last_tb, id, entity, flags, vtable, mem.read_u32(vtable + 0xCu), mem.read_u32(vtable + 0x10u),
+               mem.read_u32(vtable + 0x14u), mem.read_u32(vtable + 0x18u), state,
+               context_action ? mem.read_f32(entity + 0x154u) : 0.0f, in.move_x, in.move_y, stream, channel);
 }
 
 // Edge-triggered pick from a control bitmask (bits 0..3 direct, 4 next, 5 previous); returns the
@@ -227,12 +270,14 @@ PrimeControls& PrimeControls::instance() {
   return c;
 }
 
-void PrimeControls::attach(RuntimeDispatcher& disp, Game game) {
+void PrimeControls::attach(RuntimeDispatcher& disp, Game game, bool trace_mp3_cockpit) {
   State& s = st();
   s.disp = &disp;
   s.game = game;
   s.active = false;
   s.last_player = 0;
+  s.trace_cockpit = trace_mp3_cockpit && game == Game::Mp3;
+  s.cockpit_trace = {};
   if (game == Game::Mp1) {
     disp.set_patch_hook(patch_hook::kMp1BeamChange, &PrimeControls::mp1_beam_change_hook);
   } else if (game == Game::Mp2) {
@@ -330,6 +375,9 @@ void PrimeControls::on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   dt = std::clamp(dt, 0.0f, 0.05f);
   s.last_tb = tb;
   if (!s.active) {
+    if (s.trace_cockpit) {
+      run_mp3_context(mem, {});
+    }
     s.camera_active.store(false, std::memory_order_relaxed);
     s.menu_active.store(true, std::memory_order_relaxed);
     return;
@@ -715,8 +763,12 @@ void PrimeControls::run_mp3_context(mpt::mem::GuestMemory& mem, const PrimeContr
       const std::uint32_t flags = mem.read_u32(entity + 0x38u);
       bool process = (flags & 0x20000000u) != 0u && ((flags >> 8) & 0x2000u) == 0u;
       process |= ((flags >> 8) & 0x1000u) != 0u;
-      const std::uint32_t vf_table = process ? mem.read_u32(entity) : 0u;
-      if (guest_ptr(vf_table) && mem.read_u32(vf_table + 0xCu) == kMotionVf) {
+      const std::uint32_t vf_table = (process || s.trace_cockpit) ? mem.read_u32(entity) : 0u;
+      const bool context_action = guest_ptr(vf_table) && mem.read_u32(vf_table + 0xCu) == kMotionVf;
+      if (s.trace_cockpit) {
+        trace_cockpit_object(mem, entity, flags, vf_table, context_action, in);
+      }
+      if (s.active && process && context_action) {
         const std::uint32_t state = mem.read_u32(entity + 0x14Cu);
         if (state != s.puzzle_state || entity != s.puzzle_entity) {
           if (state != 0u || s.puzzle_entity == entity) {

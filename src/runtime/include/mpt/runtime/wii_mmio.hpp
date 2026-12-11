@@ -51,9 +51,11 @@ public:
                              PpcContext& ctx,
                              mpt::mem::GuestMemory& mem);
   void trigger_vi_retrace_irq();
+  void set_ipc_clock(std::function<std::uint64_t()> now_ns) { m_ipc_clock = std::move(now_ns); }
   // IPC replies: IOS answers a request some time after it is submitted, never inside the submitting
   // call. A reply (IPC_ARMMSG + Y1 + IRQ 27) becomes visible once kIpcReplyRounds interrupt-check
   // rounds have passed since submission, one at a time (the next waits until the guest clears Y1).
+  // DI reads additionally wait for the drive's command and transfer time.
   // Call once per interrupt-check round, before dispatch_pending_irqs.
   void advance_ipc();
   std::size_t ipc_replies_queued() const noexcept { return m_ipc_replies.size(); }
@@ -180,13 +182,26 @@ private:
   std::uint64_t m_writes = 0;
   std::uint64_t m_wgp_bytes = 0;
   std::uint64_t m_ipc_requests = 0;
+  struct DiscTransfer {
+    std::uint64_t offset = 0;
+    std::uint32_t address = 0;
+    std::uint32_t length = 0;
+    std::uint32_t ioctl = 0;
+  };
   struct IpcReply {
     std::uint32_t phys = 0;
     std::uint64_t round = 0;
+    std::uint64_t ready_ns = 0;
+    std::uint32_t command = 0;
+    DiscTransfer disc{};
   };
   std::deque<IpcReply> m_ipc_replies;
   std::uint64_t m_ipc_round = 0;
   std::uint32_t m_ipc_poll_reads = 0;
+  std::function<std::uint64_t()> m_ipc_clock;
+  std::uint64_t m_ipc_simulated_ns = 0;
+  std::uint64_t ipc_now_ns() const { return m_ipc_clock ? m_ipc_clock() : m_ipc_simulated_ns; }
+  void finish_disc_transfer(const DiscTransfer& transfer);
   void deliver_ipc_reply();
   std::uint64_t m_vi_retraces = 0;
   std::uint64_t m_di_reads = 0;
