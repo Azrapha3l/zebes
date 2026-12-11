@@ -579,6 +579,9 @@ bool launch_detached_process(const std::vector<std::string>& args,
   std::wstring cmd = build_command_line(args);
   const wchar_t* cwd_ptr = working_dir.empty() ? nullptr : working_dir.c_str();
 
+  // The game relaunches itself for each game (OSExec): let the new process take the foreground,
+  // or Windows leaves its window behind ours without keyboard focus.
+  AllowSetForegroundWindow(ASFW_ANY);
   if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
                       NORMAL_PRIORITY_CLASS, nullptr, cwd_ptr, &si, &pi)) {
     if (error_out) {

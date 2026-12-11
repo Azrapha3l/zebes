@@ -1092,6 +1092,8 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  // Controllers keep working when the window is not focused (as after a relaunch into a game).
+  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::Core, "SDL_Init failed: {}", SDL_GetError());
     mpt::diag::shutdown_logging();
@@ -1114,6 +1116,10 @@ int main(int argc, char** argv) {
     mpt::diag::shutdown_logging();
     return 1;
   }
+  if (!cli.smoke_test && cli.hidden_run == 0u) {
+    SDL_RaiseWindow(window); // take keyboard focus, also after a relaunch into a game
+  }
+
 
   mpt::input::InputManager input;
   input.init();
