@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mpt/disc/disc_image.hpp"
 #include "mpt/disc/sha1.hpp"
 
 #include <array>
@@ -75,7 +76,7 @@ struct RvzMetadata {
   std::uint32_t group_count = 0;
 };
 
-class RvzReader {
+class RvzReader final : public DiscImage {
 public:
   static constexpr std::uint64_t kWiiSectorDataSize = 0x7C00ULL;
   static constexpr std::uint64_t kWiiSectorTotalSize = 0x8000ULL;
@@ -85,6 +86,10 @@ public:
 
   bool is_open() const noexcept { return m_open; }
   const RvzMetadata& metadata() const noexcept { return m_meta; }
+
+  DiscContainer container() const noexcept override { return m_meta.is_rvz ? DiscContainer::Rvz : DiscContainer::Wia; }
+  const std::array<std::uint8_t, 0x80>& disc_header() const noexcept override { return m_meta.disc_header; }
+  std::size_t partition_count() const noexcept override { return m_meta.partitions.size(); }
 
   // Reads a single raw group chunk (without stripping partition exception lists).
   bool read_group(std::uint32_t group_index,
@@ -97,9 +102,9 @@ public:
                            std::uint64_t offset,
                            void* dst,
                            std::size_t size,
-                           std::string* error_out = nullptr);
+                           std::string* error_out = nullptr) override;
 
-  std::uint64_t partition_data_size(std::size_t partition_index) const noexcept;
+  std::uint64_t partition_data_size(std::size_t partition_index) const noexcept override;
 
   static const char* compression_name(RvzCompression c) noexcept;
 

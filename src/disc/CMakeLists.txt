@@ -2,6 +2,8 @@ add_library(mpt_disc STATIC
   src/sha1.cpp
   src/lfg.cpp
   src/rvz_reader.cpp
+  src/aes128.cpp
+  src/disc_image.cpp
   src/wii_fst.cpp
   src/extracted_disc.cpp
   src/dol_image.cpp

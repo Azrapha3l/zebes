@@ -150,7 +150,7 @@ int main(int argc, char** argv) {
     if (list_dols || list_rsos || list_files || !extract_src.empty()) {
       const std::size_t part_idx = find_game_partition(m);
       mpt::disc::WiiFst fst;
-      if (!fst.load_from_rvz(reader, part_idx, &err)) {
+      if (!fst.load(reader, part_idx, &err)) {
         std::fprintf(stderr, "FST Error: %s\n", err.c_str());
         return 1;
       }

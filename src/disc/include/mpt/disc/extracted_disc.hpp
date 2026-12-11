@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mpt/disc/rvz_reader.hpp"
+#include "mpt/disc/disc_image.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -66,7 +66,7 @@ struct ExtractProgress {
 // Extracts partition `partition_index` of `rvz` into `root` in the ExtractedDisc layout. Files that
 // already exist with the right size are kept (an interrupted extraction resumes). The completion
 // marker is written last.
-bool extract_disc_partition(RvzReader& rvz, std::size_t partition_index, const std::filesystem::path& root,
+bool extract_disc_partition(DiscImage& rvz, std::size_t partition_index, const std::filesystem::path& root,
                             const std::function<void(const ExtractProgress&)>& progress,
                             std::string* error_out = nullptr);
 

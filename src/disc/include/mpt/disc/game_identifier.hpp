@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mpt/disc/rvz_reader.hpp"
+#include "mpt/disc/disc_image.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -15,6 +15,8 @@ enum class ImageFormat {
   Wia,
   Iso,
   Dol,
+  Wbfs,
+  Ciso,
 };
 
 enum class TrilogyRegion {

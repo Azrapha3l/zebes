@@ -88,26 +88,24 @@ GameIdentification identify_game_file(const std::filesystem::path& path) {
     return id;
   }
 
-  const std::uint32_t magic = mpt::mem::read_be32(head.data());
-  if (magic == 0x52565A01u || magic == 0x57494101u) {
+  if (const DiscContainer container = detect_container(path); container != DiscContainer::Unknown) {
     f.close();
-    RvzReader reader;
+    ImageFormat format = ImageFormat::Iso;
+    switch (container) {
+    case DiscContainer::Rvz: format = ImageFormat::Rvz; break;
+    case DiscContainer::Wia: format = ImageFormat::Wia; break;
+    case DiscContainer::Wbfs: format = ImageFormat::Wbfs; break;
+    case DiscContainer::Ciso: format = ImageFormat::Ciso; break;
+    default: break;
+    }
+    std::array<std::uint8_t, 0x80> disc_header{};
     std::string err;
-    if (!reader.open(path, &err)) {
-      id.format = (magic == 0x52565A01u) ? ImageFormat::Rvz : ImageFormat::Wia;
+    if (!read_disc_header(path, disc_header, nullptr, &err)) {
+      id.format = format;
       id.message = err;
       return id;
     }
-    return identify_disc_header(reader.metadata().disc_header,
-                                reader.metadata().is_rvz ? ImageFormat::Rvz : ImageFormat::Wia);
-  }
-
-  if (bytes_read >= 0x60) {
-    const std::uint32_t wii_magic = mpt::mem::read_be32(head.data() + 0x18);
-    const std::uint32_t gc_magic = mpt::mem::read_be32(head.data() + 0x1C);
-    if (wii_magic == kWiiDiscMagic || gc_magic == kGcDiscMagic) {
-      return identify_disc_header(head, ImageFormat::Iso);
-    }
+    return identify_disc_header(disc_header, format);
   }
 
   // Fallback check: DOL executable

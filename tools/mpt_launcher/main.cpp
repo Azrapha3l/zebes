@@ -103,6 +103,7 @@ bool write_small_text(const std::filesystem::path& p, std::string_view s) {
 
 struct LauncherIni {
   std::string game_source;
+  std::string wii_key; // user's Wii common key file, for ISO / WBFS / CISO images
   std::string target = "fe";
 };
 
@@ -118,6 +119,7 @@ LauncherIni load_launcher_ini(const std::filesystem::path& p) {
     const std::string k = line.substr(0, eq);
     const std::string v = line.substr(eq + 1);
     if (k == "game_source") ini.game_source = v;
+    else if (k == "wii_key") ini.wii_key = v;
     else if (k == "target") ini.target = v;
   }
   return ini;
@@ -126,6 +128,7 @@ LauncherIni load_launcher_ini(const std::filesystem::path& p) {
 void save_launcher_ini(const std::filesystem::path& p, const LauncherIni& ini) {
   std::ostringstream ss;
   ss << "game_source=" << ini.game_source << "\n"
+     << "wii_key=" << ini.wii_key << "\n"
      << "target=" << ini.target << "\n";
   write_small_text(p, ss.str());
 }
@@ -173,13 +176,15 @@ struct BuildUiState {
   double progress = 0.0;
   std::string stage_title = "Idle";
   std::string activity;
-  std::string check_message = "Select your Metroid Prime Trilogy (.rvz) disc image.";
+  std::string check_message = "Select your Metroid Prime Trilogy disc image (.rvz, .wia, .iso, .wbfs, .ciso).";
   std::string extracted_state = "none";
   std::string error_message;
   std::vector<std::string> log_lines;
   std::string pending_dialog_path;
   bool dialog_path_ready = false;
   std::string pending_pack_archive; // "Install from archive..." result
+  std::string pending_key_path;     // Wii key file Browse result
+  bool key_path_ready = false;
 
   void append_log(std::string line) {
     std::lock_guard lk(mtx);
@@ -198,6 +203,16 @@ void SDLCALL on_file_dialog_result(void* userdata, const char* const* filelist, 
   std::lock_guard lk(state->mtx);
   state->pending_dialog_path = filelist[0];
   state->dialog_path_ready = true;
+}
+
+void SDLCALL on_key_dialog_result(void* userdata, const char* const* filelist, int) {
+  auto* state = static_cast<BuildUiState*>(userdata);
+  if (!state || !filelist || !filelist[0]) {
+    return;
+  }
+  std::lock_guard lk(state->mtx);
+  state->pending_key_path = filelist[0];
+  state->key_path_ready = true;
 }
 
 void SDLCALL on_pack_dialog_result(void* userdata, const char* const* filelist, int) {
@@ -283,6 +298,7 @@ bool run_tool_streaming(const std::vector<std::string>& args,
 
 bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
                               const std::filesystem::path& game_source,
+                              const std::filesystem::path& wii_key,
                               const std::string& target,
                               bool poc_subset,
                               BuildUiState* ui_state,
@@ -312,6 +328,10 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
       "--source", game_source.string(),
       "--target", target,
   };
+  if (!wii_key.empty()) {
+    files_args.push_back("--wii-key");
+    files_args.push_back(wii_key.string());
+  }
   if (!run_tool_streaming(files_args, {}, ui_state, &blog, print_console, &rc) || rc != 0) {
     if (ui_state) {
       std::lock_guard lk(ui_state->mtx);
@@ -422,6 +442,7 @@ struct CliOpts {
   bool poc_subset = false;
   std::filesystem::path data_dir;
   std::filesystem::path game_source;
+  std::filesystem::path wii_key;
   std::string target = "fe";
   std::string game_mod = "fe";
   bool install_texture_packs = false;               // all known packs found in --pack-dir / Downloads
@@ -453,6 +474,7 @@ CliOpts parse_cli(int argc, char** argv) {
     } else if (a.starts_with("--game=")) {
       o.game_source = a.substr(7);
     } else if (a == "--target" && i + 1 < argc) o.target = argv[++i];
+    else if (a == "--wii-key" && i + 1 < argc) o.wii_key = argv[++i];
     else if (a == "--install-texture-packs") o.install_texture_packs = true;
     else if (a == "--install-texture-pack" && i + 1 < argc) o.pack_archives.emplace_back(argv[++i]);
     else if (a == "--pack-dir" && i + 1 < argc) o.pack_dir = argv[++i];
@@ -515,11 +537,11 @@ int main(int argc, char** argv) {
 
   if (cli.prepare) {
     if (cli.game_source.empty()) {
-      std::fprintf(stderr, "--prepare requires --game=<path-to-rvz>\n");
+      std::fprintf(stderr, "--prepare requires --game=<disc image>\n");
       return 2;
     }
     const bool ok = execute_prepare_pipeline(
-        data_dir, cli.game_source, cli.target, cli.poc_subset, nullptr, true);
+        data_dir, cli.game_source, cli.wii_key, cli.target, cli.poc_subset, nullptr, true);
     return ok ? 0 : 1;
   }
 
@@ -578,6 +600,8 @@ int main(int argc, char** argv) {
   LauncherIni ini = load_launcher_ini(ini_path);
   char source_buf[1024]{};
   std::snprintf(source_buf, sizeof(source_buf), "%s", ini.game_source.c_str());
+  char key_buf[1024]{};
+  std::snprintf(key_buf, sizeof(key_buf), "%s", ini.wii_key.c_str());
 
   int target_idx = 0;
   for (int i = 0; i < 5; ++i) {
@@ -601,6 +625,7 @@ int main(int argc, char** argv) {
   };
 
   auto trigger_check = [&](const std::string& src_path, const std::string& tgt) {
+    const std::string key_path = ini.wii_key;
     join_worker_if_finished();
     const auto build_exe = find_tool_exe("zebes-build", "mpt_build");
     if (build_exe.empty() || src_path.empty()) return;
@@ -612,12 +637,15 @@ int main(int argc, char** argv) {
       ui_state.progress = 0.0;
       ui_state.error_message.clear();
     }
-    worker = std::thread([&, build_exe, src_path, tgt]() {
+    worker = std::thread([&, build_exe, src_path, tgt, key_path]() {
       int rc = 1;
-      run_tool_streaming(
-          {build_exe.string(), "check", "--data", data_dir.string(),
-           "--source", src_path, "--target", tgt},
-          {}, &ui_state, nullptr, false, &rc);
+      std::vector<std::string> args = {build_exe.string(), "check", "--data", data_dir.string(),
+                                       "--source", src_path, "--target", tgt};
+      if (!key_path.empty()) {
+        args.push_back("--wii-key");
+        args.push_back(key_path);
+      }
+      run_tool_streaming(args, {}, &ui_state, nullptr, false, &rc);
       std::lock_guard lk(ui_state.mtx);
       ui_state.running = false;
       ui_state.stage_title = "Idle";
@@ -702,6 +730,26 @@ int main(int argc, char** argv) {
       }
     }
 
+    // Handle the key file Browse result
+    {
+      std::string picked_key;
+      {
+        std::lock_guard lk(ui_state.mtx);
+        if (ui_state.key_path_ready) {
+          picked_key = ui_state.pending_key_path;
+          ui_state.key_path_ready = false;
+        }
+      }
+      if (!picked_key.empty()) {
+        std::snprintf(key_buf, sizeof(key_buf), "%s", picked_key.c_str());
+        ini.wii_key = picked_key;
+        save_launcher_ini(ini_path, ini);
+        if (!ini.game_source.empty()) {
+          trigger_check(ini.game_source, ini.target);
+        }
+      }
+    }
+
     ImGui_ImplSDLRenderer3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
@@ -713,7 +761,7 @@ int main(int argc, char** argv) {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize);
 
     ImGui::TextColored(ImVec4(0.24f, 0.88f, 0.98f, 1.0f),
-                       "METROID PRIME TRILOGY — NATIVE PC RECOMPILER & LAUNCHER");
+                       "ZEBES — METROID PRIME TRILOGY NATIVE PC RECOMPILER & LAUNCHER");
     ImGui::TextDisabled("Version %s | Runtime ID %s | GameLib ID %s",
                         MPT_VERSION, MPT_GAMEBUILD_ID, MPT_GAMELIB_ID);
     ImGui::Separator();
@@ -738,7 +786,7 @@ int main(int argc, char** argv) {
     }
 
     ImGui::BeginDisabled(busy);
-    ImGui::Text("1. Disc Image (.rvz / .wia):");
+    ImGui::Text("1. Disc Image (.rvz / .wia / .iso / .wbfs / .ciso):");
     ImGui::SetNextItemWidth(-140.0f);
     if (ImGui::InputText("##source", source_buf, sizeof(source_buf),
                          ImGuiInputTextFlags_EnterReturnsTrue)) {
@@ -749,10 +797,28 @@ int main(int argc, char** argv) {
     ImGui::SameLine();
     if (ImGui::Button("Browse...", ImVec2(120.0f, 0.0f))) {
       static const SDL_DialogFileFilter filters[] = {
-          {"Wii RVZ/WIA Disc", "rvz;wia"},
+          {"Wii Disc Image", "rvz;wia;iso;wbfs;ciso"},
           {"All Files", "*"},
       };
       SDL_ShowOpenFileDialog(on_file_dialog_result, &ui_state, window, filters, 2, nullptr, false);
+    }
+
+    ImGui::Text("   Wii common key file (only for .iso / .wbfs / .ciso; e.g. BootMii keys.bin):");
+    ImGui::SetNextItemWidth(-140.0f);
+    if (ImGui::InputText("##wiikey", key_buf, sizeof(key_buf), ImGuiInputTextFlags_EnterReturnsTrue)) {
+      ini.wii_key = key_buf;
+      save_launcher_ini(ini_path, ini);
+      if (!ini.game_source.empty()) {
+        trigger_check(ini.game_source, kTargetChoices[target_idx]);
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Browse Key...", ImVec2(120.0f, 0.0f))) {
+      static const SDL_DialogFileFilter key_filters[] = {
+          {"Wii Key File", "bin;txt"},
+          {"All Files", "*"},
+      };
+      SDL_ShowOpenFileDialog(on_key_dialog_result, &ui_state, window, key_filters, 2, nullptr, false);
     }
 
     ImGui::Text("2. Recompile Target:");
@@ -797,8 +863,8 @@ int main(int argc, char** argv) {
         ui_state.log_lines.clear();
         ui_state.error_message.clear();
       }
-      worker = std::thread([&, src = ini.game_source, tgt = ini.target]() {
-        execute_prepare_pipeline(data_dir, src, tgt, false, &ui_state, false);
+      worker = std::thread([&, src = ini.game_source, key = ini.wii_key, tgt = ini.target]() {
+        execute_prepare_pipeline(data_dir, src, key, tgt, false, &ui_state, false);
         std::lock_guard lk(ui_state.mtx);
         ui_state.running = false;
       });

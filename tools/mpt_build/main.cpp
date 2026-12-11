@@ -1,6 +1,7 @@
 #include "tool_protocol.hpp"
 
 #include "mpt/disc/game_identifier.hpp"
+#include "mpt/disc/disc_image.hpp"
 #include "mpt/disc/rvz_reader.hpp"
 #include "mpt/disc/extracted_disc.hpp"
 #include "mpt/disc/wii_fst.hpp"
@@ -189,6 +190,17 @@ std::filesystem::path disc_root(const std::filesystem::path& data_dir) {
   return data_dir / "game";
 }
 
+std::filesystem::path g_wii_key; // --wii-key: user's Wii common key file for ISO/WBFS/CISO
+
+std::unique_ptr<mpt::disc::DiscImage> open_source_image(const std::filesystem::path& data_dir,
+                                                        const std::filesystem::path& source_path,
+                                                        std::string* err) {
+  mpt::disc::DiscOpenOptions options;
+  options.key_file = g_wii_key;
+  options.key_search_dirs = {data_dir};
+  return mpt::disc::open_disc_image(source_path, options, err);
+}
+
 std::string make_import_record(const std::filesystem::path& source_path, std::string_view target) {
   return file_stamp_string(source_path, target) + "|" + MPT_GAMELIB_ID;
 }
@@ -198,7 +210,7 @@ int cmd_check(const std::filesystem::path& data_dir,
               std::string_view target) {
   mpt::proto::emit_protocol("zebes-build", MPT_VERSION);
   if (source_path.empty()) {
-    mpt::proto::emit_check(false, "No game RVZ/ISO file selected.");
+    mpt::proto::emit_check(false, "No game disc image selected.");
     mpt::proto::emit_extracted("none", "No source chosen.");
     mpt::proto::emit_done();
     return 1;
@@ -213,26 +225,26 @@ int cmd_check(const std::filesystem::path& data_dir,
   }
 
   const auto id = mpt::disc::identify_game_file(source_path);
-  if (!id.supported ||
-      (id.format != mpt::disc::ImageFormat::Rvz && id.format != mpt::disc::ImageFormat::Wia)) {
+  if (!id.supported || id.format == mpt::disc::ImageFormat::Dol || id.format == mpt::disc::ImageFormat::Unknown) {
     mpt::proto::emit_check(false, id.message.empty() ? "Unsupported image format." : id.message);
     mpt::proto::emit_extracted("none", "Source unsupported.");
     mpt::proto::emit_done();
     return 1;
   }
 
-  mpt::disc::RvzReader reader;
   std::string err;
-  if (!reader.open(source_path, &err)) {
-    mpt::proto::emit_check(false, "RVZ open failed: " + err);
+  auto image = open_source_image(data_dir, source_path, &err);
+  if (!image) {
+    mpt::proto::emit_check(false, err);
     mpt::proto::emit_extracted("none", "Source unreadable.");
     mpt::proto::emit_done();
     return 1;
   }
 
-  const std::size_t part_idx = reader.metadata().partitions.size() > 1 ? 1u : 0u;
+  auto& reader = *image;
+  const std::size_t part_idx = reader.game_partition_index();
   mpt::disc::WiiFst fst;
-  if (!fst.load_from_rvz(reader, part_idx, &err)) {
+  if (!fst.load(reader, part_idx, &err)) {
     mpt::proto::emit_check(false, "Wii FST error: " + err);
     mpt::proto::emit_extracted("none", "Partition FST invalid.");
     mpt::proto::emit_done();
@@ -286,7 +298,7 @@ int cmd_files(const std::filesystem::path& data_dir,
     return 2;
   }
   if (source_path.empty() || !std::filesystem::is_regular_file(source_path)) {
-    mpt::proto::emit_error("Valid --source <path-to-rvz> is required.");
+    mpt::proto::emit_error("Valid --source <disc image> is required.");
     return 1;
   }
 
@@ -314,15 +326,16 @@ int cmd_files(const std::filesystem::path& data_dir,
     return 0;
   }
 
-  mpt::disc::RvzReader reader;
   std::string err;
-  if (!reader.open(source_path, &err)) {
-    mpt::proto::emit_error("Failed to open RVZ: " + err);
+  auto image = open_source_image(data_dir, source_path, &err);
+  if (!image) {
+    mpt::proto::emit_error("Failed to open the disc image: " + err);
     return 1;
   }
-  const std::size_t part_idx = reader.metadata().partitions.size() > 1 ? 1u : 0u;
+  auto& reader = *image;
+  const std::size_t part_idx = reader.game_partition_index();
   mpt::disc::WiiFst fst;
-  if (!fst.load_from_rvz(reader, part_idx, &err)) {
+  if (!fst.load(reader, part_idx, &err)) {
     mpt::proto::emit_error("Failed to read Wii FST: " + err);
     return 1;
   }
@@ -889,7 +902,7 @@ int cmd_code(const std::filesystem::path& data_dir,
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr,
-                 "Usage: zebes-build <check|files|code|--version> --data <dir> [--source <rvz>] [--target <fe|mp1|mp2|mp3|all>] [--poc-subset] [--jobs N]\n");
+                 "Usage: zebes-build <check|files|code|--version> --data <dir> [--source <rvz|wia|iso|wbfs|ciso>] [--wii-key <file>] [--target <fe|mp1|mp2|mp3|all>] [--poc-subset] [--jobs N]\n");
     return 2;
   }
 
@@ -916,6 +929,8 @@ int main(int argc, char** argv) {
       }
     } else if (std::strcmp(argv[i], "--source") == 0 && i + 1 < argc) {
       source_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--wii-key") == 0 && i + 1 < argc) {
+      g_wii_key = argv[++i];
     } else if (std::strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
       target = argv[++i];
     } else if (std::strcmp(argv[i], "--poc-subset") == 0) {

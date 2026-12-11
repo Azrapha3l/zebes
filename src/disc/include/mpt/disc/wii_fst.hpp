@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mpt/disc/rvz_reader.hpp"
+#include "mpt/disc/disc_image.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -21,7 +21,7 @@ struct WiiFstEntry {
 
 class WiiFst {
 public:
-  bool load_from_rvz(RvzReader& rvz, std::size_t partition_index, std::string* error_out = nullptr);
+  bool load(DiscImage& rvz, std::size_t partition_index, std::string* error_out = nullptr);
   bool parse(std::span<const std::uint8_t> fst_bytes,
              std::uint64_t main_dol_offset,
              std::string* error_out = nullptr);
@@ -33,7 +33,7 @@ public:
   const std::vector<WiiFstEntry>& entries() const noexcept { return m_entries; }
   std::optional<WiiFstEntry> find(std::string_view path) const;
 
-  bool extract_file(RvzReader& rvz,
+  bool extract_file(DiscImage& rvz,
                     std::size_t partition_index,
                     const WiiFstEntry& entry,
                     std::vector<std::uint8_t>& out_bytes,

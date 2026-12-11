@@ -172,7 +172,7 @@ bool ExtractedDisc::read(std::uint64_t offset, std::uint8_t* dst, std::uint32_t 
   return true;
 }
 
-bool extract_disc_partition(RvzReader& rvz, std::size_t part, const std::filesystem::path& root,
+bool extract_disc_partition(DiscImage& rvz, std::size_t part, const std::filesystem::path& root,
                             const std::function<void(const ExtractProgress&)>& progress, std::string* error_out) {
   std::error_code ec;
   std::filesystem::remove(root / kMarker, ec);
@@ -207,7 +207,7 @@ bool extract_disc_partition(RvzReader& rvz, std::size_t part, const std::filesys
   }
 
   WiiFst fst;
-  if (!fst.load_from_rvz(rvz, part, error_out)) {
+  if (!fst.load(rvz, part, error_out)) {
     return false;
   }
 

@@ -6,9 +6,9 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Your copy of Metroid Prime Trilogy (Nintendo Wii, R3ME01): .rvz or .wia disc image.",
+      "label": "Your copy of Metroid Prime Trilogy (Nintendo Wii, R3ME01): .rvz, .wia, .iso, .wbfs or .ciso disc image (.iso/.wbfs/.ciso also need your Wii common key file, e.g. BootMii keys.bin, in the install folder).",
       "formats": [
-        { "type": "file", "extensions": ["rvz", "wia"] }
+        { "type": "file", "extensions": ["rvz", "wia", "iso", "wbfs", "ciso"] }
       ]
     }
   ],

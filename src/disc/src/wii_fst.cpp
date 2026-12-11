@@ -22,7 +22,7 @@ bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
 
 } // namespace
 
-bool WiiFst::load_from_rvz(RvzReader& rvz, std::size_t partition_index, std::string* error_out) {
+bool WiiFst::load(DiscImage& rvz, std::size_t partition_index, std::string* error_out) {
   std::array<std::uint8_t, 0x440> boot_hdr{};
   if (!rvz.read_partition_data(partition_index, 0, boot_hdr.data(), boot_hdr.size(), error_out)) {
     return false;
@@ -142,7 +142,7 @@ std::optional<WiiFstEntry> WiiFst::find(std::string_view path) const {
   return std::nullopt;
 }
 
-bool WiiFst::extract_file(RvzReader& rvz,
+bool WiiFst::extract_file(DiscImage& rvz,
                           std::size_t partition_index,
                           const WiiFstEntry& entry,
                           std::vector<std::uint8_t>& out_bytes,

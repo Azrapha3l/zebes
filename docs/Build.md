@@ -57,10 +57,11 @@ powershell -ExecutionPolicy Bypass -File setup\pack_tools.ps1
 
 ## 4. Launcher & Preparer Workflow (`Zebes-Launcher`)
 
-Launch `Zebes-Launcher.exe` (or run headless CLI mode) to select a `Metroid Prime Trilogy` `.rvz` image, extract game files, recompile game modules (`mpt_<mod>.dll`), link `Zebes.exe` from `link-kit/`, and prepare Vulkan pipeline caches:
+Launch `Zebes-Launcher.exe` (or run headless CLI mode) to select a `Metroid Prime Trilogy` disc image (`.rvz`, `.wia`, or `.iso` / `.wbfs` / `.ciso` with your Wii common key file, see `GameVersions.md` section 4), extract game files, recompile game modules (`mpt_<mod>.dll`), link `Zebes.exe` from `link-kit/`, and prepare Vulkan pipeline caches:
 
 ```powershell
 Zebes-Launcher.exe --prepare --data <install-dir> --game=<path-to-rvz> --target fe
+Zebes-Launcher.exe --prepare --data <install-dir> --game=<path-to-wbfs> --wii-key <keys.bin> --target all
 Zebes-Launcher.exe --play --data <install-dir> --game fe
 ```
 

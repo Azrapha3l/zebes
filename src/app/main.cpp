@@ -8,7 +8,7 @@
 #include "mpt/disc/dol_image.hpp"
 #include "mpt/disc/static_module.hpp"
 #include "mpt/disc/extracted_disc.hpp"
-#include "mpt/disc/rvz_reader.hpp"
+#include "mpt/disc/disc_image.hpp"
 #include "mpt/gx/gx_async.hpp"
 #include "mpt/gx/gx_fifo.hpp"
 #include "mpt/gx/gx_soft_raster.hpp"
@@ -708,7 +708,7 @@ int main(int argc, char** argv) {
   // The disc: the game partition extracted next to the executable (`<data>/game`, written by
   // `zebes-build files`). Reading the original image directly is only a fallback for older installs.
   mpt::disc::ExtractedDisc extracted_disc;
-  mpt::disc::RvzReader rvz;
+  std::unique_ptr<mpt::disc::DiscImage> disc_image;
   std::function<bool(std::uint64_t, std::uint8_t*, std::uint32_t)> disc_read;
   std::vector<std::uint8_t> disc_header;
   std::string disc_source = "none";
@@ -731,12 +731,18 @@ int main(int argc, char** argv) {
   if (!disc_read) {
     const std::filesystem::path rvz_path = resolve_rvz_path(cli, data_dir);
     std::string rvz_err;
-    if (!rvz_path.empty() && rvz.open(rvz_path, &rvz_err) && rvz.metadata().partitions.size() > 1) {
-      disc_read = [&rvz](std::uint64_t offset, std::uint8_t* dst, std::uint32_t size) {
+    if (!rvz_path.empty()) {
+      mpt::disc::DiscOpenOptions disc_options;
+      disc_options.key_search_dirs = {data_dir};
+      disc_image = mpt::disc::open_disc_image(rvz_path, disc_options, &rvz_err);
+    }
+    if (disc_image && disc_image->partition_count() > 1) {
+      const std::size_t game_partition = disc_image->game_partition_index();
+      disc_read = [&disc_image, game_partition](std::uint64_t offset, std::uint8_t* dst, std::uint32_t size) {
         std::string err;
-        return rvz.read_partition_data(1, offset, dst, size, &err);
+        return disc_image->read_partition_data(game_partition, offset, dst, size, &err);
       };
-      disc_header.assign(rvz.metadata().disc_header.begin(), rvz.metadata().disc_header.end());
+      disc_header.assign(disc_image->disc_header().begin(), disc_image->disc_header().end());
       disc_source = "image";
       MPT_LOG_WARN(mpt::diag::LogCategory::Disc,
                    "Disc: no extracted game files in '{}'; reading '{}' directly (run `zebes-build files` to extract)",
