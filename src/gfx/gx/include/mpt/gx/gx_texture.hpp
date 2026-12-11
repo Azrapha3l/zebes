@@ -30,4 +30,15 @@ bool gx_decode_texture(std::uint32_t format, std::uint32_t width, std::uint32_t 
                        const std::uint8_t* tlut, std::uint32_t tlut_entries, std::uint32_t tlut_format,
                        std::vector<std::uint8_t>& rgba);
 
+// Encodes the texels of an EFB copy into the tiled big-endian layout the game reads from RAM, as
+// the hardware writes it (Dolphin's VideoBackends/Software/TextureEncoder.cpp, GPL-2.0-or-later).
+// `rgba` holds width*height texels as the texture decoder would read them back (the GPU copy
+// pass's output: single-channel formats replicate their channel, RA/RG/GB formats put the first
+// byte in alpha and the second in red). `copy_format` is the copy command's format (0 R4 .. 6
+// RGBA8 .. 12 GB8). Writes one entry per row of blocks into `rows` (blocks of a row
+// contiguous); `row_bytes` is the size of each. False for an unknown format.
+bool gx_encode_efb_copy(std::uint32_t copy_format, std::uint32_t width, std::uint32_t height,
+                        const std::uint8_t* rgba, std::vector<std::uint8_t>& rows, std::uint32_t& row_bytes,
+                        std::uint32_t& block_rows);
+
 } // namespace mpt::gx

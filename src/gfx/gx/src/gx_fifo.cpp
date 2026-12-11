@@ -169,7 +169,48 @@ float GxFifoProcessor::xf_float(std::uint16_t addr) const noexcept {
   return std::bit_cast<float>(xf_reg(addr));
 }
 
+void GxFifoProcessor::queue_copy_writeback(std::uint32_t dest, std::uint32_t stride, std::uint32_t row_bytes,
+                                           std::uint32_t block_rows, const std::uint8_t* rows) {
+  RamWrite w;
+  w.dest = dest;
+  w.stride = stride != 0u ? stride : row_bytes;
+  w.row_bytes = row_bytes;
+  w.block_rows = block_rows;
+  w.rows.assign(rows, rows + static_cast<std::size_t>(row_bytes) * block_rows);
+  const std::lock_guard<std::mutex> lock(m_ram_write_mutex);
+  m_ram_writes.push_back(std::move(w));
+  m_have_ram_writes.store(true, std::memory_order_release);
+}
+
+void GxFifoProcessor::apply_copy_writebacks() {
+  if (!m_have_ram_writes.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::vector<RamWrite> writes;
+  {
+    const std::lock_guard<std::mutex> lock(m_ram_write_mutex);
+    writes.swap(m_ram_writes);
+    m_have_ram_writes.store(false, std::memory_order_relaxed);
+  }
+  if (!m_mem_write) {
+    return;
+  }
+  for (const RamWrite& w : writes) {
+    for (std::uint32_t r = 0; r < w.block_rows; ++r) {
+      m_mem_write(w.dest + r * w.stride, w.rows.data() + static_cast<std::size_t>(r) * w.row_bytes, w.row_bytes);
+    }
+    ++m_copies_written_back;
+    const std::uint32_t end = w.dest + (w.block_rows - 1u) * w.stride + w.row_bytes;
+    for (auto& [addr, e] : m_gpu_copy_dims) {
+      if (addr < end && w.dest < addr + e.size) {
+        e.hash = hash_guest_range(addr, e.size);
+      }
+    }
+  }
+}
+
 void GxFifoProcessor::push_write(std::uint32_t size, std::uint32_t value) {
+  apply_copy_writebacks();
   if (size == 4u) {
     m_buffer.push_back(static_cast<std::uint8_t>((value >> 24) & 0xFFu));
     m_buffer.push_back(static_cast<std::uint8_t>((value >> 16) & 0xFFu));
@@ -191,6 +232,7 @@ void GxFifoProcessor::push_bytes(const std::uint8_t* data, std::size_t size) {
   if (size == 0u) {
     return;
   }
+  apply_copy_writebacks();
   m_buffer.insert(m_buffer.end(), data, data + size);
   m_stats.bytes_received += size;
   try_consume();
@@ -1428,6 +1470,7 @@ void GxFifoProcessor::handle_bp(std::uint32_t data) {
           c.dest = dest;
           c.format = ((val >> 4) & 7u) | (((val >> 3) & 1u) << 3);
           c.pixel_format = m_bp_regs[0x43u] & 7u;
+          c.stride = (m_bp_regs[0x4Du] & 0x3FFu) << 5;
           record_copy(dest, c.half ? std::max(c.width / 2u, 1u) : c.width,
                       c.half ? std::max(c.height / 2u, 1u) : c.height, val);
           // References to `dest` resolve to the GPU image at draw time, so draws after this copy

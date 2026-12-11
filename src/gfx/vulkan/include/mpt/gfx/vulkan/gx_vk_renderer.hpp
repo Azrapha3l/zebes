@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <deque>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -89,6 +90,18 @@ public:
   std::uint64_t rendered_draws() const noexcept { return m_rendered_draws; }
   std::uint64_t textures_uploaded() const noexcept { return m_textures_uploaded; }
   std::uint64_t efb_copies() const noexcept { return m_efb_copies_done; }
+
+  // EFB copies to RAM: small EFB -> texture copies (at most kMaxWritebackTexels texels, the
+  // pick and occlusion buffers games read back on the CPU, such as Metroid Prime 3's scan target
+  // pick) are read back once the GPU has made them and handed over encoded in the tiled layout the
+  // game reads (`row_bytes` per row of blocks, `rows` rows, each to be written at dest + row *
+  // stride). Called on the render thread, a few frames after the guest's copy. Not thread-safe:
+  // set before rendering starts.
+  using CopyWriteback = std::function<void(const mpt::gx::GxEfbCopy& copy, const std::uint8_t* rows,
+                                           std::uint32_t row_bytes, std::uint32_t block_rows)>;
+  static constexpr std::uint32_t kMaxWritebackTexels = 64u * 64u;
+  void set_copy_writeback(CopyWriteback cb) { m_copy_writeback = std::move(cb); }
+  std::uint64_t copies_written_back() const noexcept { return m_copies_written_back; }
 
   // Smooth Motion (gx_smooth_motion.hpp): between guest frames, the newest frame is drawn again
   // with each draw's matrices blended toward the frame before, once per presentation. Any thread.
@@ -208,11 +221,20 @@ private:
     void* mapped = nullptr;
     VkDeviceSize size = 0;
   };
+  // An EFB copy read back into Slot::copy_readback (scaled image rows, RGBA8).
+  struct CopyReadback {
+    mpt::gx::GxEfbCopy copy;
+    VkDeviceSize offset = 0;
+    std::uint32_t width = 0, height = 0; // copy image (EFB scale)
+    std::uint32_t scale = 1;
+  };
   struct Slot {
     GpuBuffer vertices;
     GpuBuffer tevs;
     GpuBuffer xf;
     GpuBuffer staging;
+    GpuBuffer copy_readback;
+    std::vector<CopyReadback> readbacks; // recorded with this slot's last frame
     VkDescriptorPool pool = VK_NULL_HANDLE;
   };
 
@@ -227,6 +249,13 @@ private:
   VkPipeline create_blit_pipeline(VkFormat color_format);
   void begin_efb(VkCommandBuffer cmd, bool clear, const std::array<float, 4>& color);
   void run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy);
+  // EFB copies to RAM: whether `copy` is written back, recording its readback, and handing the
+  // readbacks of a slot whose fence has signalled to m_copy_writeback.
+  bool wants_writeback(const mpt::gx::GxEfbCopy& copy) const noexcept;
+  void record_readback(VkCommandBuffer cmd, Slot& slot, const mpt::gx::GxEfbCopy& copy, VkDeviceSize& offset);
+  void deliver_readbacks(Slot& slot);
+  CopyWriteback m_copy_writeback;
+  std::uint64_t m_copies_written_back = 0;
 
   VkDevice m_device = VK_NULL_HANDLE;
   VmaAllocator m_vma = nullptr;

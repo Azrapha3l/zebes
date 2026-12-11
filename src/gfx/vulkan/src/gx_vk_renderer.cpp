@@ -1,4 +1,5 @@
 #include "mpt/gfx/vulkan/gx_vk_renderer.hpp"
+#include "mpt/gx/gx_texture.hpp"
 #include "mpt/diagnostics/log.hpp"
 #include "mpt/platform/platform.hpp"
 
@@ -803,6 +804,8 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
       destroy_buffer(slot.tevs);
       destroy_buffer(slot.xf);
       destroy_buffer(slot.staging);
+      destroy_buffer(slot.copy_readback);
+      slot.readbacks.clear();
       destroy_buffer(m_readback);
       if (slot.pool != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(dev, slot.pool, nullptr);
@@ -1278,11 +1281,91 @@ void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& c
   ++m_efb_copies_done;
 }
 
+bool GxVulkanRenderer::wants_writeback(const mpt::gx::GxEfbCopy& copy) const noexcept {
+  const std::uint32_t w = copy.half ? std::max(copy.width / 2u, 1u) : copy.width;
+  const std::uint32_t h = copy.half ? std::max(copy.height / 2u, 1u) : copy.height;
+  return m_copy_writeback && w * h <= kMaxWritebackTexels && m_copy_images.count(copy.dest) != 0u;
+}
+
+void GxVulkanRenderer::record_readback(VkCommandBuffer cmd, Slot& slot, const mpt::gx::GxEfbCopy& copy,
+                                       VkDeviceSize& offset) {
+  const auto it = m_copy_images.find(copy.dest);
+  if (it == m_copy_images.end() || slot.copy_readback.buffer == VK_NULL_HANDLE) {
+    return;
+  }
+  const GpuImage& img = it->second;
+  const VkDeviceSize bytes = static_cast<VkDeviceSize>(img.width) * img.height * 4u;
+  if (offset + bytes > slot.copy_readback.size) {
+    return;
+  }
+  image_barrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, kColorAccess,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+  VkBufferImageCopy region{};
+  region.bufferOffset = offset;
+  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.imageExtent = {img.width, img.height, 1u};
+  vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot.copy_readback.buffer, 1,
+                         &region);
+  image_barrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+  CopyReadback rb;
+  rb.copy = copy;
+  rb.offset = offset;
+  rb.width = img.width;
+  rb.height = img.height;
+  rb.scale = m_efb_scale;
+  slot.readbacks.push_back(rb);
+  offset += bytes;
+}
+
+void GxVulkanRenderer::deliver_readbacks(Slot& slot) {
+  if (slot.readbacks.empty()) {
+    return;
+  }
+  if (m_copy_writeback && slot.copy_readback.mapped != nullptr) {
+    vmaInvalidateAllocation(m_vma, slot.copy_readback.alloc, 0, VK_WHOLE_SIZE);
+    std::vector<std::uint8_t> texels;
+    std::vector<std::uint8_t> rows;
+    for (const CopyReadback& rb : slot.readbacks) {
+      const mpt::gx::GxEfbCopy& c = rb.copy;
+      const std::uint32_t w = c.half ? std::max(c.width / 2u, 1u) : c.width;
+      const std::uint32_t h = c.half ? std::max(c.height / 2u, 1u) : c.height;
+      // The copy image is the copy at EFB scale: take the centre sample of each native texel.
+      const auto* src = static_cast<const std::uint8_t*>(slot.copy_readback.mapped) + rb.offset;
+      texels.resize(static_cast<std::size_t>(w) * h * 4u);
+      // An RGBA6 EFB keeps 6 bits per channel: the hardware reads them back widened to 8 bits.
+      const bool rgba6 = c.pixel_format == 1u && !c.intensity;
+      for (std::uint32_t y = 0; y < h; ++y) {
+        const std::uint32_t sy = std::min(y * rb.scale + rb.scale / 2u, rb.height - 1u);
+        for (std::uint32_t x = 0; x < w; ++x) {
+          const std::uint32_t sx = std::min(x * rb.scale + rb.scale / 2u, rb.width - 1u);
+          const std::uint8_t* p = src + (static_cast<std::size_t>(sy) * rb.width + sx) * 4u;
+          std::uint8_t* d = &texels[(static_cast<std::size_t>(y) * w + x) * 4u];
+          for (int k = 0; k < 4; ++k) {
+            d[k] = rgba6 ? static_cast<std::uint8_t>((p[k] & 0xFCu) | (p[k] >> 6)) : p[k];
+          }
+        }
+      }
+      std::uint32_t row_bytes = 0;
+      std::uint32_t block_rows = 0;
+      if (mpt::gx::gx_encode_efb_copy(c.format, w, h, texels.data(), rows, row_bytes, block_rows)) {
+        m_copy_writeback(c, rows.data(), row_bytes, block_rows);
+        ++m_copies_written_back;
+      }
+    }
+  }
+  slot.readbacks.clear();
+}
+
 void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
   if (m_device == VK_NULL_HANDLE || slot_index >= m_slots.size()) {
     return;
   }
   ++m_frame_counter;
+  // This slot's fence has signalled: the EFB copies its last frame read back are complete.
+  deliver_readbacks(m_slots[slot_index]);
   if (const std::uint32_t want = m_requested_scale.load(std::memory_order_relaxed); want != m_efb_scale) {
     if (!rescale_efb(want)) {
       m_requested_scale.store(m_efb_scale, std::memory_order_relaxed);
@@ -1486,7 +1569,7 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
       GpuImage img;
       if (!create_image(kEfbColorFormat, sw, sh,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                            VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT, img)) {
         continue;
       }
@@ -1610,6 +1693,20 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
     last_set = set;
   }
 
+  // EFB copies to RAM (not for in-between frames, which repeat the newest frame's copies).
+  VkDeviceSize readback_offset = 0;
+  bool readbacks = false;
+  if (!interp && m_copy_writeback) {
+    VkDeviceSize bytes = 0;
+    for (const CopyPass& cp : frame->copies) {
+      if (wants_writeback(cp.copy)) {
+        const GpuImage& img = m_copy_images.find(cp.copy.dest)->second;
+        bytes += static_cast<VkDeviceSize>(img.width) * img.height * 4u;
+      }
+    }
+    readbacks = bytes != 0u && ensure_buffer(slot.copy_readback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+  }
+
   // 5. Render into the EFB, with the EFB copies between draws.
   image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT,
                 first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1630,6 +1727,9 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
       const auto& cp = pass.copy;
       vkCmdEndRendering(cmd);
       run_copy(cmd, cp);
+      if (readbacks && wants_writeback(cp)) {
+        record_readback(cmd, slot, cp, readback_offset);
+      }
       // Depth written before the copy is read/written after it.
       image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepthStages, kDepthAccess, kDepthStages, kDepthAccess);

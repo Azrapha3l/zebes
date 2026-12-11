@@ -3038,6 +3038,66 @@ MPT_TEST(gx_texture_decodes_rgb5a3_i8_and_cmpr) {
   MPT_CHECK_EQ(rgba[1], 255u);
 }
 
+MPT_TEST(gx_encode_efb_copy_round_trips_through_the_decoder) {
+  // EFB copies to RAM (the 32x32 pick copies Metroid Prime 3's scan visor reads back): A8 / Z8
+  // copies use the I8 layout, RGBA8 the AR/GB block halves, RGB565 the 16-bit layout.
+  std::vector<std::uint8_t> texels(16u * 8u * 4u);
+  for (std::size_t i = 0; i < texels.size(); ++i) {
+    texels[i] = static_cast<std::uint8_t>(i * 7u + 3u);
+  }
+  std::vector<std::uint8_t> rows;
+  std::uint32_t row_bytes = 0, block_rows = 0;
+  std::vector<std::uint8_t> rgba;
+
+  // A8 (copy format 7): one byte per texel, 8x4 tiles; decoded as I8 the red channel comes back.
+  MPT_CHECK(mpt::gx::gx_encode_efb_copy(7u, 16u, 8u, texels.data(), rows, row_bytes, block_rows));
+  MPT_CHECK_EQ(row_bytes, 64u);
+  MPT_CHECK_EQ(block_rows, 2u);
+  MPT_CHECK(mpt::gx::gx_decode_texture(1u, 16u, 8u, rows.data(), nullptr, 0u, 0u, rgba));
+  for (std::size_t t = 0; t < 16u * 8u; ++t) {
+    MPT_CHECK_EQ(rgba[t * 4u], texels[t * 4u]);
+  }
+
+  // RGBA8 (copy format 6).
+  MPT_CHECK(mpt::gx::gx_encode_efb_copy(6u, 16u, 8u, texels.data(), rows, row_bytes, block_rows));
+  MPT_CHECK_EQ(row_bytes, 4u * 64u);
+  MPT_CHECK(mpt::gx::gx_decode_texture(6u, 16u, 8u, rows.data(), nullptr, 0u, 0u, rgba));
+  MPT_CHECK(rgba == texels);
+
+  // RGB565 (copy format 4): values already on the 5/6-bit grid survive.
+  std::vector<std::uint8_t> c565(4u * 4u * 4u, 0u);
+  c565[0] = 255u;
+  c565[1] = 0u;
+  c565[2] = 255u;
+  c565[3] = 255u;
+  MPT_CHECK(mpt::gx::gx_encode_efb_copy(4u, 4u, 4u, c565.data(), rows, row_bytes, block_rows));
+  MPT_CHECK_EQ(rows[0], 0xF8u);
+  MPT_CHECK_EQ(rows[1], 0x1Fu);
+  MPT_CHECK(!mpt::gx::gx_encode_efb_copy(13u, 4u, 4u, c565.data(), rows, row_bytes, block_rows));
+
+  // The renderer's readback reaches guest memory through the GX processor, which writes each row
+  // of blocks at dest + row * stride before its next commands.
+  std::vector<std::uint8_t> ram(0x400, 0xEEu);
+  mpt::gx::GxFifoProcessor fifo;
+  fifo.set_memory_writer([&ram](std::uint32_t addr, const std::uint8_t* src, std::uint32_t size) {
+    if (addr + size > ram.size()) {
+      return false;
+    }
+    std::memcpy(ram.data() + addr, src, size);
+    return true;
+  });
+  const std::uint8_t two_rows[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  fifo.queue_copy_writeback(0x100u, 0x40u, 4u, 2u, two_rows);
+  MPT_CHECK_EQ(ram[0x100], 0xEEu);
+  fifo.push_write(1u, 0u); // GX NOP
+  MPT_CHECK_EQ(fifo.copies_written_back(), 1u);
+  MPT_CHECK_EQ(ram[0x100], 1u);
+  MPT_CHECK_EQ(ram[0x103], 4u);
+  MPT_CHECK_EQ(ram[0x104], 0xEEu);
+  MPT_CHECK_EQ(ram[0x140], 5u);
+  MPT_CHECK_EQ(ram[0x143], 8u);
+}
+
 MPT_TEST(extracted_disc_maps_partition_offsets_to_files) {
   namespace fs = std::filesystem;
   const fs::path root = fs::temp_directory_path() / "mpt_test_extracted_disc";

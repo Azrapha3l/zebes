@@ -488,6 +488,14 @@ int main(int argc, char** argv) {
     std::memcpy(dst, ptr, size);
     return true;
   });
+  gx_fifo.set_memory_writer([&mem](std::uint32_t addr, const std::uint8_t* src, std::uint32_t size) {
+    std::uint8_t* ptr = mem.translate_ram(addr, size);
+    if (ptr == nullptr) {
+      return false;
+    }
+    std::memcpy(ptr, src, size);
+    return true;
+  });
   // --dump-frames: rasterize every n-th presented frame on the CPU and write it as a PPM.
   std::atomic<std::uint64_t> frames_dumped{0};
   if (!cli.dump_frames_dir.empty()) {
@@ -1160,6 +1168,16 @@ int main(int argc, char** argv) {
   // frames) and performs EFB -> texture copies itself.
   gx_fifo.set_decode_textures(true);
   gx_fifo.set_gpu_efb_copies(true);
+  // EFB copies to RAM for the small copies games read back on the CPU (Metroid Prime 3 picks its
+  // scan target from 32x32 copies around the reticle; PrimeHack's AutoEFB turns Dolphin's
+  // "EFB copies to RAM" on in the Scan visor for it).
+  gx_renderer.set_copy_writeback([&gx_fifo](const mpt::gx::GxEfbCopy& copy, const std::uint8_t* rows,
+                                            std::uint32_t row_bytes, std::uint32_t block_rows) {
+    gx_fifo.queue_copy_writeback(copy.dest, copy.stride, row_bytes, block_rows, rows);
+    MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Info, "gx_efb_copy_to_ram", copy.dest,
+                  "EFB copy to RAM: 0x{:08X} {}x{} format {} pixel format {}", copy.dest, copy.width, copy.height,
+                  copy.format, copy.pixel_format);
+  });
   // Vertex transform, lighting and texgens run in gx.vert, unless frames are dumped (the CPU
   // reference rasterizer needs transformed vertices) or --cpu-transform asks for the CPU path.
   gx_fifo.set_gpu_transform(cli.dump_frames_dir.empty() && !cli.cpu_transform);
@@ -1334,6 +1352,7 @@ int main(int argc, char** argv) {
     dispatcher.reset_run_state();
     dispatcher.set_call_budget(0);
     dispatcher.set_trace_enabled(cli.trace_calls);
+    dispatcher.set_profile_range(cli.profile_lo, cli.profile_hi);
     mpt::rt::SdkHleManager::set_wpad_forced_buttons(cli.wpad_hold, cli.wpad_pulse);
     start_guest_clock(!cli.deterministic);
     if (!cli.gx_sync && !cli.deterministic) {
@@ -1430,6 +1449,21 @@ int main(int argc, char** argv) {
                    "Guest stopped: calls={} halt='{}' xfb_copies={} missing_targets={}",
                    dispatcher.total_calls(), dispatcher.halt_reason(),
                    guest_xfb_copies.load(std::memory_order_relaxed), dispatcher.missing_target_count());
+      if (cli.profile_hi > cli.profile_lo) {
+        // --profile-range in a windowed or hidden run: per-target call counts for the whole run.
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> prof(dispatcher.profile_counts().begin(),
+                                                                   dispatcher.profile_counts().end());
+        std::sort(prof.begin(), prof.end());
+        const std::filesystem::path out = data_dir / "call_profile.txt";
+        if (std::FILE* f = std::fopen(out.string().c_str(), "w")) {
+          for (const auto& [addr, count] : prof) {
+            std::fprintf(f, "0x%08X %llu\n", addr, static_cast<unsigned long long>(count));
+          }
+          std::fclose(f);
+        }
+        MPT_LOG_INFO(mpt::diag::LogCategory::OS, "Call profile: {} targets written to {}", prof.size(),
+                     out.string());
+      }
     }
   };
   bool guest_end_logged = false;

@@ -212,4 +212,84 @@ bool gx_decode_texture(std::uint32_t format, std::uint32_t width, std::uint32_t 
   return true;
 }
 
+bool gx_encode_efb_copy(std::uint32_t copy_format, std::uint32_t width, std::uint32_t height,
+                        const std::uint8_t* rgba, std::vector<std::uint8_t>& rows, std::uint32_t& row_bytes,
+                        std::uint32_t& block_rows) {
+  // Block size and bits per texel of the copy formats (Dolphin: SetBlockDimensions per format).
+  std::uint32_t bw = 0, bh = 0, bits = 0;
+  switch (copy_format) {
+  case 0u: bw = 8; bh = 8; bits = 4; break;                                         // R4 / Z4
+  case 1u: case 2u: case 7u: case 8u: case 9u: case 10u: bw = 8; bh = 4; bits = 8; break; // R8, RA4, A8, G8, B8
+  case 3u: case 4u: case 5u: case 11u: case 12u: bw = 4; bh = 4; bits = 16; break;  // RA8, RGB565, RGB5A3, RG8, GB8
+  case 6u: bw = 4; bh = 4; bits = 32; break;                                        // RGBA8 / Z24X8
+  default: return false;
+  }
+  if (width == 0u || height == 0u || rgba == nullptr) {
+    return false;
+  }
+  const std::uint32_t bx_count = (width + bw - 1u) / bw;
+  block_rows = (height + bh - 1u) / bh;
+  const std::uint32_t block_bytes = bw * bh * bits / 8u;
+  row_bytes = bx_count * block_bytes;
+  rows.assign(static_cast<std::size_t>(row_bytes) * block_rows, 0u);
+  // Texels past the copy rectangle (a partial last block) repeat the nearest edge texel.
+  const auto texel = [&](std::uint32_t x, std::uint32_t y) {
+    x = x < width ? x : width - 1u;
+    y = y < height ? y : height - 1u;
+    return rgba + (static_cast<std::size_t>(y) * width + x) * 4u;
+  };
+  // Quantizes an 8-bit channel to `n` bits (the copy pass stored the n-bit value scaled to 0..255).
+  const auto q = [](std::uint8_t v, std::uint32_t n) {
+    const std::uint32_t max = (1u << n) - 1u;
+    return (static_cast<std::uint32_t>(v) * max + 127u) / 255u;
+  };
+  for (std::uint32_t by = 0; by < block_rows; ++by) {
+    for (std::uint32_t bx = 0; bx < bx_count; ++bx) {
+      std::uint8_t* blk = rows.data() + static_cast<std::size_t>(by) * row_bytes + bx * block_bytes;
+      for (std::uint32_t ty = 0; ty < bh; ++ty) {
+        for (std::uint32_t tx = 0; tx < bw; ++tx) {
+          const std::uint8_t* t = texel(bx * bw + tx, by * bh + ty);
+          const std::uint32_t i = ty * bw + tx;
+          switch (copy_format) {
+          case 0u: // two texels per byte, the first in the high nibble
+            blk[i / 2u] = static_cast<std::uint8_t>(blk[i / 2u] | (q(t[0], 4) << ((i & 1u) != 0u ? 0u : 4u)));
+            break;
+          case 2u: // RA4: alpha in the high nibble
+            blk[i] = static_cast<std::uint8_t>((q(t[3], 4) << 4) | q(t[0], 4));
+            break;
+          case 3u: case 11u: case 12u: // RA8 / RG8 / GB8: [alpha slot, red slot]
+            blk[i * 2u] = t[3];
+            blk[i * 2u + 1u] = t[0];
+            break;
+          case 4u: {
+            const std::uint32_t v = (q(t[0], 5) << 11) | (q(t[1], 6) << 5) | q(t[2], 5);
+            blk[i * 2u] = static_cast<std::uint8_t>(v >> 8);
+            blk[i * 2u + 1u] = static_cast<std::uint8_t>(v);
+            break;
+          }
+          case 5u: {
+            const std::uint32_t a = q(t[3], 3);
+            const std::uint32_t v = a == 7u ? 0x8000u | (q(t[0], 5) << 10) | (q(t[1], 5) << 5) | q(t[2], 5)
+                                            : (a << 12) | (q(t[0], 4) << 8) | (q(t[1], 4) << 4) | q(t[2], 4);
+            blk[i * 2u] = static_cast<std::uint8_t>(v >> 8);
+            blk[i * 2u + 1u] = static_cast<std::uint8_t>(v);
+            break;
+          }
+          case 6u: // AR pairs in the first 32 bytes, GB pairs in the next 32
+            blk[i * 2u] = t[3];
+            blk[i * 2u + 1u] = t[0];
+            blk[32u + i * 2u] = t[1];
+            blk[32u + i * 2u + 1u] = t[2];
+            break;
+          default: // 8-bit single channel (R8, A8, G8, B8; Z8, Z8M, Z8L for depth copies)
+            blk[i] = t[0];
+            break;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 } // namespace mpt::gx

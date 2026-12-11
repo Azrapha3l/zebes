@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -197,6 +198,7 @@ struct GxEfbCopy {
   std::uint32_t dest = 0;         // physical address of the texture
   std::uint32_t format = 6;       // copy format (command bits 4-6 and 3): 0 R4 ... 6 RGBA8 ... 12 GB8
   std::uint32_t pixel_format = 0; // EFB pixel format (BP 0x43 bits 0-2): 1 RGBA6_Z24, 3 Z24 (depth copy)
+  std::uint32_t stride = 0;       // destination bytes per row of blocks (BP 0x4D, in 32-byte lines)
 };
 
 // Texture `format` of a reference to a GPU EFB copy (no pixels: the GPU renderer owns the image).
@@ -264,6 +266,7 @@ using PeTokenCallback = std::function<void(std::uint16_t token, bool raise_irq)>
 using XfbCopyCallback = std::function<void(GxFrameSnapshot& frame)>;
 // Copies `size` bytes of guest memory at physical/effective `addr` into `dst`; false if unmapped.
 using MemoryReadFn = std::function<bool(std::uint32_t addr, std::uint8_t* dst, std::uint32_t size)>;
+using MemoryWriteFn = std::function<bool(std::uint32_t addr, const std::uint8_t* src, std::uint32_t size)>;
 
 class GxFifoProcessor {
 public:
@@ -279,6 +282,15 @@ public:
   void set_xfb_copy_callback(XfbCopyCallback cb) { m_xfb_copy_cb = std::move(cb); }
   // Needed for display lists (CALL_DL), indexed XF loads and indexed vertex attributes.
   void set_memory_reader(MemoryReadFn fn) { m_mem_read = std::move(fn); }
+  // EFB copies to RAM: writes guest memory (physical addresses) for queue_copy_writeback.
+  void set_memory_writer(MemoryWriteFn fn) { m_mem_write = std::move(fn); }
+  // Any thread: the encoded texels of a GPU EFB copy (`block_rows` rows of `row_bytes`, row r at
+  // dest + r * stride). Applied by the processing thread before its next commands, which then
+  // re-hashes the GPU copies the write overlaps: the written-back bytes are the copy's own, not
+  // the game rewriting the texture.
+  void queue_copy_writeback(std::uint32_t dest, std::uint32_t stride, std::uint32_t row_bytes,
+                            std::uint32_t block_rows, const std::uint8_t* rows);
+  std::uint64_t copies_written_back() const noexcept { return m_copies_written_back; }
   // Texture replacement (HD packs): asked for each decoded texture until it answers None or
   // Ready; Pending asks again on later uses. Called on the processing thread.
   using TextureReplacer = std::function<GxReplaceResult(const GxTextureSource&, GxReplacement&)>;
@@ -360,6 +372,16 @@ private:
   PeTokenCallback m_pe_token_cb;
   XfbCopyCallback m_xfb_copy_cb;
   MemoryReadFn m_mem_read;
+  MemoryWriteFn m_mem_write;
+  struct RamWrite {
+    std::uint32_t dest = 0, stride = 0, row_bytes = 0, block_rows = 0;
+    std::vector<std::uint8_t> rows;
+  };
+  void apply_copy_writebacks();
+  std::mutex m_ram_write_mutex;
+  std::vector<RamWrite> m_ram_writes;
+  std::atomic<bool> m_have_ram_writes{false};
+  std::uint64_t m_copies_written_back = 0;
   bool m_decode_textures = false;
   bool m_gpu_transform = false;
   std::vector<GxRawVertex> m_pending_raw;
