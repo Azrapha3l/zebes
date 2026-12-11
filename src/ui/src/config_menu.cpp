@@ -342,7 +342,7 @@ void ConfigMenu::draw_menu_overlay(float scale,
   ImGui::PopFont();
   ImGui::SameLine();
   ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10.0f * scale);
-  ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.18f, 1.0f), "  //  MPT RECOMP");
+  ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.18f, 1.0f), "  //  ZEBES");
 
   // Top-right close X button
   {
@@ -450,6 +450,46 @@ void ConfigMenu::draw_menu_overlay(float scale,
   const auto prompt_fam = mpt::input::resolve_prompt_family(cfg.button_prompt_style, active_fam);
   ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 0.9f), "%s",
                      prompt_footer_text(prompt_fam, input.last_input_was_gamepad() || input.has_active_controller()));
+
+  // Quit Game (bottom right), with a confirmation.
+  {
+    const char* quit_label = "Quit Game";
+    const float quit_w = ImGui::CalcTextSize(quit_label).x + ImGui::GetStyle().FramePadding.x * 4.0f;
+    ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - quit_w);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().FramePadding.y);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.62f, 0.18f, 1.0f));
+    if (ImGui::Button(quit_label, ImVec2(quit_w, 0.0f))) {
+      ImGui::OpenPopup("##quit_confirm");
+    }
+    ImGui::PopStyleColor();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("##quit_confirm", nullptr,
+                               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
+      ImGui::PushFont(m_font_header);
+      ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 1.0f), "QUIT GAME?");
+      ImGui::PopFont();
+      ImGui::TextUnformatted("Progress since your last save is lost.");
+      ImGui::Spacing();
+      const ImVec2 bsize(160.0f * scale, 0.0f);
+      if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+      }
+      if (ImGui::Button("Keep Playing", bsize) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+          ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::SameLine();
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.62f, 0.18f, 1.0f));
+      if (ImGui::Button("Quit", bsize)) {
+        m_quit_requested = true;
+        ImGui::CloseCurrentPopup();
+        set_open(false, cfg, config_path); // saves settings like closing the menu
+      }
+      ImGui::PopStyleColor();
+      ImGui::EndPopup();
+    }
+  }
 
   // Controller B / Cancel closes menu when not inside popup
   if (!any_popup && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&

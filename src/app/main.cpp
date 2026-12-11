@@ -121,6 +121,8 @@ struct CliOptions {
     bool look = false;       // ",l" suffix: sets the dual-stick camera stick (Metroid Prime)
     bool has_buttons = false; // ",b<hex>" suffix: holds these Wii Remote buttons until the next ",b" step
     std::uint16_t buttons = 0;
+    bool has_pad = false;     // ",g<hex>" suffix: holds these controller buttons (pad_mask) until the next ",g" step
+    std::uint32_t pad = 0;
   };
   std::vector<PointerStep> wpad_script;
   std::vector<std::uint32_t> dump_batches; // --dump-batches n1,n2,..: also write each dumped frame cut after n batches
@@ -221,6 +223,10 @@ CliOptions parse_cli(int argc, char** argv) {
         if (e != nullptr && e[0] == ',' && e[1] == 'b') {
           step.has_buttons = true;
           step.buttons = static_cast<std::uint16_t>(std::strtoul(e + 2, &e, 16));
+        }
+        if (e != nullptr && e[0] == ',' && e[1] == 'g') {
+          step.has_pad = true;
+          step.pad = static_cast<std::uint32_t>(std::strtoul(e + 2, &e, 16));
         }
         opts.wpad_script.push_back(step);
         p = (e != nullptr && *e == ';') ? e + 1 : nullptr;
@@ -1222,7 +1228,7 @@ int main(int argc, char** argv) {
   std::filesystem::path report_cpu_dir;
   std::atomic<bool> report_cpu_pending{false};
   gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame, &write_snapshot, &report_mutex,
-                                 &report_cpu_dir, &report_cpu_pending, &gx_feeder, &mmio](mpt::gx::GxFrameSnapshot& snap) {
+                                 &report_cpu_dir, &report_cpu_pending, &gx_feeder, &mmio, &mem](mpt::gx::GxFrameSnapshot& snap) {
     dump_frame(snap);
     if (report_cpu_pending.exchange(false, std::memory_order_acq_rel)) {
       std::filesystem::path dir;
@@ -1232,6 +1238,11 @@ int main(int argc, char** argv) {
       }
       mpt::gx::gx_expand_vertices(snap); // the CPU reference render needs transformed vertices
       write_snapshot(dir, snap);
+      // Guest RAM at the same frame (game state for the investigation), as --dump-ram writes it.
+      const auto m1 = mem.mem1();
+      const auto m2 = mem.mem2();
+      mpt::platform::atomic_write_file(dir / "mem1.bin", std::span<const std::uint8_t>(m1.data(), m1.size()));
+      mpt::platform::atomic_write_file(dir / "mem2.bin", std::span<const std::uint8_t>(m2.data(), m2.size()));
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report: guest frame {} ({} draws) -> '{}'", snap.frame_index,
                    snap.batches.size(), dir.string());
     }
@@ -1474,6 +1485,10 @@ int main(int argc, char** argv) {
   };
 
   while (running) {
+    if (menu.quit_requested()) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Quit Game chosen in the F1 menu.");
+      break;
+    }
     SDL_Event ev{};
     while (SDL_PollEvent(&ev)) {
       if (ev.type == SDL_EVENT_QUIT) {
@@ -1520,6 +1535,17 @@ int main(int argc, char** argv) {
       pad_buttons |= pad.dpad_right ? pm::kDpadRight : 0u;
       pad_buttons |= pad.left_stick_click ? pm::kLs : 0u;
       pad_buttons |= pad.right_stick_click ? pm::kRs : 0u;
+      if (!cli.wpad_script.empty()) {
+        // Scripted controller buttons (",g" steps) for headless runs of the controller layouts.
+        const std::uint64_t guest_frame = guest_xfb_copies.load(std::memory_order_relaxed);
+        std::uint32_t scripted = 0;
+        for (const auto& step : cli.wpad_script) {
+          if (step.has_pad && !step.by_texture && !step.by_press && step.frame <= guest_frame) {
+            scripted = step.pad;
+          }
+        }
+        pad_buttons |= scripted;
+      }
       auto& prime = mpt::rt::PrimeControls::instance();
       const bool prime_mp3 = game_module == "mp3";
       const bool prime_layout =
