@@ -362,9 +362,27 @@ std::vector<std::string> exec_relaunch_args(int argc, char** argv, const std::st
   return args;
 }
 
-} // namespace
+// What outlives one boot of a guest: the SDL window. An OSExec (the Trilogy menu starting a game)
+// tears the guest, renderer, UI and audio down and boots the requested game in the same window.
+struct HostSession {
+  SDL_Window* window = nullptr;
+  bool sdl_up = false;
+  std::vector<std::string> next_args; // set when the session ends in an in-process OSExec reboot
+  void close() {
+    if (window != nullptr) {
+      SDL_DestroyWindow(window);
+      window = nullptr;
+    }
+    if (sdl_up) {
+      SDL_Quit();
+      sdl_up = false;
+    }
+  }
+};
 
-int main(int argc, char** argv) {
+constexpr int kRebootSession = -0x5EB007;
+
+int run_session(int argc, char** argv, HostSession& host) {
   const CliOptions cli = parse_cli(argc, argv);
   if (cli.version) {
     std::printf("Zebes %s gamelib=%s gamebuild=%s\n",
@@ -1102,10 +1120,13 @@ int main(int argc, char** argv) {
 
   // Controllers keep working when the window is not focused (as after a relaunch into a game).
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-  if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
-    MPT_LOG_FATAL(mpt::diag::LogCategory::Core, "SDL_Init failed: {}", SDL_GetError());
-    mpt::diag::shutdown_logging();
-    return 1;
+  if (!host.sdl_up) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD | SDL_INIT_AUDIO)) {
+      MPT_LOG_FATAL(mpt::diag::LogCategory::Core, "SDL_Init failed: {}", SDL_GetError());
+      mpt::diag::shutdown_logging();
+      return 1;
+    }
+    host.sdl_up = true;
   }
 
   SDL_WindowFlags win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -1113,14 +1134,13 @@ int main(int argc, char** argv) {
     win_flags |= SDL_WINDOW_HIDDEN;
   }
 
-  SDL_Window* window = SDL_CreateWindow(
-      "Zebes",
-      cfg.window_width,
-      cfg.window_height,
-      win_flags);
+  if (host.window == nullptr) {
+    host.window = SDL_CreateWindow("Zebes", cfg.window_width, cfg.window_height, win_flags);
+  }
+  SDL_Window* window = host.window;
   if (!window) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::Core, "SDL_CreateWindow failed: {}", SDL_GetError());
-    SDL_Quit();
+    host.close();
     mpt::diag::shutdown_logging();
     return 1;
   }
@@ -1145,8 +1165,7 @@ int main(int argc, char** argv) {
   if (!vk_ok) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::Vulkan, "Vulkan initialization failed: {}", vk_err);
     input.shutdown();
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    host.close();
     mpt::diag::shutdown_logging();
     return 1;
   }
@@ -1159,8 +1178,7 @@ int main(int argc, char** argv) {
     vk.shutdown();
     audio.shutdown();
     input.shutdown();
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    host.close();
     mpt::diag::shutdown_logging();
     return 1;
   }
@@ -1324,8 +1342,7 @@ int main(int argc, char** argv) {
     vk.shutdown();
     audio.shutdown();
     input.shutdown();
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    host.close();
     mpt::diag::shutdown_logging();
     return 1;
   }
@@ -1946,10 +1963,14 @@ int main(int argc, char** argv) {
   vk.shutdown();
   input.shutdown();
   audio.shutdown();
-  wav.close(); // before an OSExec relaunch opens the same file
+  wav.close(); // before an OSExec reboot opens the same file
   game_mod.unload();
-  SDL_DestroyWindow(window);
-  SDL_Quit();
+  // An OSExec from the windowed runtime boots the requested game in this window (below); anything
+  // else closes it.
+  const auto& exec_req = mpt::rt::SdkHleManager::exec_request();
+  if (!exec_req.requested || cli.smoke_test || mpt::rt::SdkHleManager::module_for_dol(exec_req.dol_name).empty()) {
+    host.close();
+  }
   // Run-only command-line overrides are not saved.
   if (cli.internal_resolution > 0 || cli.rescale_to > 0) {
     cfg.internal_resolution = saved_cfg.internal_resolution;
@@ -1990,11 +2011,37 @@ int main(int argc, char** argv) {
   if (const auto& exec = mpt::rt::SdkHleManager::exec_request(); exec.requested && !cli.smoke_test) {
     const std::string mod = mpt::rt::SdkHleManager::module_for_dol(exec.dol_name);
     std::string herr;
-    if (mod.empty() || !mpt::rt::SdkHleManager::save_exec_request(exec, exec_handoff_path, &herr) ||
-        !mpt::platform::launch_detached_process(exec_relaunch_args(argc, argv, mod, exec_handoff_path), {}, &herr)) {
+    if (mod.empty() || !mpt::rt::SdkHleManager::save_exec_request(exec, exec_handoff_path, &herr)) {
       std::fprintf(stderr, "OSExec reboot into '%s' failed: %s\n", exec.dol_name.c_str(), herr.c_str());
+      host.close();
       return 1;
     }
+    // Boot the requested game in this process and window, as the console reboots (main() below).
+    host.next_args = exec_relaunch_args(argc, argv, mod, exec_handoff_path);
+    mpt::rt::SdkHleManager::reset_exec_request();
+    return kRebootSession;
   }
   return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  HostSession host;
+  int rc = run_session(argc, argv, host);
+  while (rc == kRebootSession) {
+    const std::vector<std::string> args = std::move(host.next_args);
+    std::vector<char*> ptrs;
+    ptrs.reserve(args.size() + 1u);
+    for (const std::string& a : args) {
+      ptrs.push_back(const_cast<char*>(a.c_str()));
+    }
+    ptrs.push_back(nullptr);
+    // State a new process would start without: the Wii Remote emulation and the guest thread table.
+    mpt::rt::SdkHleManager::reset_wpad_emulation();
+    mpt::rt::GuestThreadSwitcher::instance().reset();
+    rc = run_session(static_cast<int>(args.size()), ptrs.data(), host);
+  }
+  host.close();
+  return rc;
 }
