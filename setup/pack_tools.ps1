@@ -2,7 +2,10 @@
 param(
     [string]$BuildDir = "build\windows-ucrt64-clang-release",
     [string]$OutputDir = "build\package-dev",
-    [string]$MsysBinDir = "C:\msys64\ucrt64\bin"
+    [string]$MsysBinDir = "C:\msys64\ucrt64\bin",
+    # Also writes the release zip (Zebes-v<version>-Windows-x64.zip) beside the staged folder,
+    # with Zebes-Launcher.exe and recomplauncher.json at its top, as RecompLauncher installs it.
+    [switch]$Zip
 )
 
 # Stages a redistributable MPT tools package (launcher, headless builder, recompiler,
@@ -71,3 +74,28 @@ foreach ($pat in $forbidden) {
 }
 
 Write-Host "Staged redistributable MPT package in: $out"
+
+if ($Zip) {
+    $cmake = Get-Content -LiteralPath (Join-Path $root 'CMakeLists.txt') -Raw
+    if ($cmake -notmatch 'project\(Zebes\s+VERSION\s+([0-9.]+)') {
+        throw "Could not read the project version from CMakeLists.txt."
+    }
+    $zipPath = Join-Path (Split-Path -Parent $out) ("Zebes-v{0}-Windows-x64.zip" -f $Matches[1])
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    # Entries are named with '/' (Windows PowerShell's Compress-Archive and .NET Framework's
+    # CreateFromDirectory store '\', which other unzip tools take as part of the file name).
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $base = [IO.Path]::GetFullPath($out).TrimEnd('\') + '\'
+        foreach ($file in Get-ChildItem -LiteralPath $out -Recurse -File) {
+            $name = $file.FullName.Substring($base.Length).Replace('\', '/')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $file.FullName, $name, [IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    Write-Host "Release zip: $zipPath"
+}
