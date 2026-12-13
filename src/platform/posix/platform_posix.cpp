@@ -103,6 +103,10 @@ std::filesystem::path get_executable_dir() {
 }
 
 std::filesystem::path get_user_data_dir() {
+  // Under RecompLauncher everything goes in the game's data folder it passes.
+  if (const char* rl = std::getenv("RECOMPLAUNCHER_DATA"); rl && *rl) {
+    return std::filesystem::path(rl);
+  }
   if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
     return std::filesystem::path(xdg) / "Zebes";
   }

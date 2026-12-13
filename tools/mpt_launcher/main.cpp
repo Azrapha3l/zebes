@@ -224,6 +224,48 @@ void SDLCALL on_pack_dialog_result(void* userdata, const char* const* filelist, 
   state->pending_pack_archive = filelist[0];
 }
 
+// RecompLauncher's setup step (`--prepare` with RECOMPLAUNCHER=1): the tools' protocol lines are
+// printed as `progress <0-1> <text>` across the whole step, each tool owning a share of it.
+struct RecompLauncherProgress {
+  bool on = false;
+  double base = 0.0;
+  double span = 1.0;
+  std::string stage;
+};
+RecompLauncherProgress g_rl;
+
+bool under_recomplauncher() {
+  const char* v = std::getenv("RECOMPLAUNCHER");
+  return v != nullptr && std::string_view(v) == "1";
+}
+
+void rl_print_event(const mpt::proto::ProtocolEvent& ev) {
+  const auto progress_line = [](double p, std::string_view text) {
+    std::printf("progress %.3f %.*s\n", std::clamp(p, 0.0, 1.0), static_cast<int>(text.size()), text.data());
+  };
+  switch (ev.kind) {
+  case mpt::proto::EventKind::Stage:
+    g_rl.stage = ev.text;
+    progress_line(g_rl.base, ev.text);
+    break;
+  case mpt::proto::EventKind::Progress:
+    progress_line(g_rl.base + g_rl.span * std::max(ev.progress, 0.0), ev.text.empty() ? g_rl.stage : ev.text);
+    break;
+  case mpt::proto::EventKind::Info:
+  case mpt::proto::EventKind::Warn:
+  case mpt::proto::EventKind::Skip:
+  case mpt::proto::EventKind::Check:
+  case mpt::proto::EventKind::Error:
+    if (!ev.text.empty()) {
+      std::printf("%s\n", ev.text.c_str());
+    }
+    break;
+  default:
+    break;
+  }
+  std::fflush(stdout);
+}
+
 bool run_tool_streaming(const std::vector<std::string>& args,
                         const std::filesystem::path& cwd,
                         BuildUiState* ui_state,
@@ -235,10 +277,17 @@ bool run_tool_streaming(const std::vector<std::string>& args,
       (*build_log) << line << '\n';
       build_log->flush();
     }
-    if (print_console) {
+    const auto parsed = mpt::proto::parse_protocol_line(line);
+    if (print_console && g_rl.on) {
+      if (parsed) {
+        rl_print_event(*parsed);
+      } else {
+        std::printf("%.*s\n", static_cast<int>(line.size()), line.data());
+      }
+    } else if (print_console) {
       std::printf("%.*s\n", static_cast<int>(line.size()), line.data());
     }
-    if (auto ev = mpt::proto::parse_protocol_line(line)) {
+    if (const auto& ev = parsed) {
       if (ui_state) {
         std::lock_guard lk(ui_state->mtx);
         switch (ev->kind) {
@@ -302,7 +351,8 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
                               const std::string& target,
                               bool poc_subset,
                               BuildUiState* ui_state,
-                              bool print_console) {
+                              bool print_console,
+                              bool skip_files = false) {
   const auto build_exe = find_tool_exe("zebes-build", "mpt_build");
   const auto shader_exe = find_tool_exe("zebes-shaderprep", "mpt_shaderprep");
   if (build_exe.empty()) {
@@ -320,8 +370,10 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
   std::filesystem::create_directories(data_dir / "logs", ec);
   std::ofstream blog(data_dir / "logs" / "last-build.log", std::ios::binary | std::ios::trunc);
 
-  // 1. zebes-build files
-  int rc = 1;
+  // 1. zebes-build files (skipped when rebuilding from the files an earlier run extracted)
+  int rc = 0;
+  g_rl.base = 0.0;
+  g_rl.span = 0.25;
   std::vector<std::string> files_args = {
       build_exe.string(), "files",
       "--data", data_dir.string(),
@@ -332,7 +384,7 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
     files_args.push_back("--wii-key");
     files_args.push_back(wii_key.string());
   }
-  if (!run_tool_streaming(files_args, {}, ui_state, &blog, print_console, &rc) || rc != 0) {
+  if (!skip_files && (!run_tool_streaming(files_args, {}, ui_state, &blog, print_console, &rc) || rc != 0)) {
     if (ui_state) {
       std::lock_guard lk(ui_state->mtx);
       if (ui_state->error_message.empty()) {
@@ -352,6 +404,8 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
   if (poc_subset) {
     code_args.push_back("--poc-subset");
   }
+  g_rl.base = 0.25;
+  g_rl.span = 0.65;
   if (!run_tool_streaming(code_args, {}, ui_state, &blog, print_console, &rc) || rc != 0) {
     if (ui_state) {
       std::lock_guard lk(ui_state->mtx);
@@ -370,6 +424,8 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
         "--data", data_dir.string(),
     };
     int sp_rc = 0;
+    g_rl.base = 0.9;
+    g_rl.span = 0.1;
     run_tool_streaming(sp_args, {}, ui_state, &blog, print_console, &sp_rc);
     if (sp_rc != 0 && sp_rc != 3 && ui_state) {
       ui_state->append_log("Warning: shader preparation exited with code " + std::to_string(sp_rc));
@@ -475,11 +531,84 @@ CliOpts parse_cli(int argc, char** argv) {
       o.game_source = a.substr(7);
     } else if (a == "--target" && i + 1 < argc) o.target = argv[++i];
     else if (a == "--wii-key" && i + 1 < argc) o.wii_key = argv[++i];
+    else if (a.starts_with("--wii-key=")) o.wii_key = a.substr(10);
     else if (a == "--install-texture-packs") o.install_texture_packs = true;
     else if (a == "--install-texture-pack" && i + 1 < argc) o.pack_archives.emplace_back(argv[++i]);
     else if (a == "--pack-dir" && i + 1 < argc) o.pack_dir = argv[++i];
   }
   return o;
+}
+
+// Installed and built for this release: the game executable and every module of `target`.
+bool install_is_current(const std::filesystem::path& data_dir, const std::string& target) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(data_dir / "zebes-install.json", ec)) {
+    return false;
+  }
+  std::vector<std::string> mods;
+  if (target == "all") {
+    mods = {"fe", "mp1", "mp2", "mp3"};
+  } else {
+    mods = {target};
+  }
+  for (const auto& m : mods) {
+    if (!check_install_state(data_dir, m).ready) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `--prepare`: the windowless setup step (RecompLauncher's `prepare`, or by hand). Under
+// RecompLauncher (RECOMPLAUNCHER=1) it prints `progress <0-1> <text>` lines, finishes at once with
+// `progress 1 Already built` when this release's build is in place, and reports a disc image that
+// isn't Metroid Prime Trilogy as `wrong-input game <reason>`.
+int cmd_prepare(const std::filesystem::path& data_dir, const CliOpts& cli) {
+  g_rl.on = under_recomplauncher();
+  if (g_rl.on && install_is_current(data_dir, cli.target)) {
+    std::printf("progress 1 Already built\n");
+    return 0;
+  }
+  bool skip_files = false;
+  if (cli.game_source.empty()) {
+    // Rebuilding without the disc (a new release): the files an earlier run extracted are enough.
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(data_dir / "extracted" / "rs5fe_p.dol", ec)) {
+      std::fprintf(stderr, "--prepare requires --game=<disc image>\n");
+      return 2;
+    }
+    skip_files = true;
+  } else if (g_rl.on) {
+    const auto build_exe = find_tool_exe("zebes-build", "mpt_build");
+    if (!build_exe.empty()) {
+      std::vector<std::string> args = {build_exe.string(), "check", "--data", data_dir.string(),
+                                       "--source", cli.game_source.string(), "--target", cli.target};
+      if (!cli.wii_key.empty()) {
+        args.push_back("--wii-key");
+        args.push_back(cli.wii_key.string());
+      }
+      bool ok = false;
+      std::string message;
+      const auto on_out = [&](std::string_view line) {
+        if (const auto ev = mpt::proto::parse_protocol_line(line); ev && ev->kind == mpt::proto::EventKind::Check) {
+          ok = ev->key == "ok";
+          message = ev->text;
+        }
+      };
+      const auto pr = mpt::platform::run_process(args, {}, on_out, [](std::string_view) {});
+      if (pr.launched && !ok) {
+        std::printf("wrong-input game %s\n",
+                    message.empty() ? "This isn't a Metroid Prime Trilogy (R3ME01) disc image." : message.c_str());
+        return 3;
+      }
+    }
+  }
+  const bool ok = execute_prepare_pipeline(data_dir, cli.game_source, cli.wii_key, cli.target, cli.poc_subset,
+                                           nullptr, true, skip_files);
+  if (!ok && g_rl.on) {
+    std::printf("The build stopped. The full log is logs/last-build.log in the game's data folder.\n");
+  }
+  return ok ? 0 : 1;
 }
 
 // Folders searched for downloaded pack archives.
@@ -536,13 +665,7 @@ int main(int argc, char** argv) {
       cli.data_dir.empty() ? mpt::platform::get_user_data_dir() : cli.data_dir;
 
   if (cli.prepare) {
-    if (cli.game_source.empty()) {
-      std::fprintf(stderr, "--prepare requires --game=<disc image>\n");
-      return 2;
-    }
-    const bool ok = execute_prepare_pipeline(
-        data_dir, cli.game_source, cli.wii_key, cli.target, cli.poc_subset, nullptr, true);
-    return ok ? 0 : 1;
+    return cmd_prepare(data_dir, cli);
   }
 
   if (cli.prepare_shaders) {

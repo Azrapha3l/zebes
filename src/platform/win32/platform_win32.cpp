@@ -182,6 +182,10 @@ std::filesystem::path get_executable_dir() {
 }
 
 std::filesystem::path get_user_data_dir() {
+  // Under RecompLauncher everything goes in the game's data folder it passes.
+  if (const wchar_t* rl = _wgetenv(L"RECOMPLAUNCHER_DATA"); rl != nullptr && *rl != L'\0') {
+    return std::filesystem::path(rl);
+  }
   // Portable by default: keep runtime data next to the executable unless overridden later.
   return get_executable_dir();
 }
