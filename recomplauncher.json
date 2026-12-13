@@ -2,38 +2,149 @@
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
   "name": "Zebes",
-  "repo": "Azrapha3l/mpt-recomp",
+  "repo": "Azrapha3l/zebes",
   "inputs": [
     {
       "id": "game",
-      "label": "Your copy of Metroid Prime Trilogy (Nintendo Wii, R3ME01): .rvz, .wia, .iso, .wbfs or .ciso disc image (.iso/.wbfs/.ciso also need your Wii common key file, e.g. BootMii keys.bin, in the install folder).",
+      "label": "Your copy of Metroid Prime Trilogy (Nintendo Wii, USA, R3ME01): .rvz or .wia, or .iso, .wbfs or .ciso with your Wii common key",
       "formats": [
-        { "type": "file", "extensions": ["rvz", "wia", "iso", "wbfs", "ciso"] }
-      ]
+        { "type": "file", "extensions": ["rvz", "wia"] },
+        { "type": "file", "extensions": ["iso", "wbfs", "ciso"], "requires": ["wiikey"] }
+      ],
+      "check": { "ids": ["R3ME01"] }
+    },
+    {
+      "id": "wiikey",
+      "label": "Your Wii's common key (BootMii keys.bin, or a 16-byte common key file)",
+      "help": "Only .iso, .wbfs and .ciso images need it. An .rvz or .wia made with Dolphin doesn't.",
+      "role": "key",
+      "formats": [{ "type": "file", "extensions": ["bin", "txt"] }]
     }
   ],
   "prepare": {
     "program": ["Zebes-Launcher.exe"],
-    "args": ["--prepare", "--data", "{data}", "--game={input:game}", "--target", "all"],
+    "args": ["--prepare", "--data", "{data}", "--game={input:game}", "--wii-key={input:wiikey}", "--target", "all"],
     "label": "Extracting, recompiling, linking, and preparing shaders from your disc image",
     "done": ["{data}/zebes-install.json"],
-    "keeps_copy": false
+    "keeps_copy": true
   },
   "start": {
-    "program": ["Zebes-Launcher.exe"],
-    "args": ["--play", "--data", "{data}", "--game", "fe"]
+    "program": ["recompdata/Zebes.exe", "Zebes-Launcher.exe"],
+    "args": ["--data", "{data}"]
   },
   "folders": {
     "game": [{ "path": "{data}/extracted" }],
-    "saves": [{ "path": "{data}/save" }],
-    "logs": [{ "path": "{data}/logs" }]
+    "saves": [{ "path": "{data}/nand/title/00010000/52334d45/data" }],
+    "logs": [{ "path": "{data}" }],
+    "texture_packs": [{ "path": "{data}/texture-pack" }]
   },
-  "saves": ["{data}/save"],
+  "actions": [
+    { "id": "texture_packs", "label": "Open Texture Packs Folder", "open": "texture_packs" }
+  ],
+  "saves": ["{data}/nand/title/00010000/52334d45/data"],
   "config": [
     {
       "id": "main",
       "format": "ini",
       "file": [{ "path": "{data}/zebes.ini" }]
+    }
+  ],
+  "settings": [
+    {
+      "id": "display_mode",
+      "label": "Display Mode",
+      "group": "Video",
+      "choices": [
+        { "label": "Windowed", "set": { "Video/display_mode": "0" } },
+        { "label": "Borderless Fullscreen", "set": { "Video/display_mode": "1" } },
+        { "label": "Fullscreen", "set": { "Video/display_mode": "2" } }
+      ],
+      "defaults": { "Video/display_mode": "0" }
+    },
+    {
+      "id": "internal_resolution",
+      "label": "Internal Resolution",
+      "help": "Draws the games at a multiple of the Wii's 640x480. Higher is sharper and costs GPU time.",
+      "group": "Video",
+      "choices": [
+        { "label": "1x Native (480p)", "set": { "Video/internal_resolution": "1" } },
+        { "label": "2x (960p)", "set": { "Video/internal_resolution": "2" } },
+        { "label": "3x (1440p)", "set": { "Video/internal_resolution": "3" } },
+        { "label": "4x (4K)", "set": { "Video/internal_resolution": "4" } },
+        { "label": "6x (5K)", "set": { "Video/internal_resolution": "6" } },
+        { "label": "8x (8K)", "set": { "Video/internal_resolution": "8" } }
+      ],
+      "defaults": { "Video/internal_resolution": "2" }
+    },
+    {
+      "id": "aspect_ratio",
+      "label": "Aspect Ratio",
+      "help": "Switching between 16:9 and 4:3 takes effect the next time a game starts.",
+      "group": "Video",
+      "choices": [
+        { "label": "16:9 Widescreen", "set": { "Video/aspect_ratio": "0" } },
+        { "label": "4:3 Original", "set": { "Video/aspect_ratio": "1" } },
+        { "label": "Stretch to Window", "set": { "Video/aspect_ratio": "2" } }
+      ],
+      "defaults": { "Video/aspect_ratio": "0" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "help": "Waits for the display's refresh, so there is no tearing.",
+      "group": "Video",
+      "choices": [
+        { "label": "On", "set": { "Video/vsync": "1" } },
+        { "label": "Off", "set": { "Video/vsync": "0" } }
+      ],
+      "defaults": { "Video/vsync": "1" }
+    },
+    {
+      "id": "smooth_motion",
+      "label": "Smooth Motion",
+      "help": "Draws in-between frames on displays faster than 60 Hz. The games still run at 60; adds about a frame of delay.",
+      "group": "Video",
+      "choices": [
+        { "label": "Off", "set": { "Video/smooth_motion": "0" } },
+        { "label": "On", "set": { "Video/smooth_motion": "1" } }
+      ],
+      "defaults": { "Video/smooth_motion": "0" }
+    },
+    {
+      "id": "texture_packs",
+      "label": "HD Texture Packs",
+      "help": "Uses Dolphin-format HD texture packs from the texture-pack folder.",
+      "group": "Video",
+      "choices": [
+        { "label": "On", "set": { "Video/texture_packs": "1" } },
+        { "label": "Off", "set": { "Video/texture_packs": "0" } }
+      ],
+      "defaults": { "Video/texture_packs": "1" }
+    },
+    {
+      "id": "button_prompts",
+      "label": "Button Prompts",
+      "help": "The button icons in the games. Auto matches the controller in use.",
+      "group": "Controls",
+      "choices": [
+        { "label": "Auto", "set": { "Controls/button_prompt_style": "0" } },
+        { "label": "Xbox", "set": { "Controls/button_prompt_style": "1" } },
+        { "label": "PlayStation", "set": { "Controls/button_prompt_style": "2" } },
+        { "label": "Nintendo", "set": { "Controls/button_prompt_style": "3" } },
+        { "label": "Wii (original)", "set": { "Controls/button_prompt_style": "4" } }
+      ],
+      "defaults": { "Controls/button_prompt_style": "0" }
+    },
+    {
+      "id": "dual_stick",
+      "label": "Dual-Stick Controls",
+      "help": "Aim and turn with the right stick. Off plays with the Wii Remote pointer layout.",
+      "group": "Controls",
+      "choices": [
+        { "label": "On", "set": { "Controls/dual_stick_controls": "1" } },
+        { "label": "Off", "set": { "Controls/dual_stick_controls": "0" } }
+      ],
+      "defaults": { "Controls/dual_stick_controls": "1" }
     }
   ],
   "exit_codes": {
