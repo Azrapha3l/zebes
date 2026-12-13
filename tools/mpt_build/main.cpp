@@ -158,6 +158,38 @@ std::filesystem::path find_link_kit() {
   return {};
 }
 
+// The game executable and modules load these at run time. A release ships them beside the tools;
+// when the game is built into another folder (RecompLauncher's data folder), they go beside it too.
+void copy_runtime_dlls(const std::filesystem::path& data_dir) {
+#if defined(_WIN32)
+  const auto exe_dir = mpt::platform::get_executable_dir();
+  std::error_code ec;
+  if (std::filesystem::equivalent(exe_dir, data_dir, ec)) {
+    return;
+  }
+  // Every DLL beside the tools: a release ships only the runtime DLLs there (setup/pack_tools.ps1).
+  for (const auto& entry : std::filesystem::directory_iterator(exe_dir, ec)) {
+    const auto& src = entry.path();
+    if (!entry.is_regular_file(ec) || src.extension() != ".dll") {
+      continue;
+    }
+    const std::string name = src.filename().string();
+    const auto dst = data_dir / src.filename();
+    if (std::filesystem::is_regular_file(dst, ec) &&
+        std::filesystem::file_size(dst, ec) == std::filesystem::file_size(src, ec) &&
+        std::filesystem::last_write_time(dst, ec) == std::filesystem::last_write_time(src, ec)) {
+      continue;
+    }
+    std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+      mpt::proto::emit_warn("Could not copy " + name + " beside the game: " + ec.message());
+    }
+  }
+#else
+  (void)data_dir;
+#endif
+}
+
 std::vector<std::string> find_cxx_driver() {
   if (const char* env_cc = std::getenv("MPT_CXX")) {
     if (*env_cc != '\0') {
@@ -166,6 +198,11 @@ std::vector<std::string> find_cxx_driver() {
   }
   const auto exe_dir = mpt::platform::get_executable_dir();
 #if defined(_WIN32)
+  // The MSYS2 UCRT64 clang a release bundles (setup/deploy.ps1): players need no compiler of their own.
+  const std::filesystem::path bundled = exe_dir / "tools" / "toolchain" / "ucrt64" / "bin" / "clang++.exe";
+  if (std::filesystem::is_regular_file(bundled)) {
+    return {bundled.string()};
+  }
   const std::filesystem::path zig = exe_dir / "tools" / "zig" / "zig.exe";
   if (std::filesystem::is_regular_file(zig)) {
     return {zig.string(), "c++", "-target", "x86_64-windows-gnu"};
@@ -506,6 +543,7 @@ bool link_host_exe(const std::filesystem::path& data_dir,
   }
 
   write_text_file(data_dir / (game_exe_filename() + ".id"), MPT_GAMEBUILD_ID);
+  copy_runtime_dlls(data_dir);
   return true;
 }
 

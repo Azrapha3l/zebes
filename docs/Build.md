@@ -74,6 +74,22 @@ Runtime CLI flags supported by the generated `Zebes` executable:
 - `--vk-validation`: Enable `VK_LAYER_KHRONOS_validation` and debug messenger
 - `--smoke-test`: Initialize runtime + SDL3 + Vulkan 1.3 + Visor UI, render validation frames, and exit 0
 
+### Release package (`setup/deploy.ps1`)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File setup\deploy.ps1            # build, then package
+powershell -ExecutionPolicy Bypass -File setup\deploy.ps1 -NoBuild   # package what is built
+```
+
+Writes `build\Zebes-v<version>-Windows-x64.zip` (the version from `CMakeLists.txt`), the zip players and
+RecompLauncher install: `Zebes-Launcher.exe`, `zebes-build`, `zebes-recomp`, `zebes-shaderprep`,
+`recomplauncher.json`, `tools\link-kit`, every runtime DLL the tools load (walked from the MSYS2 DLLs;
+`vulkan-1.dll` is left to the graphics driver) and `tools\toolchain\ucrt64`: the MSYS2 UCRT64 `clang++` and GNU
+`ld` with only the headers, libraries and DLLs a build uses, taken from the MSYS2 packages' file lists, with their
+license files (`share\licenses`). `zebes-build` uses that compiler first, so players need no MSYS2 install, and
+copies the runtime DLLs beside `Zebes.exe` when the game is built into another folder (RecompLauncher's
+`recompdata`). Packaging needs MSYS2 with clang on the developer's PC. No game files are ever packaged.
+
 ## 5. Future Linux / Steam Deck Notes
 
 On Linux distributions (including SteamOS), install `clang`, `ninja`, `cmake`, `sdl3`, `vulkan-headers`, `vulkan-loader`, `vulkan-memory-allocator`, `shaderc`, and `zstd`, then configure with:
