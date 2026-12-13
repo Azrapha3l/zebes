@@ -451,17 +451,56 @@ void ConfigMenu::draw_menu_overlay(float scale,
   ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 0.9f), "%s",
                      prompt_footer_text(prompt_fam, input.last_input_was_gamepad() || input.has_active_controller()));
 
-  // Quit Game (bottom right), with a confirmation.
+  // Trilogy Menu and Quit Game (bottom right), each with a confirmation.
   {
     const char* quit_label = "Quit Game";
-    const float quit_w = ImGui::CalcTextSize(quit_label).x + ImGui::GetStyle().FramePadding.x * 4.0f;
-    ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - quit_w);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().FramePadding.y);
+    const char* menu_label = "Trilogy Menu";
+    const float pad = ImGui::GetStyle().FramePadding.x * 4.0f;
+    const float quit_w = ImGui::CalcTextSize(quit_label).x + pad;
+    const float menu_w = ImGui::CalcTextSize(menu_label).x + pad;
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float right = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+    if (m_trilogy_menu_available) {
+      ImGui::SameLine(right - quit_w - spacing - menu_w);
+      ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().FramePadding.y);
+      if (ImGui::Button(menu_label, ImVec2(menu_w, 0.0f))) {
+        ImGui::OpenPopup("##trilogy_confirm");
+      }
+      ImGui::SameLine(right - quit_w);
+    } else {
+      ImGui::SameLine(right - quit_w);
+      ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().FramePadding.y);
+    }
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.62f, 0.18f, 1.0f));
     if (ImGui::Button(quit_label, ImVec2(quit_w, 0.0f))) {
       ImGui::OpenPopup("##quit_confirm");
     }
     ImGui::PopStyleColor();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
+                            ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("##trilogy_confirm", nullptr,
+                               ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
+      ImGui::PushFont(m_font_header);
+      ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 1.0f), "RETURN TO THE TRILOGY MENU?");
+      ImGui::PopFont();
+      ImGui::TextUnformatted("Progress since your last save is lost.");
+      ImGui::Spacing();
+      const ImVec2 bsize(160.0f * scale, 0.0f);
+      if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+      }
+      if (ImGui::Button("Keep Playing", bsize) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+          ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ImGui::CloseCurrentPopup();
+      }
+      ImGui::SameLine();
+      if (ImGui::Button("Trilogy Menu", bsize)) {
+        m_trilogy_menu_requested = true;
+        ImGui::CloseCurrentPopup();
+        set_open(false, cfg, config_path);
+      }
+      ImGui::EndPopup();
+    }
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
                             ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("##quit_confirm", nullptr,

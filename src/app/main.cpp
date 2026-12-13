@@ -80,6 +80,7 @@ struct CliOptions {
   std::uint64_t wpad_pulse_until = 0; // --wpad-pulse-until <guest frame>: stop --wpad-pulse there
   int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
   std::uint64_t hidden_run = 0; // --hidden-run <n>: normal interactive loop in a hidden window, exits after n frames
+  std::uint64_t trilogy_menu_at = 0; // --trilogy-menu-at <n>: as if F1 > Trilogy Menu were chosen at host frame n
   int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
   std::uint64_t rescale_at = 0; // --rescale-at F:N: internal resolution N from guest frame F (testing)
   int rescale_to = 0;
@@ -170,6 +171,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.wpad_pulse_until = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--hidden-run") == 0 && i + 1 < argc) {
       opts.hidden_run = std::strtoull(argv[++i], nullptr, 10);
+    } else if (std::strcmp(argv[i], "--trilogy-menu-at") == 0 && i + 1 < argc) {
+      opts.trilogy_menu_at = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--dual-stick") == 0 && i + 1 < argc) {
       opts.dual_stick = std::atoi(argv[++i]) != 0 ? 1 : 0;
     } else if (std::strcmp(argv[i], "--button-prompts") == 0 && i + 1 < argc) {
@@ -1357,6 +1360,8 @@ int run_session(int argc, char** argv, HostSession& host) {
   const bool run_guest = game_mod.is_loaded() && loaded_dol_entry != 0u && !cli.no_guest &&
                          (!cli.smoke_test || cli.smoke_guest);
   menu.set_guest_running(run_guest);
+  // Back to the Trilogy menu from a game (F1 menu), in the same window like an OSExec.
+  menu.set_trilogy_menu_available(run_guest && game_module != "fe" && !cli.smoke_test);
   std::atomic<bool> guest_finished{false};
   std::thread guest_thread;
   std::atomic<void*> profile_target{nullptr};
@@ -1544,6 +1549,14 @@ int run_session(int argc, char** argv, HostSession& host) {
   while (running) {
     if (menu.quit_requested()) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Quit Game chosen in the F1 menu.");
+      break;
+    }
+    if (cli.trilogy_menu_at != 0u && static_cast<std::uint64_t>(rendered_frames) == cli.trilogy_menu_at &&
+        game_module != "fe") {
+      menu.request_trilogy_menu();
+    }
+    if (menu.trilogy_menu_requested()) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Trilogy Menu chosen in the F1 menu.");
       break;
     }
     SDL_Event ev{};
@@ -1968,7 +1981,9 @@ int run_session(int argc, char** argv, HostSession& host) {
   // An OSExec from the windowed runtime boots the requested game in this window (below); anything
   // else closes it.
   const auto& exec_req = mpt::rt::SdkHleManager::exec_request();
-  if (!exec_req.requested || cli.smoke_test || mpt::rt::SdkHleManager::module_for_dol(exec_req.dol_name).empty()) {
+  const bool to_trilogy_menu = menu.trilogy_menu_requested();
+  if (!to_trilogy_menu &&
+      (!exec_req.requested || cli.smoke_test || mpt::rt::SdkHleManager::module_for_dol(exec_req.dol_name).empty())) {
     host.close();
   }
   // Run-only command-line overrides are not saved.
@@ -2007,6 +2022,22 @@ int run_session(int argc, char** argv, HostSession& host) {
 
   if (cli.smoke_test && (rendered_frames < cli.smoke_frames || val_errors > 0)) {
     return 1;
+  }
+  if (to_trilogy_menu) {
+    // Boot the Trilogy menu (no hand-off), keeping every other option.
+    host.next_args.clear();
+    host.next_args.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+      if ((std::strcmp(argv[i], "--game") == 0 || std::strcmp(argv[i], "--exec-handoff") == 0) && i + 1 < argc) {
+        ++i;
+        continue;
+      }
+      host.next_args.emplace_back(argv[i]);
+    }
+    host.next_args.emplace_back("--game");
+    host.next_args.emplace_back("fe");
+    mpt::rt::SdkHleManager::reset_exec_request();
+    return kRebootSession;
   }
   if (const auto& exec = mpt::rt::SdkHleManager::exec_request(); exec.requested && !cli.smoke_test) {
     const std::string mod = mpt::rt::SdkHleManager::module_for_dol(exec.dol_name);

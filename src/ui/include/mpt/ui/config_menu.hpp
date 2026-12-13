@@ -39,6 +39,11 @@ public:
   bool is_open() const noexcept { return m_open; }
   // "Quit Game" was confirmed in the menu: the application should close.
   bool quit_requested() const noexcept { return m_quit_requested; }
+  // "Trilogy Menu" was confirmed: the runtime should go back to the Trilogy menu (offered while
+  // one of the games runs, see set_trilogy_menu_available).
+  bool trilogy_menu_requested() const noexcept { return m_trilogy_menu_requested; }
+  void set_trilogy_menu_available(bool available) noexcept { m_trilogy_menu_available = available; }
+  void request_trilogy_menu() noexcept { m_trilogy_menu_requested = true; }
   // While a game runs the welcome card is replaced by a short corner hint.
   void set_guest_running(bool running) noexcept { m_guest_running = running; }
   // A short message in the top-left corner for about four seconds.
@@ -71,6 +76,8 @@ private:
   bool m_initialized = false;
   bool m_open = false;
   bool m_quit_requested = false;
+  bool m_trilogy_menu_requested = false;
+  bool m_trilogy_menu_available = false;
   bool m_guest_running = false;
   int m_hint_frames = 0; // frames the corner hint has been shown
   std::string m_toast;
