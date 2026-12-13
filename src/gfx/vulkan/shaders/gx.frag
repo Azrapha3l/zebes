@@ -6,7 +6,14 @@
 layout(location = 0) in vec4 v_color;
 layout(location = 1) in vec4 v_tc[4];
 layout(location = 5) in vec4 v_color1;
+#ifdef DUAL_SOURCE
+// Constant destination alpha (BP 0x42) with blending that reads source alpha: output 0 carries the
+// constant alpha for the EFB, output 1 the fragment's alpha for the blend factors (SRC1_ALPHA).
+layout(location = 0, index = 0) out vec4 o_color;
+layout(location = 0, index = 1) out vec4 o_color1;
+#else
 layout(location = 0) out vec4 o_color;
+#endif
 
 struct Tev {
   uvec4 hdr;     // x: stage count, y: alpha compare (BP 0xF3), z: mask of maps with a texture
@@ -41,6 +48,13 @@ layout(push_constant) uniform Push {
 
 float out_alpha(float a) {
   return (pc.dst_alpha & 0x100u) != 0u ? float(pc.dst_alpha & 0xFFu) / 255.0 : a;
+}
+
+void write_out(vec3 rgb, float a) {
+  o_color = vec4(rgb, out_alpha(a));
+#ifdef DUAL_SOURCE
+  o_color1 = vec4(rgb, a);
+#endif
 }
 
 float fog_float(uint v) {
@@ -166,7 +180,7 @@ void main() {
       c *= texture(tex[0], v_tc[0].xy);
     }
     c = clamp(c, 0.0, 1.0);
-    o_color = vec4(apply_fog(c.rgb), out_alpha(c.a));
+    write_out(apply_fog(c.rgb), c.a);
     return;
   }
 
@@ -397,5 +411,5 @@ void main() {
     discard;
   }
   res = clamp(res, 0.0, 1.0);
-  o_color = vec4(apply_fog(res.rgb), out_alpha(res.a));
+  write_out(apply_fog(res.rgb), res.a);
 }

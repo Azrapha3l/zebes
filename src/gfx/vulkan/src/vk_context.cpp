@@ -458,6 +458,9 @@ bool VkContext::create_logical_device(bool headless, std::string* error_out) {
   }
   features2.features.shaderClipDistance = VK_TRUE;
   features2.features.depthClamp = supported.depthClamp;
+  // Constant destination alpha with source-alpha blending (gx.frag DUAL_SOURCE).
+  features2.features.dualSrcBlend = supported.dualSrcBlend;
+  m_dual_src_blend = supported.dualSrcBlend == VK_TRUE;
   m_depth_clamp = supported.depthClamp == VK_TRUE;
   // BC1-BC7 textures from HD texture packs (DDS) are sampled as they are.
   features2.features.textureCompressionBC = supported.textureCompressionBC;

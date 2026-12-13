@@ -25,6 +25,17 @@ foreach(_shader gx.vert gx.frag blit.vert blit.frag)
     VERBATIM)
   list(APPEND MPT_VK_SHADER_INCS "${_out}")
 endforeach()
+# gx.frag again with DUAL_SOURCE: the variant for constant destination alpha with blending that
+# reads source alpha (second output for the blend factors, as in Dolphin).
+set(_out "${MPT_VK_SHADER_OUT}/gx_dual.frag.inc")
+add_custom_command(
+  OUTPUT "${_out}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${MPT_VK_SHADER_OUT}"
+  COMMAND "${MPT_GLSLC}" -O --target-env=vulkan1.3 -mfmt=num -DDUAL_SOURCE -o "${_out}" "${MPT_VK_SHADER_DIR}/gx.frag"
+  DEPENDS "${MPT_VK_SHADER_DIR}/gx.frag"
+  COMMENT "glslc gx.frag (dual source)"
+  VERBATIM)
+list(APPEND MPT_VK_SHADER_INCS "${_out}")
 add_custom_target(mpt_vk_shaders DEPENDS ${MPT_VK_SHADER_INCS})
 
 add_library(mpt_vk STATIC

@@ -264,6 +264,7 @@ private:
 
   VkShaderModule m_gx_vert = VK_NULL_HANDLE;
   VkShaderModule m_gx_frag = VK_NULL_HANDLE;
+  VkShaderModule m_gx_frag_dual = VK_NULL_HANDLE; // gx.frag DUAL_SOURCE (kDualSourceKeyBit)
   VkShaderModule m_blit_vert = VK_NULL_HANDLE;
   VkShaderModule m_blit_frag = VK_NULL_HANDLE;
   VkDescriptorSetLayout m_tev_set_layout = VK_NULL_HANDLE;
@@ -281,6 +282,7 @@ private:
   VkSampler m_nearest_clamp = VK_NULL_HANDLE; // EFB depth for depth copies
   bool m_logic_op = false;                    // VkContext::logic_op_enabled()
   bool m_depth_clamp = false;                 // VkContext::depth_clamp_enabled()
+  bool m_dual_src_blend = false;              // VkContext::dual_src_blend_enabled()
   VkDescriptorPool m_static_pool = VK_NULL_HANDLE;
   VkDescriptorSet m_efb_set = VK_NULL_HANDLE;       // EFB color for present and copies
   VkDescriptorSet m_efb_depth_set = VK_NULL_HANDLE; // EFB depth for depth copies

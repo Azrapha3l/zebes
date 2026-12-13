@@ -27,6 +27,9 @@ namespace {
 
 // Pipeline key bit: the draw's alpha test can fail, so its fragment shader keeps `discard`.
 constexpr std::uint32_t kAlphaTestKeyBit = 1u << 24;
+// Pipeline key bit: constant destination alpha with color blend factors that read source alpha.
+// The shader is gx.frag's DUAL_SOURCE variant and those factors read its second output.
+constexpr std::uint32_t kDualSourceKeyBit = 1u << 25;
 
 // SPIR-V compiled from ../shaders at build time (glslc -mfmt=num).
 constexpr std::uint32_t kGxVertSpv[] = {
@@ -34,6 +37,9 @@ constexpr std::uint32_t kGxVertSpv[] = {
 };
 constexpr std::uint32_t kGxFragSpv[] = {
 #include "shaders/gx.frag.inc"
+};
+constexpr std::uint32_t kGxFragDualSpv[] = {
+#include "shaders/gx_dual.frag.inc"
 };
 constexpr std::uint32_t kBlitVertSpv[] = {
 #include "shaders/blit.vert.inc"
@@ -285,6 +291,7 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   m_swapchain_format = vk.swapchain_format();
   m_logic_op = vk.logic_op_enabled();
   m_depth_clamp = vk.depth_clamp_enabled();
+  m_dual_src_blend = vk.dual_src_blend_enabled();
   if (vk.physical() != VK_NULL_HANDLE) {
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(vk.physical(), &props);
@@ -297,6 +304,10 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
 
   m_gx_vert = create_shader_module(m_device, kGxVertSpv);
   m_gx_frag = create_shader_module(m_device, kGxFragSpv);
+  if (m_dual_src_blend) {
+    m_gx_frag_dual = create_shader_module(m_device, kGxFragDualSpv);
+    m_dual_src_blend = m_gx_frag_dual != VK_NULL_HANDLE;
+  }
   m_blit_vert = create_shader_module(m_device, kBlitVertSpv);
   m_blit_frag = create_shader_module(m_device, kBlitFragSpv);
   if (!m_gx_vert || !m_gx_frag || !m_blit_vert || !m_blit_frag) {
@@ -653,7 +664,8 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  stages[1].module = m_gx_frag;
+  const bool dual = (blend_key & kDualSourceKeyBit) != 0u && m_gx_frag_dual != VK_NULL_HANDLE;
+  stages[1].module = dual ? m_gx_frag_dual : m_gx_frag;
   stages[1].pName = "main";
   // gx.frag constant_id 0: whether the alpha test can fail (and the shader needs `discard`).
   const VkBool32 alpha_test = (blend_key & kAlphaTestKeyBit) != 0u ? VK_TRUE : VK_FALSE;
@@ -719,6 +731,17 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   att.srcAlphaBlendFactor = blend_factor((blend_key >> 10) & 7u, true);
   att.dstAlphaBlendFactor = blend_factor((blend_key >> 13) & 7u, false);
   att.alphaBlendOp = att.colorBlendOp;
+  if (dual) {
+    // Source alpha in the color factors is the fragment's (output 1); output 0 carries the
+    // constant destination alpha, which the alpha factors (ONE / ZERO) write as is.
+    auto src1 = [](VkBlendFactor f) {
+      return f == VK_BLEND_FACTOR_SRC_ALPHA             ? VK_BLEND_FACTOR_SRC1_ALPHA
+             : f == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA ? VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA
+                                                        : f;
+    };
+    att.srcColorBlendFactor = src1(att.srcColorBlendFactor);
+    att.dstColorBlendFactor = src1(att.dstColorBlendFactor);
+  }
   att.colorWriteMask = ((blend_key & (1u << 22)) != 0u
                             ? VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
                             : 0u) |
@@ -764,6 +787,10 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
                   "GX pipeline creation failed (blend key 0x{:X})", blend_key);
     return VK_NULL_HANDLE;
   }
+  if (dual) {
+    MPT_LOG_FIRST(mpt::diag::LogCategory::Vulkan, mpt::diag::LogLevel::Info, "gx_dual_source", 0u,
+                  "Dual-source blending for constant destination alpha (pipeline key 0x{:X})", blend_key);
+  }
   m_gx_pipelines.emplace(blend_key, pipe);
   return pipe;
 }
@@ -801,7 +828,7 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
       *l = VK_NULL_HANDLE;
     }
   }
-  for (VkShaderModule* m : {&m_gx_vert, &m_gx_frag, &m_blit_vert, &m_blit_frag}) {
+  for (VkShaderModule* m : {&m_gx_vert, &m_gx_frag, &m_gx_frag_dual, &m_blit_vert, &m_blit_frag}) {
     if (*m != VK_NULL_HANDLE) {
       vkDestroyShaderModule(dev, *m, nullptr);
       *m = VK_NULL_HANDLE;
@@ -1062,6 +1089,9 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
                                    (sf == 4u || sf == 5u || df == 4u || df == 5u);
       if (!reads_src_alpha) {
         d.dst_alpha = 0x100u | (batch.cmode1 & 0xFFu);
+      } else if (m_dual_src_blend) {
+        d.dst_alpha = 0x100u | (batch.cmode1 & 0xFFu);
+        d.blend_key |= kDualSourceKeyBit;
       } else {
         MPT_LOG_FIRST(mpt::diag::LogCategory::Vulkan, mpt::diag::LogLevel::Info, "gx_const_dst_alpha", 0u,
                       "Constant destination alpha with source-alpha blending (BP 0x42 = 0x{:06X}) needs "
