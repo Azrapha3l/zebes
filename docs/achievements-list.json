@@ -1,0 +1,808 @@
+{
+  "format": 1,
+  "game": "zebes",
+  "source": "events",
+  "versions": ">=0.1.0",
+  "achievements": [
+    {
+      "id": 1,
+      "title": "Rearmed",
+      "description": "Metroid Prime: Recover the Missile Launcher on Tallon IV.",
+      "points": 5,
+      "event": "mp1_missile_launcher",
+      "icon": "rocket"
+    },
+    {
+      "id": 2,
+      "title": "Tuck and Roll",
+      "description": "Metroid Prime: Recover the Morph Ball.",
+      "points": 5,
+      "event": "mp1_morph_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 3,
+      "title": "Small Charges",
+      "description": "Metroid Prime: Recover the Morph Ball Bombs.",
+      "points": 5,
+      "event": "mp1_bombs",
+      "icon": "bomb"
+    },
+    {
+      "id": 4,
+      "title": "Hold the Trigger",
+      "description": "Metroid Prime: Recover the Charge Beam.",
+      "points": 5,
+      "event": "mp1_charge_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 5,
+      "title": "Second Step",
+      "description": "Metroid Prime: Recover the Space Jump Boots.",
+      "points": 10,
+      "event": "mp1_space_jump",
+      "icon": "steps"
+    },
+    {
+      "id": 6,
+      "title": "Heat Shield",
+      "description": "Metroid Prime: Recover the Varia Suit.",
+      "points": 10,
+      "event": "mp1_varia_suit",
+      "icon": "shield"
+    },
+    {
+      "id": 7,
+      "title": "Rolling Thunder",
+      "description": "Metroid Prime: Recover the Boost Ball.",
+      "points": 10,
+      "event": "mp1_boost_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 8,
+      "title": "Rail Rider",
+      "description": "Metroid Prime: Recover the Spider Ball.",
+      "points": 10,
+      "event": "mp1_spider_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 9,
+      "title": "Hooked",
+      "description": "Metroid Prime: Recover the Grapple Beam.",
+      "points": 10,
+      "event": "mp1_grapple",
+      "icon": "anchor"
+    },
+    {
+      "id": 10,
+      "title": "Charged Atmosphere",
+      "description": "Metroid Prime: Find the Wave Beam.",
+      "points": 10,
+      "event": "mp1_wave_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 11,
+      "title": "Cold Snap",
+      "description": "Metroid Prime: Find the Ice Beam.",
+      "points": 10,
+      "event": "mp1_ice_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 12,
+      "title": "Molten Core",
+      "description": "Metroid Prime: Find the Plasma Beam.",
+      "points": 25,
+      "event": "mp1_plasma_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 13,
+      "title": "Heat Signature",
+      "description": "Metroid Prime: Find the Thermal Visor.",
+      "points": 10,
+      "event": "mp1_thermal_visor",
+      "icon": "crosshair"
+    },
+    {
+      "id": 14,
+      "title": "Seeing Through It",
+      "description": "Metroid Prime: Find the X-Ray Visor.",
+      "points": 25,
+      "event": "mp1_xray_visor",
+      "icon": "crosshair"
+    },
+    {
+      "id": 15,
+      "title": "Deep End",
+      "description": "Metroid Prime: Find the Gravity Suit.",
+      "points": 25,
+      "event": "mp1_gravity_suit",
+      "icon": "shield"
+    },
+    {
+      "id": 16,
+      "title": "Glowing Red",
+      "description": "Metroid Prime: Find the Phazon Suit.",
+      "points": 25,
+      "event": "mp1_phazon_suit",
+      "icon": "shield"
+    },
+    {
+      "id": 17,
+      "title": "Clean Sweep",
+      "description": "Metroid Prime: Find the Power Bomb.",
+      "points": 10,
+      "event": "mp1_power_bomb",
+      "icon": "bomb"
+    },
+    {
+      "id": 18,
+      "title": "Heavy Ordnance",
+      "description": "Metroid Prime: Find the Super Missile.",
+      "points": 10,
+      "event": "mp1_super_missile",
+      "icon": "rocket"
+    },
+    {
+      "id": 19,
+      "title": "Chain Lightning",
+      "description": "Metroid Prime: Find the Wavebuster.",
+      "points": 10,
+      "event": "mp1_wavebuster",
+      "icon": "bolt"
+    },
+    {
+      "id": 20,
+      "title": "Frost Bloom",
+      "description": "Metroid Prime: Find the Ice Spreader.",
+      "points": 10,
+      "event": "mp1_ice_spreader",
+      "icon": "rocket"
+    },
+    {
+      "id": 21,
+      "title": "Open Flame",
+      "description": "Metroid Prime: Find the Flamethrower.",
+      "points": 10,
+      "event": "mp1_flamethrower",
+      "icon": "bolt"
+    },
+    {
+      "id": 22,
+      "title": "Four Colours",
+      "description": "Metroid Prime: Have all four beams.",
+      "points": 25,
+      "event": "mp1_all_beams",
+      "icon": "bolt"
+    },
+    {
+      "id": 23,
+      "title": "Combination Lock",
+      "description": "Metroid Prime: Have all four Charge Combos.",
+      "points": 25,
+      "event": "mp1_all_combos",
+      "icon": "rocket"
+    },
+    {
+      "id": 24,
+      "title": "Chozo Legacy",
+      "description": "Metroid Prime: Find a Chozo Artifact.",
+      "points": 10,
+      "event": "mp1_artifact_1",
+      "icon": "book"
+    },
+    {
+      "id": 25,
+      "title": "Half the Prophecy",
+      "description": "Metroid Prime: Find six Chozo Artifacts.",
+      "points": 25,
+      "event": "mp1_artifact_6",
+      "icon": "book"
+    },
+    {
+      "id": 26,
+      "title": "The Seal Is Broken",
+      "description": "Metroid Prime: Find all twelve Chozo Artifacts.",
+      "points": 50,
+      "event": "mp1_artifact_12",
+      "icon": "book"
+    },
+    {
+      "id": 27,
+      "title": "Spare Tank",
+      "description": "Metroid Prime: Find an Energy Tank.",
+      "points": 5,
+      "event": "mp1_energy_tank_1",
+      "icon": "heart"
+    },
+    {
+      "id": 28,
+      "title": "Seven Lives",
+      "description": "Metroid Prime: Carry seven Energy Tanks.",
+      "points": 10,
+      "event": "mp1_energy_tank_7",
+      "icon": "heart"
+    },
+    {
+      "id": 29,
+      "title": "Topped Off",
+      "description": "Metroid Prime: Carry all fourteen Energy Tanks.",
+      "points": 25,
+      "event": "mp1_energy_tank_14",
+      "icon": "heart"
+    },
+    {
+      "id": 30,
+      "title": "Stockpile",
+      "description": "Metroid Prime: Carry 50 Missiles.",
+      "points": 10,
+      "event": "mp1_missiles_50",
+      "icon": "rocket"
+    },
+    {
+      "id": 31,
+      "title": "Arsenal",
+      "description": "Metroid Prime: Carry 250 Missiles.",
+      "points": 25,
+      "event": "mp1_missiles_250",
+      "icon": "rocket"
+    },
+    {
+      "id": 32,
+      "title": "Demolition Crew",
+      "description": "Metroid Prime: Carry 8 Power Bombs.",
+      "points": 25,
+      "event": "mp1_power_bombs_8",
+      "icon": "bomb"
+    },
+    {
+      "id": 33,
+      "title": "Hunter Restored",
+      "description": "Metroid Prime: Have every beam, visor, suit and Morph Ball upgrade.",
+      "points": 50,
+      "event": "mp1_all_upgrades",
+      "icon": "star"
+    },
+    {
+      "id": 34,
+      "title": "Recharged",
+      "description": "Metroid Prime 2: Echoes: Get the Charge Beam back from the Ing.",
+      "points": 5,
+      "event": "mp2_charge_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 35,
+      "title": "Back to Basics",
+      "description": "Metroid Prime 2: Echoes: Get the Morph Ball Bombs back from the Ing.",
+      "points": 5,
+      "event": "mp2_bombs",
+      "icon": "bomb"
+    },
+    {
+      "id": 36,
+      "title": "Reloaded",
+      "description": "Metroid Prime 2: Echoes: Get the Missile Launcher back from the Ing.",
+      "points": 5,
+      "event": "mp2_missile_launcher",
+      "icon": "rocket"
+    },
+    {
+      "id": 37,
+      "title": "Off the Ground",
+      "description": "Metroid Prime 2: Echoes: Get the Space Jump Boots back from the Ing.",
+      "points": 10,
+      "event": "mp2_space_jump",
+      "icon": "steps"
+    },
+    {
+      "id": 38,
+      "title": "Burst of Speed",
+      "description": "Metroid Prime 2: Echoes: Get the Boost Ball back from the Ing.",
+      "points": 10,
+      "event": "mp2_boost_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 39,
+      "title": "Magnetic Personality",
+      "description": "Metroid Prime 2: Echoes: Get the Spider Ball back from the Ing.",
+      "points": 10,
+      "event": "mp2_spider_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 40,
+      "title": "Shadow Play",
+      "description": "Metroid Prime 2: Echoes: Find the Dark Beam.",
+      "points": 10,
+      "event": "mp2_dark_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 41,
+      "title": "Bright Idea",
+      "description": "Metroid Prime 2: Echoes: Find the Light Beam.",
+      "points": 10,
+      "event": "mp2_light_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 42,
+      "title": "Grey Area",
+      "description": "Metroid Prime 2: Echoes: Find the Annihilator Beam.",
+      "points": 25,
+      "event": "mp2_annihilator_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 43,
+      "title": "Other Side",
+      "description": "Metroid Prime 2: Echoes: Find the Dark Visor.",
+      "points": 10,
+      "event": "mp2_dark_visor",
+      "icon": "crosshair"
+    },
+    {
+      "id": 44,
+      "title": "Sound Thinking",
+      "description": "Metroid Prime 2: Echoes: Find the Echo Visor.",
+      "points": 10,
+      "event": "mp2_echo_visor",
+      "icon": "crosshair"
+    },
+    {
+      "id": 45,
+      "title": "Dressed for the Dark",
+      "description": "Metroid Prime 2: Echoes: Find the Dark Suit.",
+      "points": 10,
+      "event": "mp2_dark_suit",
+      "icon": "shield"
+    },
+    {
+      "id": 46,
+      "title": "Clothed in Light",
+      "description": "Metroid Prime 2: Echoes: Find the Light Suit.",
+      "points": 25,
+      "event": "mp2_light_suit",
+      "icon": "shield"
+    },
+    {
+      "id": 47,
+      "title": "Lift Off the Bottom",
+      "description": "Metroid Prime 2: Echoes: Find the Gravity Boost.",
+      "points": 10,
+      "event": "mp2_gravity_boost",
+      "icon": "steps"
+    },
+    {
+      "id": 48,
+      "title": "Tethered",
+      "description": "Metroid Prime 2: Echoes: Find the Grapple Beam.",
+      "points": 10,
+      "event": "mp2_grapple",
+      "icon": "anchor"
+    },
+    {
+      "id": 49,
+      "title": "Five at Once",
+      "description": "Metroid Prime 2: Echoes: Find the Seeker Launcher.",
+      "points": 10,
+      "event": "mp2_seeker",
+      "icon": "rocket"
+    },
+    {
+      "id": 50,
+      "title": "Spin Cycle",
+      "description": "Metroid Prime 2: Echoes: Find the Screw Attack.",
+      "points": 25,
+      "event": "mp2_screw_attack",
+      "icon": "steps"
+    },
+    {
+      "id": 51,
+      "title": "Heavy Payload",
+      "description": "Metroid Prime 2: Echoes: Find the Super Missile.",
+      "points": 10,
+      "event": "mp2_super_missile",
+      "icon": "rocket"
+    },
+    {
+      "id": 52,
+      "title": "Singularity",
+      "description": "Metroid Prime 2: Echoes: Find the Darkburst.",
+      "points": 10,
+      "event": "mp2_darkburst",
+      "icon": "rocket"
+    },
+    {
+      "id": 53,
+      "title": "Solar Flare",
+      "description": "Metroid Prime 2: Echoes: Find the Sunburst.",
+      "points": 10,
+      "event": "mp2_sunburst",
+      "icon": "rocket"
+    },
+    {
+      "id": 54,
+      "title": "Grey Thunder",
+      "description": "Metroid Prime 2: Echoes: Find the Sonic Boom.",
+      "points": 10,
+      "event": "mp2_sonic_boom",
+      "icon": "rocket"
+    },
+    {
+      "id": 55,
+      "title": "Clearing the Air",
+      "description": "Metroid Prime 2: Echoes: Find a Power Bomb.",
+      "points": 10,
+      "event": "mp2_power_bomb",
+      "icon": "bomb"
+    },
+    {
+      "id": 56,
+      "title": "Polyglot",
+      "description": "Metroid Prime 2: Echoes: Have all four Translator upgrades.",
+      "points": 25,
+      "event": "mp2_translators",
+      "icon": "crosshair"
+    },
+    {
+      "id": 57,
+      "title": "Dunes Unlocked",
+      "description": "Metroid Prime 2: Echoes: Find the three Dark Agon Temple Keys.",
+      "points": 10,
+      "event": "mp2_agon_keys",
+      "icon": "key"
+    },
+    {
+      "id": 58,
+      "title": "Bog Unlocked",
+      "description": "Metroid Prime 2: Echoes: Find the three Dark Torvus Temple Keys.",
+      "points": 10,
+      "event": "mp2_torvus_keys",
+      "icon": "key"
+    },
+    {
+      "id": 59,
+      "title": "Hive Unlocked",
+      "description": "Metroid Prime 2: Echoes: Find the three Ing Hive Temple Keys.",
+      "points": 10,
+      "event": "mp2_hive_keys",
+      "icon": "key"
+    },
+    {
+      "id": 60,
+      "title": "Skyward",
+      "description": "Metroid Prime 2: Echoes: Find a Sky Temple Key.",
+      "points": 10,
+      "event": "mp2_sky_key_1",
+      "icon": "key"
+    },
+    {
+      "id": 61,
+      "title": "Gate to the Sky",
+      "description": "Metroid Prime 2: Echoes: Find all nine Sky Temple Keys.",
+      "points": 50,
+      "event": "mp2_sky_keys_9",
+      "icon": "key"
+    },
+    {
+      "id": 62,
+      "title": "Reserve Power",
+      "description": "Metroid Prime 2: Echoes: Find an Energy Tank.",
+      "points": 5,
+      "event": "mp2_energy_tank_1",
+      "icon": "heart"
+    },
+    {
+      "id": 63,
+      "title": "Hard to Kill",
+      "description": "Metroid Prime 2: Echoes: Carry seven Energy Tanks.",
+      "points": 10,
+      "event": "mp2_energy_tank_7",
+      "icon": "heart"
+    },
+    {
+      "id": 64,
+      "title": "Unbreakable",
+      "description": "Metroid Prime 2: Echoes: Carry all fourteen Energy Tanks.",
+      "points": 25,
+      "event": "mp2_energy_tank_14",
+      "icon": "heart"
+    },
+    {
+      "id": 65,
+      "title": "Ammunition Depot",
+      "description": "Metroid Prime 2: Echoes: Carry 100 Missiles.",
+      "points": 10,
+      "event": "mp2_missiles_100",
+      "icon": "rocket"
+    },
+    {
+      "id": 66,
+      "title": "Missile Hoard",
+      "description": "Metroid Prime 2: Echoes: Carry 250 Missiles.",
+      "points": 25,
+      "event": "mp2_missiles_250",
+      "icon": "rocket"
+    },
+    {
+      "id": 67,
+      "title": "Light and Dark",
+      "description": "Metroid Prime 2: Echoes: Have every beam, visor, suit and Morph Ball upgrade.",
+      "points": 50,
+      "event": "mp2_all_upgrades",
+      "icon": "star"
+    },
+    {
+      "id": 68,
+      "title": "Locked and Loaded",
+      "description": "Metroid Prime 3: Corruption: Find the Missile Launcher.",
+      "points": 5,
+      "event": "mp3_missile_launcher",
+      "icon": "rocket"
+    },
+    {
+      "id": 69,
+      "title": "Pull Your Weight",
+      "description": "Metroid Prime 3: Corruption: Find the Grapple Lasso.",
+      "points": 10,
+      "event": "mp3_grapple_lasso",
+      "icon": "anchor"
+    },
+    {
+      "id": 70,
+      "title": "Swing Shift",
+      "description": "Metroid Prime 3: Corruption: Find the Grapple Swing.",
+      "points": 10,
+      "event": "mp3_grapple_swing",
+      "icon": "anchor"
+    },
+    {
+      "id": 71,
+      "title": "Live Wire",
+      "description": "Metroid Prime 3: Corruption: Find the Grapple Voltage.",
+      "points": 25,
+      "event": "mp3_grapple_voltage",
+      "icon": "anchor"
+    },
+    {
+      "id": 72,
+      "title": "Welder",
+      "description": "Metroid Prime 3: Corruption: Find the Plasma Beam.",
+      "points": 10,
+      "event": "mp3_plasma_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 73,
+      "title": "Phazon Piercer",
+      "description": "Metroid Prime 3: Corruption: Find the Nova Beam.",
+      "points": 25,
+      "event": "mp3_nova_beam",
+      "icon": "bolt"
+    },
+    {
+      "id": 74,
+      "title": "Cold Storage",
+      "description": "Metroid Prime 3: Corruption: Find the Ice Missile.",
+      "points": 10,
+      "event": "mp3_ice_missile",
+      "icon": "rocket"
+    },
+    {
+      "id": 75,
+      "title": "Target Rich",
+      "description": "Metroid Prime 3: Corruption: Find the Seeker Missile.",
+      "points": 10,
+      "event": "mp3_seeker_missile",
+      "icon": "rocket"
+    },
+    {
+      "id": 76,
+      "title": "At Your Command",
+      "description": "Metroid Prime 3: Corruption: Find the Command Visor.",
+      "points": 10,
+      "event": "mp3_command_visor",
+      "icon": "crosshair"
+    },
+    {
+      "id": 77,
+      "title": "Bare Bones",
+      "description": "Metroid Prime 3: Corruption: Find the X-Ray Visor.",
+      "points": 25,
+      "event": "mp3_xray_visor",
+      "icon": "crosshair"
+    },
+    {
+      "id": 78,
+      "title": "Somersault",
+      "description": "Metroid Prime 3: Corruption: Find the Screw Attack.",
+      "points": 25,
+      "event": "mp3_screw_attack",
+      "icon": "steps"
+    },
+    {
+      "id": 79,
+      "title": "Ramp Up",
+      "description": "Metroid Prime 3: Corruption: Find the Boost Ball.",
+      "points": 10,
+      "event": "mp3_boost_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 80,
+      "title": "Stick Around",
+      "description": "Metroid Prime 3: Corruption: Find the Spider Ball.",
+      "points": 10,
+      "event": "mp3_spider_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 81,
+      "title": "Overcharged Sphere",
+      "description": "Metroid Prime 3: Corruption: Find the Hyper Ball.",
+      "points": 25,
+      "event": "mp3_hyper_ball",
+      "icon": "gem"
+    },
+    {
+      "id": 82,
+      "title": "Overcharged Payload",
+      "description": "Metroid Prime 3: Corruption: Find the Hyper Missile.",
+      "points": 25,
+      "event": "mp3_hyper_missile",
+      "icon": "rocket"
+    },
+    {
+      "id": 83,
+      "title": "Overcharged Grip",
+      "description": "Metroid Prime 3: Corruption: Find the Hyper Grapple.",
+      "points": 25,
+      "event": "mp3_hyper_grapple",
+      "icon": "anchor"
+    },
+    {
+      "id": 84,
+      "title": "Air Support",
+      "description": "Metroid Prime 3: Corruption: Find the Ship Missile upgrade.",
+      "points": 10,
+      "event": "mp3_ship_missile",
+      "icon": "rocket"
+    },
+    {
+      "id": 85,
+      "title": "Heavy Lifting",
+      "description": "Metroid Prime 3: Corruption: Find the Ship Grapple.",
+      "points": 10,
+      "event": "mp3_ship_grapple",
+      "icon": "rocket"
+    },
+    {
+      "id": 86,
+      "title": "Spark of Power",
+      "description": "Metroid Prime 3: Corruption: Find an Energy Cell.",
+      "points": 10,
+      "event": "mp3_energy_cell_1",
+      "icon": "bolt"
+    },
+    {
+      "id": 87,
+      "title": "Full Charge",
+      "description": "Metroid Prime 3: Corruption: Find all nine Energy Cells.",
+      "points": 25,
+      "event": "mp3_energy_cell_9",
+      "icon": "bolt"
+    },
+    {
+      "id": 88,
+      "title": "Extra Margin",
+      "description": "Metroid Prime 3: Corruption: Find an Energy Tank.",
+      "points": 5,
+      "event": "mp3_energy_tank_1",
+      "icon": "heart"
+    },
+    {
+      "id": 89,
+      "title": "Steady Hands",
+      "description": "Metroid Prime 3: Corruption: Carry seven Energy Tanks.",
+      "points": 10,
+      "event": "mp3_energy_tank_7",
+      "icon": "heart"
+    },
+    {
+      "id": 90,
+      "title": "Iron Constitution",
+      "description": "Metroid Prime 3: Corruption: Carry fourteen Energy Tanks.",
+      "points": 25,
+      "event": "mp3_energy_tank_14",
+      "icon": "heart"
+    },
+    {
+      "id": 91,
+      "title": "Ammo Belt",
+      "description": "Metroid Prime 3: Corruption: Carry 100 Missiles.",
+      "points": 10,
+      "event": "mp3_missiles_100",
+      "icon": "rocket"
+    },
+    {
+      "id": 92,
+      "title": "Halfway There",
+      "description": "Metroid Prime 3: Corruption: Reach 50% items.",
+      "points": 10,
+      "event": "mp3_items_50",
+      "icon": "medal"
+    },
+    {
+      "id": 93,
+      "title": "Completionist",
+      "description": "Metroid Prime 3: Corruption: Reach 100% items.",
+      "points": 50,
+      "event": "mp3_items_100",
+      "icon": "star"
+    },
+    {
+      "id": 94,
+      "title": "Corruption Within",
+      "description": "Metroid Prime 3: Corruption: Enter Hypermode.",
+      "points": 5,
+      "event": "mp3_hypermode_1",
+      "icon": "star"
+    },
+    {
+      "id": 95,
+      "title": "Living Dangerously",
+      "description": "Metroid Prime 3: Corruption: Enter Hypermode 100 times.",
+      "points": 25,
+      "event": "mp3_hypermode_100",
+      "icon": "star"
+    },
+    {
+      "id": 96,
+      "title": "Exterminator",
+      "description": "Metroid Prime 3: Corruption: Defeat 100 enemies.",
+      "points": 10,
+      "event": "mp3_enemies_100",
+      "icon": "medal"
+    },
+    {
+      "id": 97,
+      "title": "Pest Control",
+      "description": "Metroid Prime 3: Corruption: Defeat 1,000 enemies.",
+      "points": 25,
+      "event": "mp3_enemies_1000",
+      "icon": "medal"
+    },
+    {
+      "id": 98,
+      "title": "Trigger Happy",
+      "description": "Metroid Prime 3: Corruption: Fire 10,000 shots.",
+      "points": 10,
+      "event": "mp3_shots_10000",
+      "icon": "bolt"
+    },
+    {
+      "id": 99,
+      "title": "Backed Up",
+      "description": "Metroid Prime 3: Corruption: Save your game 25 times.",
+      "points": 5,
+      "event": "mp3_saves_25",
+      "icon": "medal"
+    },
+    {
+      "id": 100,
+      "title": "Fully Corrupted",
+      "description": "Metroid Prime 3: Corruption: Have every beam, missile, visor, grapple and Morph Ball upgrade.",
+      "points": 50,
+      "event": "mp3_all_upgrades",
+      "icon": "star"
+    }
+  ]
+}

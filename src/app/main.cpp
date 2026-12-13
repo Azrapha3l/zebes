@@ -28,6 +28,7 @@
 #include "mpt/runtime/wii_mmio.hpp"
 #include "mpt/runtime/prime_controls.hpp"
 #include "mpt/runtime/wpad_hle.hpp"
+#include "mpt/achievements/achievements.hpp"
 #include "mpt/ui/config_menu.hpp"
 #include "mpt/gx/gx_texture.hpp"
 #include "mpt/texpack/button_prompts.hpp"
@@ -79,6 +80,7 @@ struct CliOptions {
   bool smooth_capture = false; // --smooth-capture: screenshots of in-between frames only
   std::uint64_t wpad_pulse_until = 0; // --wpad-pulse-until <guest frame>: stop --wpad-pulse there
   int dual_stick = -1;         // --dual-stick 0|1: dual-stick controls off/on (this run only)
+  bool achievements_preview = false; // --achievements-preview: open the Achievements page, show a popup
   std::uint64_t hidden_run = 0; // --hidden-run <n>: normal interactive loop in a hidden window, exits after n frames
   std::uint64_t trilogy_menu_at = 0; // --trilogy-menu-at <n>: as if F1 > Trilogy Menu were chosen at host frame n
   int button_prompts = -1;     // --button-prompts N: 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 Wii (this run only)
@@ -250,6 +252,8 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.watch_u32 = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 16));
     } else if (std::strcmp(argv[i], "--gx-max-lag") == 0 && i + 1 < argc) {
       opts.gx_max_lag = std::atoi(argv[++i]);
+    } else if (std::strcmp(argv[i], "--achievements-preview") == 0) {
+      opts.achievements_preview = true;
     } else if (std::strcmp(argv[i], "--screenshot-from") == 0 && i + 1 < argc) {
       opts.screenshot_from = std::strtoull(argv[++i], nullptr, 10);
     } else if (std::strcmp(argv[i], "--screenshot-every") == 0 && i + 1 < argc) {
@@ -1272,7 +1276,9 @@ int run_session(int argc, char** argv, HostSession& host) {
   std::mutex report_mutex;
   std::filesystem::path report_cpu_dir;
   std::atomic<bool> report_cpu_pending{false};
-  gx_fifo.set_xfb_copy_callback([&gx_renderer, &guest_xfb_copies, &dump_frame, &write_snapshot, &report_mutex,
+  // Achievements: checked on guest frames, shown by the F1 menu (set up once the game is known).
+  mpt::ach::Tracker achievements;
+  gx_fifo.set_xfb_copy_callback([&achievements, &gx_renderer, &guest_xfb_copies, &dump_frame, &write_snapshot, &report_mutex,
                                  &report_cpu_dir, &report_cpu_pending, &gx_feeder, &mmio, &mem](mpt::gx::GxFrameSnapshot& snap) {
     dump_frame(snap);
     if (report_cpu_pending.exchange(false, std::memory_order_acq_rel)) {
@@ -1291,6 +1297,7 @@ int run_session(int argc, char** argv, HostSession& host) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Report: guest frame {} ({} draws) -> '{}'", snap.frame_index,
                    snap.batches.size(), dir.string());
     }
+    achievements.on_guest_frame(mem);
     const std::uint64_t snap_frame = snap.frame_index;
     gx_renderer.submit_frame(std::move(snap)); // converted on the renderer's converter thread
     guest_xfb_copies.fetch_add(1, std::memory_order_relaxed);
@@ -1360,6 +1367,22 @@ int run_session(int argc, char** argv, HostSession& host) {
   const bool run_guest = game_mod.is_loaded() && loaded_dol_entry != 0u && !cli.no_guest &&
                          (!cli.smoke_test || cli.smoke_guest);
   menu.set_guest_running(run_guest);
+  {
+    // No unlocks from smoke tests or other automated runs.
+    std::optional<mpt::ach::Game> ach_game;
+    if (run_guest && !cli.smoke_test) {
+      if (game_module == "mp1") ach_game = mpt::ach::Game::Mp1;
+      if (game_module == "mp2") ach_game = mpt::ach::Game::Mp2;
+      if (game_module == "mp3") ach_game = mpt::ach::Game::Mp3;
+    }
+    achievements.init(data_dir, ach_game ? &*ach_game : nullptr);
+    menu.set_achievements(&achievements);
+    if (cli.achievements_preview) {
+      menu.set_open(true, cfg, config_path);
+      menu.request_tab(3);
+      achievements.preview_popup(0);
+    }
+  }
   // Back to the Trilogy menu from a game (F1 menu), in the same window like an OSExec.
   menu.set_trilogy_menu_available(run_guest && game_module != "fe" && !cli.smoke_test);
   std::atomic<bool> guest_finished{false};
@@ -1547,6 +1570,7 @@ int run_session(int argc, char** argv, HostSession& host) {
   };
 
   while (running) {
+    achievements.on_host_frame();
     if (menu.quit_requested()) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Quit Game chosen in the F1 menu.");
       break;
@@ -1970,6 +1994,7 @@ int run_session(int argc, char** argv, HostSession& host) {
                "EfbCopies={}",
                gx_renderer.rendered_frames(), gx_renderer.interpolated_frames(), gx_renderer.interpolation_cuts(),
                gx_renderer.rendered_draws(), gx_renderer.textures_uploaded(), gx_renderer.efb_copies());
+  achievements.shutdown();
   vk.shutdown_imgui_vulkan();
   menu.shutdown();
   gx_renderer.shutdown(vk);

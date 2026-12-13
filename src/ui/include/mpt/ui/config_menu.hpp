@@ -1,6 +1,8 @@
 #pragma once
 
+#include "mpt/achievements/achievements.hpp"
 #include "mpt/config/config.hpp"
+#include "mpt/ui/achievements_ui.hpp"
 #include "mpt/diagnostics/frame_timer.hpp"
 #include "mpt/input/input_manager.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
@@ -44,6 +46,8 @@ public:
   bool trilogy_menu_requested() const noexcept { return m_trilogy_menu_requested; }
   void set_trilogy_menu_available(bool available) noexcept { m_trilogy_menu_available = available; }
   void request_trilogy_menu() noexcept { m_trilogy_menu_requested = true; }
+  // Shows a page of the menu the next time it draws (0 General .. 4 Advanced; 3 Achievements).
+  void request_tab(int tab) noexcept { m_requested_tab = tab; }
   // While a game runs the welcome card is replaced by a short corner hint.
   void set_guest_running(bool running) noexcept { m_guest_running = running; }
   // A short message in the top-left corner for about four seconds.
@@ -52,6 +56,13 @@ public:
     m_toast_frames = 240;
   }
   void set_open(bool open, mpt::config::AppConfig& cfg, const std::filesystem::path& config_path);
+  // Achievements for the F1 page and the unlock popups (may be null).
+  void set_achievements(mpt::ach::Tracker* tracker) noexcept {
+    m_achievements = tracker;
+    if (tracker && tracker->active()) {
+      m_ach_game_tab = static_cast<int>(tracker->game());
+    }
+  }
 
 private:
   void draw_welcome_shell(float scale,
@@ -73,6 +84,9 @@ private:
                                 const mpt::vk::VkContext& vk,
                                 const mpt::diag::FrameStats& stats);
 
+  mpt::ach::Tracker* m_achievements = nullptr;
+  AchievementPopups m_ach_popups;
+  int m_ach_game_tab = 0;
   bool m_initialized = false;
   bool m_open = false;
   bool m_quit_requested = false;

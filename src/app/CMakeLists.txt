@@ -34,6 +34,7 @@ set(_whole_archives
 )
 set(_normal_archives
   "$<TARGET_FILE:mpt_ui>"
+  "$<TARGET_FILE:mpt_achievements>"
   "$<TARGET_FILE:mpt_vk>"
   "$<TARGET_FILE:mpt_gx>"
   "$<TARGET_FILE:mpt_texpack>"
@@ -72,6 +73,7 @@ add_custom_target(mpt_link_kit ALL
   DEPENDS
     mpt_app_runtime
     mpt_ui
+    mpt_achievements
     mpt_vk
     mpt_gx
     mpt_texpack

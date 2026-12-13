@@ -252,6 +252,7 @@ void ConfigMenu::render(VkCommandBuffer cmd,
     ImGui::TextColored(ImVec4(0.22f, 0.85f, 0.96f, 1.0f), "%s", m_toast.c_str());
     ImGui::End();
   }
+  m_ach_popups.draw(m_achievements, scale);
   if (cfg.show_fps_overlay) {
     draw_fps_overlay(scale, frame_stats);
   }
@@ -365,7 +366,7 @@ void ConfigMenu::draw_menu_overlay(float scale,
     }
   }
 
-  static constexpr std::array<const char*, 4> kTabs = {"General", "Video", "Controls", "Advanced"};
+  static constexpr std::array<const char*, 5> kTabs = {"General", "Video", "Controls", "Achievements", "Advanced"};
   static int focused_tab = -1;
 
   const bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
@@ -430,7 +431,8 @@ void ConfigMenu::draw_menu_overlay(float scale,
         case 0: draw_tab_general(cfg, config_path); break;
         case 1: draw_tab_video(cfg, vk); break;
         case 2: draw_tab_controls(cfg, input); break;
-        case 3: draw_tab_advanced(cfg, vk); break;
+        case 3: draw_achievements_page(m_achievements, scale, m_ach_game_tab); break;
+        case 4: draw_tab_advanced(cfg, vk); break;
         default: break;
         }
         ImGui::EndChild();
