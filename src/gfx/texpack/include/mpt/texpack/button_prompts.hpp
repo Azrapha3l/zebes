@@ -18,8 +18,9 @@
 
 namespace mpt::texpack {
 
-enum class WiiGlyph : std::uint8_t { A, B, One, Two, Plus, Minus, C, Z, Count };
-enum class PadButton : std::uint8_t { South, East, West, North, LB, RB, LT, RT, Back, Start, Guide };
+// Stick is the Nunchuk's control stick (the left stick of a controller).
+enum class WiiGlyph : std::uint8_t { A, B, One, Two, Plus, Minus, C, Z, Stick, Count };
+enum class PadButton : std::uint8_t { South, East, West, North, LB, RB, LT, RT, Back, Start, Guide, LStick };
 enum class PromptFamily : std::uint8_t { Xbox, PlayStation, Nintendo };
 using PromptMap = std::array<PadButton, static_cast<std::size_t>(WiiGlyph::Count)>;
 
@@ -49,6 +50,12 @@ public:
   // the games' UI textures.
   std::shared_ptr<const ReplacementImage> render(PadButton button, PromptFamily family, bool ring, bool opaque,
                                                  const std::array<std::uint8_t, 4>& box);
+  // A wider icon (aspect = width / height of the game texture), optionally with a second button
+  // after a "+" (combinations such as MP1's map "Z + stick").
+  std::shared_ptr<const ReplacementImage> render(PadButton button, PromptFamily family, bool ring, bool opaque,
+                                                 const std::array<std::uint8_t, 4>& box, float aspect,
+                                                 PadButton second, const std::array<std::uint8_t, 4>& plus_box,
+                                                 const std::array<std::uint8_t, 4>& second_box);
 
   static std::size_t known_texture_count() noexcept;
 
@@ -58,6 +65,10 @@ private:
     bool ring;
     bool opaque;
     std::array<std::uint8_t, 4> box;
+    float aspect;
+    WiiGlyph glyph2; // Count: a single button
+    std::array<std::uint8_t, 4> plus_box;
+    std::array<std::uint8_t, 4> box2;
   };
   const Known* lookup(const TextureName& name) const;
 
@@ -68,7 +79,8 @@ private:
   bool m_enabled = true;
   PromptFamily m_family = PromptFamily::Xbox;
   PromptMap m_map{};
-  std::map<std::tuple<int, int, bool, bool, std::uint32_t>, std::shared_ptr<const ReplacementImage>> m_cache;
+  std::map<std::tuple<int, int, bool, bool, std::uint32_t, int, std::uint32_t>, std::shared_ptr<const ReplacementImage>>
+      m_cache;
 };
 
 } // namespace mpt::texpack

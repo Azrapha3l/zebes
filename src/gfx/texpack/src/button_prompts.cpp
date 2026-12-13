@@ -38,6 +38,10 @@ struct KnownEntry {
   bool ring;
   bool opaque;
   std::array<std::uint8_t, 4> box;
+  float aspect = 1.0f;                 // texture width / height
+  WiiGlyph glyph2 = WiiGlyph::Count;   // a second button after a "+", or none
+  std::array<std::uint8_t, 4> plus_box{};
+  std::array<std::uint8_t, 4> box2{};
 };
 constexpr KnownEntry kKnown[] = {
     {"tex1_32x32_47002754133e4ff5_6", WiiGlyph::A, false, false, {46, 42, 223, 215}},
@@ -79,6 +83,11 @@ constexpr KnownEntry kKnown[] = {
     {"tex1_32x32_2d9b5d2d0a406a63_6", WiiGlyph::Two, false, false, {30, 24, 237, 233}},
     {"tex1_32x32_52bc65cd8d4b0905_6", WiiGlyph::C, false, false, {22, 48, 229, 201}},
     {"tex1_32x32_8a3e8ec9d97c84f7_6", WiiGlyph::Z, false, false, {34, 48, 219, 195}},
+    // MP1 map legend (found in a texture dump of the map screen): the Nunchuk stick (Rotate) and
+    // "Z + stick" (Move).
+    {"tex1_64x32_bf152ef2b7f5c2fd_5", WiiGlyph::Stick, false, false, {73, 25, 178, 230}, 2.0f},
+    {"tex1_76x32_23cf53ad89c9fd1b_5", WiiGlyph::Z, false, false, {7, 49, 78, 197}, 2.375f, WiiGlyph::Stick,
+     {88, 82, 126, 173}, {146, 16, 238, 239}},
 };
 
 struct Rgba {
@@ -95,13 +104,16 @@ constexpr int kSize = 128;
 // A float canvas with "over" compositing of anti-aliased (4x4 supersampled) shapes.
 class Canvas {
 public:
-  Canvas() : m_px(static_cast<std::size_t>(kSize) * kSize, Rgba{0, 0, 0, 0}) {}
+  explicit Canvas(int w = kSize, int h = kSize)
+      : m_w(w), m_h(h), m_px(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), Rgba{0, 0, 0, 0}) {}
+  int width() const noexcept { return m_w; }
+  int height() const noexcept { return m_h; }
 
   void fill(const Rgba& c) { std::fill(m_px.begin(), m_px.end(), c); }
 
   void shape(const std::function<bool(float, float)>& inside, const Rgba& c) {
-    for (int y = 0; y < kSize; ++y) {
-      for (int x = 0; x < kSize; ++x) {
+    for (int y = 0; y < m_h; ++y) {
+      for (int x = 0; x < m_w; ++x) {
         int hits = 0;
         for (int sy = 0; sy < 4; ++sy) {
           for (int sx = 0; sx < 4; ++sx) {
@@ -119,7 +131,7 @@ public:
   }
 
   void blend(int x, int y, const Rgba& c, float cover) {
-    Rgba& d = m_px[static_cast<std::size_t>(y) * kSize + static_cast<std::size_t>(x)];
+    Rgba& d = m_px[static_cast<std::size_t>(y) * static_cast<std::size_t>(m_w) + static_cast<std::size_t>(x)];
     const float a = c.a * cover;
     const float out_a = a + d.a * (1.0f - a);
     if (out_a <= 0.0f) {
@@ -133,11 +145,12 @@ public:
 
   // RGBA8, rows bottom-up (the games' UI textures are stored upside down).
   std::vector<std::uint8_t> bytes_flipped() const {
-    std::vector<std::uint8_t> out(static_cast<std::size_t>(kSize) * kSize * 4u);
-    for (int y = 0; y < kSize; ++y) {
-      for (int x = 0; x < kSize; ++x) {
-        const Rgba& p = m_px[static_cast<std::size_t>(y) * kSize + static_cast<std::size_t>(x)];
-        std::uint8_t* o = &out[(static_cast<std::size_t>(kSize - 1 - y) * kSize + static_cast<std::size_t>(x)) * 4u];
+    const auto w = static_cast<std::size_t>(m_w);
+    std::vector<std::uint8_t> out(w * static_cast<std::size_t>(m_h) * 4u);
+    for (int y = 0; y < m_h; ++y) {
+      for (int x = 0; x < m_w; ++x) {
+        const Rgba& p = m_px[static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x)];
+        std::uint8_t* o = &out[(static_cast<std::size_t>(m_h - 1 - y) * w + static_cast<std::size_t>(x)) * 4u];
         o[0] = static_cast<std::uint8_t>(std::lround(std::clamp(p.r, 0.0f, 1.0f) * 255.0f));
         o[1] = static_cast<std::uint8_t>(std::lround(std::clamp(p.g, 0.0f, 1.0f) * 255.0f));
         o[2] = static_cast<std::uint8_t>(std::lround(std::clamp(p.b, 0.0f, 1.0f) * 255.0f));
@@ -148,6 +161,8 @@ public:
   }
 
 private:
+  int m_w;
+  int m_h;
   std::vector<Rgba> m_px;
 };
 
@@ -175,7 +190,7 @@ struct ButtonPrompts::FontState {
 PromptMap standard_prompt_map() noexcept {
   // WpadHle::update_from_gamepad: South A, East B, West 1, North 2, Start +, Back -, LB/LT C, RB/RT Z.
   return {PadButton::South, PadButton::East, PadButton::West, PadButton::North,
-          PadButton::Start, PadButton::Back, PadButton::LB,   PadButton::RB};
+          PadButton::Start, PadButton::Back, PadButton::LB,   PadButton::RB, PadButton::LStick};
 }
 
 PromptMap prime_prompt_map(bool menu) noexcept {
@@ -188,7 +203,8 @@ PromptMap prime_prompt_map(bool menu) noexcept {
           menu ? PadButton::RB : PadButton::Start,
           menu ? PadButton::LB : PadButton::Back,
           PadButton::West,
-          PadButton::LT};
+          PadButton::LT,
+          PadButton::LStick};
 }
 
 ButtonPrompts::ButtonPrompts() : m_state(std::make_unique<FontState>()), m_map(standard_prompt_map()) {}
@@ -236,7 +252,7 @@ const ButtonPrompts::Known* ButtonPrompts::lookup(const TextureName& name) const
   static const std::unordered_map<std::string_view, Known> table = [] {
     std::unordered_map<std::string_view, Known> t;
     for (const KnownEntry& e : kKnown) {
-      t.emplace(e.name, Known{e.glyph, e.ring, e.opaque, e.box});
+      t.emplace(e.name, Known{e.glyph, e.ring, e.opaque, e.box, e.aspect, e.glyph2, e.plus_box, e.box2});
     }
     return t;
   }();
@@ -250,6 +266,7 @@ std::shared_ptr<const ReplacementImage> ButtonPrompts::find(const TextureName& n
     return nullptr;
   }
   PadButton button;
+  PadButton second;
   PromptFamily family;
   {
     std::lock_guard lk(m_mutex);
@@ -257,16 +274,37 @@ std::shared_ptr<const ReplacementImage> ButtonPrompts::find(const TextureName& n
       return nullptr;
     }
     button = m_map[static_cast<std::size_t>(k->glyph)];
+    second = k->glyph2 == WiiGlyph::Count ? button : m_map[static_cast<std::size_t>(k->glyph2)];
     family = m_family;
   }
-  return render(button, family, k->ring, k->opaque, k->box);
+  if (k->glyph2 == WiiGlyph::Count && k->aspect == 1.0f) {
+    return render(button, family, k->ring, k->opaque, k->box);
+  }
+  return render(button, family, k->ring, k->opaque, k->box, k->aspect, second,
+                k->glyph2 == WiiGlyph::Count ? std::array<std::uint8_t, 4>{} : k->plus_box,
+                k->glyph2 == WiiGlyph::Count ? std::array<std::uint8_t, 4>{} : k->box2);
 }
 
 std::shared_ptr<const ReplacementImage> ButtonPrompts::render(PadButton button, PromptFamily family, bool ring,
                                                               bool opaque, const std::array<std::uint8_t, 4>& box) {
-  const std::uint32_t box_key = static_cast<std::uint32_t>(box[0]) | (static_cast<std::uint32_t>(box[1]) << 8) |
-                                (static_cast<std::uint32_t>(box[2]) << 16) | (static_cast<std::uint32_t>(box[3]) << 24);
-  const auto key = std::make_tuple(static_cast<int>(button), static_cast<int>(family), ring, opaque, box_key);
+  return render(button, family, ring, opaque, box, 1.0f, button, {}, {});
+}
+
+std::shared_ptr<const ReplacementImage> ButtonPrompts::render(PadButton first, PromptFamily family, bool ring,
+                                                              bool opaque, const std::array<std::uint8_t, 4>& box,
+                                                              float aspect, PadButton second,
+                                                              const std::array<std::uint8_t, 4>& plus_box,
+                                                              const std::array<std::uint8_t, 4>& second_box) {
+  const auto pack = [](const std::array<std::uint8_t, 4>& b) {
+    return static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8) |
+           (static_cast<std::uint32_t>(b[2]) << 16) | (static_cast<std::uint32_t>(b[3]) << 24);
+  };
+  const bool combo = second_box[2] > second_box[0];
+  const std::uint32_t box_key = pack(box);
+  const std::uint32_t box2_key =
+      (combo ? pack(second_box) ^ (pack(plus_box) * 0x9E3779B1u) : 0u) ^ static_cast<std::uint32_t>(aspect * 1000.0f);
+  const auto key = std::make_tuple(static_cast<int>(first), static_cast<int>(family), ring, opaque, box_key,
+                                   static_cast<int>(combo ? second : first), box2_key);
   std::lock_guard lk(m_mutex);
   if (auto it = m_cache.find(key); it != m_cache.end()) {
     return it->second;
@@ -275,17 +313,22 @@ std::shared_ptr<const ReplacementImage> ButtonPrompts::render(PadButton button, 
     return nullptr;
   }
 
-  // Icon area: the original icon's extent, as a square centred on it.
-  const float s = static_cast<float>(kSize) / 255.0f;
-  const float bx0 = box[0] * s, by0 = box[1] * s, bx1 = box[2] * s, by1 = box[3] * s;
-  const float cx = (bx0 + bx1) * 0.5f;
-  const float cy = (by0 + by1) * 0.5f;
-  const float half = std::max(std::min(bx1 - bx0, by1 - by0) * 0.5f, 8.0f);
-
-  Canvas cv;
+  const int canvas_w = std::clamp(static_cast<int>(std::lround(static_cast<float>(kSize) * aspect)), 16, kSize * 4);
+  Canvas cv(canvas_w, kSize);
   if (opaque) {
     cv.fill(Rgba{0, 0, 0, 1});
   }
+  const float sx = static_cast<float>(canvas_w) / 255.0f;
+  const float sy = static_cast<float>(kSize) / 255.0f;
+  // Icon area: the original icon's extent, as a square centred on it.
+  float cx = 0.0f, cy = 0.0f, half = 8.0f;
+  const auto place = [&](const std::array<std::uint8_t, 4>& b) {
+    const float bx0 = b[0] * sx, by0 = b[1] * sy, bx1 = b[2] * sx, by1 = b[3] * sy;
+    cx = (bx0 + bx1) * 0.5f;
+    cy = (by0 + by1) * 0.5f;
+    half = std::max(std::min(bx1 - bx0, by1 - by0) * 0.5f, 8.0f);
+  };
+  place(box);
 
   auto circle = [&](float r, const Rgba& c) {
     cv.shape([&](float x, float y) { return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r; }, c);
@@ -345,7 +388,7 @@ std::shared_ptr<const ReplacementImage> ButtonPrompts::render(PadButton button, 
           const int px = ox + g.x + x;
           const int py = oy + g.y + y;
           const unsigned char v = g.bmp[static_cast<std::size_t>(y) * static_cast<std::size_t>(g.w) + static_cast<std::size_t>(x)];
-          if (v != 0 && px >= 0 && py >= 0 && px < kSize && py < kSize) {
+          if (v != 0 && px >= 0 && py >= 0 && px < cv.width() && py < cv.height()) {
             cv.blend(px, py, c, static_cast<float>(v) / 255.0f);
           }
         }
@@ -368,6 +411,7 @@ std::shared_ptr<const ReplacementImage> ButtonPrompts::render(PadButton button, 
   const Rgba white = rgb(0xF2F2F2);
   const Rgba dark = rgb(0x202326);
   const Rgba edge = rgb(0x5A5F66);
+  const auto draw = [&](PadButton button) {
   const bool face = button == PadButton::South || button == PadButton::East || button == PadButton::West ||
                     button == PadButton::North;
   const bool shoulder = button == PadButton::LB || button == PadButton::RB || button == PadButton::LT ||
@@ -475,19 +519,32 @@ std::shared_ptr<const ReplacementImage> ButtonPrompts::render(PadButton button, 
           return std::max(dx, dy) <= k + t;
         }, white);
       }
+    } else if (button == PadButton::LStick) {
+      // A stick cap: a concave top in a ring, marked L.
+      ring_shape(r * 0.62f, r * 0.70f, edge);
+      text(family == PromptFamily::Xbox ? "LS" : "L", r * (family == PromptFamily::Xbox ? 0.80f : 0.95f), white);
     } else {
       text(family == PromptFamily::PlayStation ? "PS" : family == PromptFamily::Nintendo ? "H" : "X", r, white);
     }
   }
+  };
+  draw(first);
+  if (combo) {
+    place(plus_box);
+    text("+", half * 2.6f, rgb(0x73CEFF)); // the legend's own "+" colour
+    place(second_box);
+    draw(second);
+  }
 
   auto img = std::make_shared<ReplacementImage>();
-  img->width = kSize;
+  img->width = static_cast<std::uint32_t>(canvas_w);
   img->height = kSize;
   img->rgba = cv.bytes_flipped();
   img->levels = 1;
   build_mip_chain(*img, 8u);
   img->id = 0xB7770000ull ^ (static_cast<std::uint64_t>(box_key) << 20) ^
-            (static_cast<std::uint64_t>(button) << 8) ^ (static_cast<std::uint64_t>(family) << 4) ^
+            (static_cast<std::uint64_t>(box2_key) << 32) ^ (static_cast<std::uint64_t>(combo ? second : first) << 12) ^
+            (static_cast<std::uint64_t>(first) << 8) ^ (static_cast<std::uint64_t>(family) << 4) ^
             (ring ? 2u : 0u) ^ (opaque ? 1u : 0u);
   m_cache.emplace(key, img);
   return img;

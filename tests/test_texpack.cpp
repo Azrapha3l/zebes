@@ -149,6 +149,10 @@ MPT_TEST(button_prompts_map_and_draw_icons) {
   MPT_CHECK(menu[static_cast<int>(WiiGlyph::Plus)] == PadButton::RB);
   MPT_CHECK(menu[static_cast<int>(WiiGlyph::Minus)] == PadButton::LB);
   MPT_CHECK(play[static_cast<int>(WiiGlyph::Minus)] == PadButton::Back);
+  // The Nunchuk stick is the left stick; MP1's map "Z + stick" pans with LT + left stick.
+  MPT_CHECK(menu[static_cast<int>(WiiGlyph::Stick)] == PadButton::LStick);
+  MPT_CHECK(menu[static_cast<int>(WiiGlyph::Z)] == PadButton::LT);
+  MPT_CHECK(std_map[static_cast<int>(WiiGlyph::Stick)] == PadButton::LStick);
   MPT_CHECK(mpt::texpack::ButtonPrompts::known_texture_count() >= 30u);
 
   mpt::texpack::ButtonPrompts prompts;
@@ -173,5 +177,16 @@ MPT_TEST(button_prompts_map_and_draw_icons) {
   // Cached per button/style; another style draws another image.
   MPT_CHECK(prompts.render(PadButton::South, mpt::texpack::PromptFamily::Xbox, false, false, {32, 32, 223, 223}) == icon);
   const auto ps = prompts.render(PadButton::South, mpt::texpack::PromptFamily::PlayStation, false, false, {32, 32, 223, 223});
+  // Wide textures get wide icons; a combination draws both buttons.
+  prompts.set_enabled(true);
+  prompts.set_mapping(mpt::texpack::PromptFamily::PlayStation, menu);
+  const auto combo = prompts.find(mpt::texpack::TextureName{"tex1_76x32", "23cf53ad89c9fd1b", "", "5"});
+  MPT_CHECK(combo != nullptr);
+  if (combo) {
+    MPT_CHECK_EQ(combo->width, 304u);
+    MPT_CHECK_EQ(combo->height, 128u);
+  }
+  const auto stick = prompts.find(mpt::texpack::TextureName{"tex1_64x32", "bf152ef2b7f5c2fd", "", "5"});
+  MPT_CHECK(stick != nullptr && stick->width == 256u);
   MPT_CHECK(ps != icon && ps->id != icon->id);
 }
