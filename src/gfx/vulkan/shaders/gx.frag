@@ -27,6 +27,10 @@ layout(std430, set = 0, binding = 0) readonly buffer TevBuffer {
 };
 layout(set = 1, binding = 0) uniform sampler2D tex[8];
 
+// Whether this pipeline's draws can fail the alpha test. Without it the shader has no `discard`
+// and the GPU can reject occluded fragments before shading them (early depth test).
+layout(constant_id = 0) const bool kAlphaTest = true;
+
 layout(push_constant) uniform Push {
   mat4 mvp;
   uint tev;
@@ -80,8 +84,6 @@ vec3 apply_fog(vec3 rgb) {
   vec3 col = vec3(float((fc >> 16) & 0xFFu), float((fc >> 8) & 0xFFu), float(fc & 0xFFu)) / 255.0;
   return mix(rgb, col, f);
 }
-
-uint w16(uvec4 v[4], uint i) { return v[i >> 2][i & 3u]; }
 
 vec2 coord(uint c) {
   vec4 v = v_tc[c >> 1];
@@ -168,22 +170,15 @@ void main() {
     return;
   }
 
-  vec4 reg[4];
-  for (int i = 0; i < 4; ++i) {
-    reg[i] = tevs[pc.tev].regs[i];
-  }
-  vec4 konst[4];
-  for (int i = 0; i < 4; ++i) {
-    konst[i] = tevs[pc.tev].konst[i];
-  }
-  uvec4 cenv[4] = tevs[pc.tev].cenv;
-  uvec4 aenv4[4] = tevs[pc.tev].aenv;
-  uvec4 order2[2] = tevs[pc.tev].order;
-  uvec4 ksel2[2] = tevs[pc.tev].ksel;
-  uvec4 hdr = tevs[pc.tev].hdr;
+  // The TEV registers live in four named variables, and the draw's state is read from the buffer
+  // where it is used: arrays indexed by the stage number at run time would be kept in (slow) local
+  // memory instead of registers.
+  const uint ti = pc.tev;
+  vec4 reg0 = tevs[ti].regs[0], reg1 = tevs[ti].regs[1], reg2 = tevs[ti].regs[2], reg3 = tevs[ti].regs[3];
+  uvec4 hdr = tevs[ti].hdr;
 
   // Indirect texture lookups (s, t, u = alpha, blue, green as 0..255), one per indirect stage.
-  uvec4 iref = tevs[pc.tev].iref;
+  uvec4 iref = tevs[ti].iref;
   uint num_ind = min(iref.w, 4u);
   ivec3 iind[4] = ivec3[4](ivec3(0), ivec3(0), ivec3(0), ivec3(0));
   for (uint i = 0u; i < num_ind; ++i) {
@@ -194,23 +189,21 @@ void main() {
     vec4 c = ((hdr.z >> imap) & 1u) != 0u ? sample_map(imap, uv) : vec4(0.0);
     iind[i] = ivec3(to8(c.a), to8(c.b), to8(c.g));
   }
-  uvec4 icmd4[4] = tevs[pc.tev].icmd;
-  uvec4 imtx4[3] = tevs[pc.tev].imtx;
   ivec2 prev_coord = ivec2(0);
   int alphabump = 0;
 
-  vec4 res = reg[0];
+  vec4 res = reg0;
   uint stages = clamp(hdr.x, 1u, 16u);
   for (uint s = 0u; s < stages; ++s) {
-    uint ord = (order2[(s / 2u) >> 2][(s / 2u) & 3u] >> (((s & 1u) != 0u) ? 12u : 0u)) & 0xFFFu;
+    uint ord = (tevs[ti].order[(s / 2u) >> 2][(s / 2u) & 3u] >> (((s & 1u) != 0u) ? 12u : 0u)) & 0xFFFu;
     uint map = ord & 7u;
     uint tc = (ord >> 3) & 7u;
     uint chan = (ord >> 7) & 7u;
-    uint ce = w16(cenv, s);
-    uint ae = w16(aenv4, s);
+    uint ce = tevs[ti].cenv[s >> 2][s & 3u];
+    uint ae = tevs[ti].aenv[s >> 2][s & 3u];
 
     // Texture coordinate, with indirect offsets in fixed point (1/128 texel of this stage's map).
-    uint ic = w16(icmd4, s);
+    uint ic = tevs[ti].icmd[s >> 2][s & 3u];
     vec2 uv_s = coord(tc);
     if (ic != 0u || num_ind != 0u) {
       vec2 dims = vec2(max(map_size(map), ivec2(1))) * 128.0;
@@ -232,9 +225,9 @@ void main() {
         if (((ic >> 5) & 1u) != 0u) crd.y += badd;
         if (((ic >> 6) & 1u) != 0u) crd.z += badd;
         uint base = (midx - 1u) * 3u;
-        uint ra = imtx4[base / 4u][base % 4u];
-        uint rb = imtx4[(base + 1u) / 4u][(base + 1u) % 4u];
-        uint rc = imtx4[(base + 2u) / 4u][(base + 2u) % 4u];
+        uint ra = tevs[ti].imtx[base / 4u][base % 4u];
+        uint rb = tevs[ti].imtx[(base + 1u) / 4u][(base + 1u) % 4u];
+        uint rc = tevs[ti].imtx[(base + 2u) / 4u][(base + 2u) % 4u];
         int scale = int(((ra >> 22) & 3u) | (((rb >> 22) & 3u) << 2) | (((rc >> 22) & 1u) << 4));
         int wsh = 17 - scale;
         uint mid = (ic >> 11) & 3u;
@@ -265,15 +258,15 @@ void main() {
         t = sample_map(map, uv_s);
       }
       uint sw = (ae >> 2) & 3u;
-      uint lo = ksel2[(sw * 2u) >> 2][(sw * 2u) & 3u];
-      uint hi = ksel2[(sw * 2u + 1u) >> 2][(sw * 2u + 1u) & 3u];
+      uint lo = tevs[ti].ksel[(sw * 2u) >> 2][(sw * 2u) & 3u];
+      uint hi = tevs[ti].ksel[(sw * 2u + 1u) >> 2][(sw * 2u + 1u) & 3u];
       t = vec4(t[lo & 3u], t[(lo >> 2) & 3u], t[hi & 3u], t[(hi >> 2) & 3u]);
     }
     vec4 ras = vec4(0.0);
     if (chan <= 1u) {
       uint sw = ae & 3u;
-      uint lo = ksel2[(sw * 2u) >> 2][(sw * 2u) & 3u];
-      uint hi = ksel2[(sw * 2u + 1u) >> 2][(sw * 2u + 1u) & 3u];
+      uint lo = tevs[ti].ksel[(sw * 2u) >> 2][(sw * 2u) & 3u];
+      uint hi = tevs[ti].ksel[(sw * 2u + 1u) >> 2][(sw * 2u + 1u) & 3u];
       vec4 rc = chan == 0u ? v_color : v_color1;
       ras = vec4(rc[lo & 3u], rc[(lo >> 2) & 3u], rc[hi & 3u], rc[(hi >> 2) & 3u]);
     } else if (chan == 5u) { // bump alpha (0..248)
@@ -283,16 +276,16 @@ void main() {
     }
 
     // Konst selection: stage 2k at bits 4..13 of KSEL k, stage 2k+1 at bits 14..23.
-    uint ks = ksel2[(s / 2u) >> 2][(s / 2u) & 3u] >> (((s & 1u) != 0u) ? 14u : 4u);
+    uint ks = tevs[ti].ksel[(s / 2u) >> 2][(s / 2u) & 3u] >> (((s & 1u) != 0u) ? 14u : 4u);
     uint kcsel = ks & 0x1Fu;
     uint kasel = (ks >> 5) & 0x1Fu;
     vec4 kc;
     if (kcsel >= 0x0Cu && kcsel <= 0x0Fu) {
-      kc = konst[kcsel - 0x0Cu];
+      kc = tevs[ti].konst[kcsel - 0x0Cu];
     } else if (kcsel < 8u) {
       kc = vec4(float(8u - kcsel) / 8.0);
     } else if (kcsel >= 0x10u) {
-      kc = vec4(konst[(kcsel - 0x10u) & 3u][(kcsel - 0x10u) >> 2]);
+      kc = vec4(tevs[ti].konst[(kcsel - 0x10u) & 3u][(kcsel - 0x10u) >> 2]);
     } else {
       kc = vec4(0.0);
     }
@@ -300,7 +293,7 @@ void main() {
     if (kasel < 8u) {
       ka = float(8u - kasel) / 8.0;
     } else if (kasel >= 0x10u) {
-      ka = konst[(kasel - 0x10u) & 3u][(kasel - 0x10u) >> 2];
+      ka = tevs[ti].konst[(kasel - 0x10u) & 3u][(kasel - 0x10u) >> 2];
     } else {
       ka = 0.0;
     }
@@ -310,14 +303,14 @@ void main() {
       uint sel = (ce >> (12u - 4u * k)) & 15u;
       vec3 v;
       switch (sel) {
-      case 0u: v = reg[0].rgb; break;
-      case 1u: v = vec3(reg[0].a); break;
-      case 2u: v = reg[1].rgb; break;
-      case 3u: v = vec3(reg[1].a); break;
-      case 4u: v = reg[2].rgb; break;
-      case 5u: v = vec3(reg[2].a); break;
-      case 6u: v = reg[3].rgb; break;
-      case 7u: v = vec3(reg[3].a); break;
+      case 0u: v = reg0.rgb; break;
+      case 1u: v = vec3(reg0.a); break;
+      case 2u: v = reg1.rgb; break;
+      case 3u: v = vec3(reg1.a); break;
+      case 4u: v = reg2.rgb; break;
+      case 5u: v = vec3(reg2.a); break;
+      case 6u: v = reg3.rgb; break;
+      case 7u: v = vec3(reg3.a); break;
       case 8u: v = t.rgb; break;
       case 9u: v = vec3(t.a); break;
       case 10u: v = ras.rgb; break;
@@ -334,10 +327,10 @@ void main() {
       uint sel = (ae >> (13u - 3u * k)) & 7u;
       float v;
       switch (sel) {
-      case 0u: v = reg[0].a; break;
-      case 1u: v = reg[1].a; break;
-      case 2u: v = reg[2].a; break;
-      case 3u: v = reg[3].a; break;
+      case 0u: v = reg0.a; break;
+      case 1u: v = reg1.a; break;
+      case 2u: v = reg2.a; break;
+      case 3u: v = reg3.a; break;
       case 4u: v = t.a; break;
       case 5u: v = ras.a; break;
       case 6u: v = ka; break;
@@ -388,8 +381,8 @@ void main() {
     }
     uint cdst = (ce >> 22) & 3u;
     uint adst = (ae >> 22) & 3u;
-    reg[cdst].rgb = r.rgb;
-    reg[adst].a = r.a;
+    if (cdst == 0u) reg0.rgb = r.rgb; else if (cdst == 1u) reg1.rgb = r.rgb; else if (cdst == 2u) reg2.rgb = r.rgb; else reg3.rgb = r.rgb;
+    if (adst == 0u) reg0.a = r.a; else if (adst == 1u) reg1.a = r.a; else if (adst == 2u) reg2.a = r.a; else reg3.a = r.a;
     res = r;
   }
 
@@ -400,7 +393,7 @@ void main() {
   bool r1 = compare((ac >> 19) & 7u, a8, int((ac >> 8) & 0xFFu));
   uint logic = (ac >> 22) & 3u;
   bool pass = logic == 0u ? (r0 && r1) : (logic == 1u ? (r0 || r1) : (logic == 2u ? (r0 != r1) : (r0 == r1)));
-  if (!pass) {
+  if (kAlphaTest && !pass) {
     discard;
   }
   res = clamp(res, 0.0, 1.0);

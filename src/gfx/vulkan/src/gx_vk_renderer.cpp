@@ -25,6 +25,9 @@
 namespace mpt::vk {
 namespace {
 
+// Pipeline key bit: the draw's alpha test can fail, so its fragment shader keeps `discard`.
+constexpr std::uint32_t kAlphaTestKeyBit = 1u << 24;
+
 // SPIR-V compiled from ../shaders at build time (glslc -mfmt=num).
 constexpr std::uint32_t kGxVertSpv[] = {
 #include "shaders/gx.vert.inc"
@@ -137,6 +140,26 @@ VkDeviceSize tex_upload_bytes(const T& t) {
     bytes += tex_level_bytes(t.pixel_format, std::max(t.width >> l, 1u), std::max(t.height >> l, 1u));
   }
   return bytes;
+}
+
+// Whether the alpha test (BP 0xF3) passes every fragment. Then the draw uses the pipeline whose
+// fragment shader has no `discard`, which keeps early depth testing on: with `discard` the GPU must
+// shade every fragment before its depth test, occluded or not.
+bool alpha_test_always_passes(std::uint32_t ac) {
+  auto always = [](std::uint32_t func, std::uint32_t ref) {
+    return func == 7u || (func == 6u && ref == 0u) || (func == 3u && ref == 255u); // ALWAYS, >= 0, <= 255
+  };
+  auto never = [](std::uint32_t func, std::uint32_t ref) {
+    return func == 0u || (func == 1u && ref == 0u) || (func == 4u && ref == 255u); // NEVER, < 0, > 255
+  };
+  const std::uint32_t f0 = (ac >> 16) & 7u, f1 = (ac >> 19) & 7u, r0 = ac & 0xFFu, r1 = (ac >> 8) & 0xFFu;
+  const bool a0 = always(f0, r0), a1 = always(f1, r1), n0 = never(f0, r0), n1 = never(f1, r1);
+  switch ((ac >> 22) & 3u) {
+  case 0u: return a0 && a1;                         // AND
+  case 1u: return a0 || a1;                         // OR
+  case 2u: return (a0 && n1) || (n0 && a1);         // XOR
+  default: return (a0 && a1) || (n0 && n1);         // XNOR
+  }
 }
 
 std::uint32_t pe_pipeline_key(const mpt::gx::GxDrawBatch& b, bool logic_op_supported) {
@@ -616,8 +639,9 @@ VkPipeline GxVulkanRenderer::create_blit_pipeline(VkFormat color_format) {
   return pipe;
 }
 
-// Pipelines differ by blend mode (key: bit 0 enable, bits 1..3 source, 4..6 destination) and
-// topology (bits 8..9: triangles, lines, points); depth test/write/compare are dynamic state.
+// Pipelines differ by blend mode (key: bit 0 enable, bits 1..3 source, 4..6 destination),
+// topology (bits 8..9: triangles, lines, points) and whether the alpha test can fail
+// (kAlphaTestKeyBit); depth test/write/compare are dynamic state.
 VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   if (const auto it = m_gx_pipelines.find(blend_key); it != m_gx_pipelines.end()) {
     return it->second;
@@ -631,6 +655,15 @@ VkPipeline GxVulkanRenderer::gx_pipeline(std::uint32_t blend_key) {
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
   stages[1].module = m_gx_frag;
   stages[1].pName = "main";
+  // gx.frag constant_id 0: whether the alpha test can fail (and the shader needs `discard`).
+  const VkBool32 alpha_test = (blend_key & kAlphaTestKeyBit) != 0u ? VK_TRUE : VK_FALSE;
+  const VkSpecializationMapEntry spec_entry{0u, 0u, sizeof(VkBool32)};
+  VkSpecializationInfo spec{};
+  spec.mapEntryCount = 1u;
+  spec.pMapEntries = &spec_entry;
+  spec.dataSize = sizeof(alpha_test);
+  spec.pData = &alpha_test;
+  stages[1].pSpecializationInfo = &spec;
 
   VkVertexInputBindingDescription binding{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
   VkVertexInputAttributeDescription attrs[9]{};
@@ -1044,6 +1077,9 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     if (batch.tev >= 0 && static_cast<std::size_t>(batch.tev) < snap.tev_states.size() && have_tc) {
       const auto& st = snap.tev_states[static_cast<std::size_t>(batch.tev)];
       d.tev = static_cast<std::uint32_t>(batch.tev);
+      if (!alpha_test_always_passes(st.alpha_compare)) {
+        d.blend_key |= kAlphaTestKeyBit;
+      }
       for (std::size_t m = 0; m < 8u; ++m) {
         d.tex[m] = st.texture[m] < static_cast<std::int32_t>(snap.textures.size()) ? st.texture[m] : -1;
         d.wrap[m] = static_cast<std::uint8_t>((st.wrap_s[m] & 3u) | ((st.wrap_t[m] & 3u) << 2));
