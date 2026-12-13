@@ -47,6 +47,9 @@ constexpr std::uint32_t kBlitVertSpv[] = {
 constexpr std::uint32_t kBlitFragSpv[] = {
 #include "shaders/blit.frag.inc"
 };
+constexpr std::uint32_t kPaletteFragSpv[] = {
+#include "shaders/palette.frag.inc"
+};
 
 constexpr VkFormat kEfbColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkFormat kEfbDepthFormat = VK_FORMAT_D32_SFLOAT;
@@ -310,7 +313,8 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   }
   m_blit_vert = create_shader_module(m_device, kBlitVertSpv);
   m_blit_frag = create_shader_module(m_device, kBlitFragSpv);
-  if (!m_gx_vert || !m_gx_frag || !m_blit_vert || !m_blit_frag) {
+  m_palette_frag = create_shader_module(m_device, kPaletteFragSpv);
+  if (!m_gx_vert || !m_gx_frag || !m_blit_vert || !m_blit_frag || !m_palette_frag) {
     return fail("Failed to create GX SPIR-V shader modules.");
   }
 
@@ -365,6 +369,10 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
     ci.pPushConstantRanges = &bpcr;
     if (vkCreatePipelineLayout(m_device, &ci, nullptr, &m_blit_layout) != VK_SUCCESS) {
       return fail("vkCreatePipelineLayout (blit) failed.");
+    }
+    ci.pSetLayouts = &m_tex_set_layout; // palette pass: the copy and its palette in a texture set
+    if (vkCreatePipelineLayout(m_device, &ci, nullptr, &m_palette_layout) != VK_SUCCESS) {
+      return fail("vkCreatePipelineLayout (palette) failed.");
     }
   }
 
@@ -460,7 +468,8 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
 
   m_copy_pipeline = create_blit_pipeline(kEfbColorFormat);
   m_present_pipeline = create_blit_pipeline(m_swapchain_format);
-  if (!m_copy_pipeline || !m_present_pipeline || !gx_pipeline(0u)) {
+  m_palette_pipeline = create_blit_pipeline(kEfbColorFormat, m_palette_frag, m_palette_layout);
+  if (!m_copy_pipeline || !m_present_pipeline || !m_palette_pipeline || !gx_pipeline(0u)) {
     return fail("vkCreateGraphicsPipelines failed for GxVulkanRenderer.");
   }
 
@@ -587,7 +596,8 @@ void GxVulkanRenderer::destroy_buffer(GpuBuffer& buf) {
   buf = {};
 }
 
-VkPipeline GxVulkanRenderer::create_blit_pipeline(VkFormat color_format) {
+VkPipeline GxVulkanRenderer::create_blit_pipeline(VkFormat color_format, VkShaderModule frag,
+                                                  VkPipelineLayout layout) {
   VkPipelineShaderStageCreateInfo stages[2]{};
   stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -595,7 +605,7 @@ VkPipeline GxVulkanRenderer::create_blit_pipeline(VkFormat color_format) {
   stages[0].pName = "main";
   stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-  stages[1].module = m_blit_frag;
+  stages[1].module = frag != VK_NULL_HANDLE ? frag : m_blit_frag;
   stages[1].pName = "main";
   VkPipelineVertexInputStateCreateInfo vi{};
   vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -642,7 +652,7 @@ VkPipeline GxVulkanRenderer::create_blit_pipeline(VkFormat color_format) {
   gpci.pMultisampleState = &ms;
   gpci.pColorBlendState = &cb;
   gpci.pDynamicState = &dyn;
-  gpci.layout = m_blit_layout;
+  gpci.layout = layout != VK_NULL_HANDLE ? layout : m_blit_layout;
   VkPipeline pipe = VK_NULL_HANDLE;
   if (vkCreateGraphicsPipelines(m_device, m_pipeline_cache, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) {
     return VK_NULL_HANDLE;
@@ -810,13 +820,13 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
     vkDestroyPipeline(dev, pipe, nullptr);
   }
   m_gx_pipelines.clear();
-  for (VkPipeline* p : {&m_copy_pipeline, &m_present_pipeline}) {
+  for (VkPipeline* p : {&m_copy_pipeline, &m_present_pipeline, &m_palette_pipeline}) {
     if (*p != VK_NULL_HANDLE) {
       vkDestroyPipeline(dev, *p, nullptr);
       *p = VK_NULL_HANDLE;
     }
   }
-  for (VkPipelineLayout* l : {&m_gx_layout, &m_blit_layout}) {
+  for (VkPipelineLayout* l : {&m_gx_layout, &m_blit_layout, &m_palette_layout}) {
     if (*l != VK_NULL_HANDLE) {
       vkDestroyPipelineLayout(dev, *l, nullptr);
       *l = VK_NULL_HANDLE;
@@ -828,7 +838,7 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
       *l = VK_NULL_HANDLE;
     }
   }
-  for (VkShaderModule* m : {&m_gx_vert, &m_gx_frag, &m_gx_frag_dual, &m_blit_vert, &m_blit_frag}) {
+  for (VkShaderModule* m : {&m_gx_vert, &m_gx_frag, &m_gx_frag_dual, &m_blit_vert, &m_blit_frag, &m_palette_frag}) {
     if (*m != VK_NULL_HANDLE) {
       vkDestroyShaderModule(dev, *m, nullptr);
       *m = VK_NULL_HANDLE;
@@ -880,6 +890,10 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
       destroy_image(img);
     }
     m_copy_images.clear();
+    for (auto& [key, p] : m_palette_images) {
+      destroy_image(p.image);
+    }
+    m_palette_images.clear();
     for (auto& [frame, img] : m_graveyard) {
       destroy_image(img);
     }
@@ -911,6 +925,11 @@ std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt
     r.levels = std::max(t.levels, 1u);
     r.pixel_format = t.pixel_format;
     r.pixels = t.pixels;
+    if (r.efb_copy && t.palette >= 0 && static_cast<std::size_t>(t.palette) < snap.textures.size()) {
+      r.palette = t.palette;
+      r.palette_hash = snap.textures[static_cast<std::size_t>(t.palette)].hash;
+      r.palette_bits = t.palette_bits;
+    }
     frame->textures.push_back(std::move(r));
   }
   frame->tevs.reserve(snap.tev_states.size());
@@ -1279,6 +1298,76 @@ void GxVulkanRenderer::begin_efb(VkCommandBuffer cmd, bool clear, const std::arr
   vkCmdSetViewport(cmd, 0, 1, &vp);
   VkRect2D sc{{0, 0}, {m_efb_width, m_efb_height}};
   vkCmdSetScissor(cmd, 0, 1, &sc);
+}
+
+// A copy read as C4/C8: its stored values through the palette into the derived image the draws
+// sample (outside any EFB rendering; the copy image is in shader-read layout).
+void GxVulkanRenderer::apply_palette(VkCommandBuffer cmd, Slot& slot, const PaletteKey& key, VkImageView palette_view,
+                                     std::uint8_t bits) {
+  const auto src = m_copy_images.find(key.first);
+  const auto dst_it = m_palette_images.find(key);
+  if (src == m_copy_images.end() || dst_it == m_palette_images.end()) {
+    return;
+  }
+  GpuImage& dst = dst_it->second.image;
+  VkDescriptorSetAllocateInfo ai{};
+  ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  ai.descriptorPool = slot.pool;
+  ai.descriptorSetCount = 1;
+  ai.pSetLayouts = &m_tex_set_layout;
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  if (vkAllocateDescriptorSets(m_device, &ai, &set) != VK_SUCCESS) {
+    return;
+  }
+  std::array<VkDescriptorImageInfo, 8> infos{};
+  for (auto& ii : infos) {
+    ii = {m_nearest_clamp, m_white.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  }
+  infos[0].imageView = src->second.view;
+  infos[1].imageView = palette_view;
+  VkWriteDescriptorSet w{};
+  w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+  w.dstSet = set;
+  w.descriptorCount = 8;
+  w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+  w.pImageInfo = infos.data();
+  vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+
+  image_barrier(cmd, dst.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+  VkRenderingAttachmentInfo att{};
+  att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  att.imageView = dst.view;
+  att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  VkRenderingInfo ri{};
+  ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+  ri.renderArea = {{0, 0}, {dst.width, dst.height}};
+  ri.layerCount = 1;
+  ri.colorAttachmentCount = 1;
+  ri.pColorAttachments = &att;
+  vkCmdBeginRendering(cmd, &ri);
+  VkViewport vp{0.0f, 0.0f, static_cast<float>(dst.width), static_cast<float>(dst.height), 0.0f, 1.0f};
+  vkCmdSetViewport(cmd, 0, 1, &vp);
+  VkRect2D sc{{0, 0}, {dst.width, dst.height}};
+  vkCmdSetScissor(cmd, 0, 1, &sc);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_palette_pipeline);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_palette_layout, 0, 1, &set, 0, nullptr);
+  BlitPush push{};
+  push.rect[2] = 1.0f;
+  push.rect[3] = 1.0f;
+  push.mode = bits;
+  vkCmdPushConstants(cmd, m_palette_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                     sizeof(push), &push);
+  vkCmdDraw(cmd, 3, 1, 0, 0);
+  vkCmdEndRendering(cmd);
+  image_barrier(cmd, dst.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 }
 
 void GxVulkanRenderer::run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy) {
@@ -1652,6 +1741,58 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
       m_copy_images.emplace(cp.copy.dest, img);
     }
   }
+  // Copies read through a palette: one derived image per (copy, palette), the copy's size.
+  std::vector<std::pair<PaletteKey, std::size_t>> palette_reads; // key, TexRef index
+  for (std::size_t i = 0; i < frame->textures.size(); ++i) {
+    const TexRef& t = frame->textures[i];
+    if (!t.efb_copy || t.palette < 0) {
+      continue;
+    }
+    const PaletteKey key{t.address, t.palette_hash};
+    const auto src = m_copy_images.find(t.address);
+    if (src == m_copy_images.end()) {
+      continue;
+    }
+    bool seen = false;
+    for (const auto& pr : palette_reads) {
+      seen = seen || pr.first == key;
+    }
+    if (seen) {
+      continue;
+    }
+    auto it = m_palette_images.find(key);
+    if (it != m_palette_images.end() &&
+        (it->second.image.width != src->second.width || it->second.image.height != src->second.height)) {
+      m_graveyard.emplace_back(m_frame_counter, it->second.image);
+      m_palette_images.erase(it);
+      it = m_palette_images.end();
+    }
+    if (it == m_palette_images.end()) {
+      PaletteImage p;
+      if (!create_image(kEfbColorFormat, src->second.width, src->second.height,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                        p.image)) {
+        continue;
+      }
+      image_barrier(cmd, p.image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+      it = m_palette_images.emplace(key, p).first;
+    }
+    it->second.last_frame = m_frame_counter;
+    palette_reads.emplace_back(key, i);
+  }
+  if (m_frame_counter % 120u == 0u) {
+    for (auto it = m_palette_images.begin(); it != m_palette_images.end();) {
+      if (it->second.last_frame + kTextureIdleFrames < m_frame_counter ||
+          m_copy_images.find(it->first.first) == m_copy_images.end()) {
+        m_graveyard.emplace_back(m_frame_counter, it->second.image);
+        it = m_palette_images.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
 
   // 3. Vertex and TEV buffers.
   const VkDeviceSize vbytes = std::max<VkDeviceSize>(frame->vertices.size() * sizeof(GpuVertex), sizeof(GpuVertex));
@@ -1716,6 +1857,10 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
     }
     const TexRef& t = frame->textures[static_cast<std::size_t>(ref)];
     if (t.efb_copy) {
+      if (t.palette >= 0) {
+        const auto it = m_palette_images.find({t.address, t.palette_hash});
+        return it != m_palette_images.end() ? it->second.image.view : m_white.view;
+      }
       const auto it = m_copy_images.find(t.address);
       return it != m_copy_images.end() ? it->second.view : m_white.view;
     }
@@ -1773,6 +1918,29 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
     readbacks = bytes != 0u && ensure_buffer(slot.copy_readback, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
   }
 
+  // Palette reads of copies made in earlier frames (those made this frame are redone after the copy).
+  auto palette_view = [&](std::size_t tex_index) -> VkImageView {
+    const TexRef& t = frame->textures[frame->textures[tex_index].palette >= 0
+                                          ? static_cast<std::size_t>(frame->textures[tex_index].palette)
+                                          : tex_index];
+    const auto it = m_textures.find(t.hash);
+    return it != m_textures.end() ? it->second.view : VK_NULL_HANDLE;
+  };
+  auto run_palettes = [&](std::uint32_t dest) {
+    for (const auto& [key, idx] : palette_reads) {
+      if (key.first == dest) {
+        if (const VkImageView v = palette_view(idx); v != VK_NULL_HANDLE) {
+          apply_palette(cmd, slot, key, v, frame->textures[idx].palette_bits);
+        }
+      }
+    }
+  };
+  for (const auto& [key, idx] : palette_reads) {
+    if (const VkImageView v = palette_view(idx); v != VK_NULL_HANDLE) {
+      apply_palette(cmd, slot, key, v, frame->textures[idx].palette_bits);
+    }
+  }
+
   // 5. Render into the EFB, with the EFB copies between draws.
   image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT,
                 first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1793,6 +1961,7 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
       const auto& cp = pass.copy;
       vkCmdEndRendering(cmd);
       run_copy(cmd, cp);
+      run_palettes(cp.dest);
       if (readbacks && wants_writeback(cp)) {
         record_readback(cmd, slot, cp, readback_offset);
       }
@@ -1945,6 +2114,10 @@ bool GxVulkanRenderer::rescale_efb(std::uint32_t scale) {
     destroy_image(img);
   }
   m_copy_images.clear();
+  for (auto& [key, p] : m_palette_images) {
+    destroy_image(p.image);
+  }
+  m_palette_images.clear();
   destroy_image(m_efb_color);
   destroy_image(m_efb_depth);
   for (std::uint32_t s : {scale, 2u, 1u}) {

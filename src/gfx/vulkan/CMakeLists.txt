@@ -14,7 +14,7 @@ find_program(MPT_GLSLC NAMES glslc HINTS ${_mpt_glslc_hints} REQUIRED)
 set(MPT_VK_SHADER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(MPT_VK_SHADER_OUT "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(MPT_VK_SHADER_INCS "")
-foreach(_shader gx.vert gx.frag blit.vert blit.frag)
+foreach(_shader gx.vert gx.frag blit.vert blit.frag palette.frag)
   set(_out "${MPT_VK_SHADER_OUT}/${_shader}.inc")
   add_custom_command(
     OUTPUT "${_out}"

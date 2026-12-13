@@ -30,6 +30,11 @@ bool gx_decode_texture(std::uint32_t format, std::uint32_t width, std::uint32_t 
                        const std::uint8_t* tlut, std::uint32_t tlut_entries, std::uint32_t tlut_format,
                        std::vector<std::uint8_t>& rgba);
 
+// The first `count` palette entries as RGBA8 (entries past `tlut_entries` opaque magenta), for
+// an EFB copy the game reads as a C4/C8 texture.
+void gx_decode_tlut(const std::uint8_t* tlut, std::uint32_t tlut_entries, std::uint32_t tlut_format,
+                    std::uint32_t count, std::vector<std::uint8_t>& rgba);
+
 // Encodes the texels of an EFB copy into the tiled big-endian layout the game reads from RAM, as
 // the hardware writes it (Dolphin's VideoBackends/Software/TextureEncoder.cpp, GPL-2.0-or-later).
 // `rgba` holds width*height texels as the texture decoder would read them back (the GPU copy

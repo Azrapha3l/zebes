@@ -83,6 +83,18 @@ Rgba tlut_color(const std::uint8_t* tlut, std::uint32_t entries, std::uint32_t f
 
 } // namespace
 
+void gx_decode_tlut(const std::uint8_t* tlut, std::uint32_t tlut_entries, std::uint32_t tlut_format,
+                    std::uint32_t count, std::vector<std::uint8_t>& rgba) {
+  rgba.resize(static_cast<std::size_t>(count) * 4u);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const Rgba c = tlut_color(tlut, tlut_entries, tlut_format, i);
+    rgba[i * 4u + 0u] = c[0];
+    rgba[i * 4u + 1u] = c[1];
+    rgba[i * 4u + 2u] = c[2];
+    rgba[i * 4u + 3u] = c[3];
+  }
+}
+
 std::uint32_t gx_texture_size(std::uint32_t format, std::uint32_t width, std::uint32_t height) noexcept {
   Block b{};
   if (!block_info(format, b) || width == 0u || height == 0u) {

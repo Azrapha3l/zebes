@@ -1081,6 +1081,7 @@ void GxFifoProcessor::record_copy(std::uint32_t dest, std::uint32_t width, std::
   e.width = width;
   e.height = height;
   e.bpp = copy_format_bpp(copy_cmd);
+  e.format = ((copy_cmd >> 4) & 7u) | (((copy_cmd >> 3) & 1u) << 3);
   e.size = bpp_size(e.bpp, width, height);
   // A newer copy over any part of an older one's range makes the older one stale.
   for (auto it = m_gpu_copy_dims.begin(); it != m_gpu_copy_dims.end();) {
@@ -1159,8 +1160,40 @@ std::int32_t GxFifoProcessor::texmap_texture(std::uint32_t map, std::uint8_t& wr
     ref.height = gpu->second.height;
     ref.format = kGxFormatGpuEfbCopy;
     ref.address = addr;
+    std::uint32_t key_tlut = 0u;
+    std::uint32_t key_gen = 0xFFFFFFFEu;
+    // Read as a palette texture (MP2's Scan visor reads its A8 copy of the EFB alpha as C8 to
+    // colour the scannable objects): the copy's 8-bit (or 4-bit) values index the TLUT, which the
+    // renderer applies on the GPU as Dolphin does for EFB copies to texture.
+    const std::uint32_t cf = gpu->second.format;
+    const bool idx8 = format == 9u && (cf == 1u || cf == 7u || cf == 8u || cf == 9u || cf == 10u);
+    const bool idx4 = format == 8u && cf == 0u;
+    if ((idx8 || idx4) && !m_tmem.empty() && gpu->second.bpp != 0u) {
+      const std::uint32_t off = (tlut & 0x3FFu) << 9;
+      if (off < m_tmem.size()) {
+        const std::uint32_t count = idx8 ? 256u : 16u;
+        auto px = std::make_shared<std::vector<std::uint8_t>>();
+        gx_decode_tlut(&m_tmem[off], static_cast<std::uint32_t>((m_tmem.size() - off) / 2u), (tlut >> 10) & 3u,
+                       count, *px);
+        GxTexture pal{};
+        pal.width = count;
+        pal.height = 1u;
+        pal.format = 6u;
+        pal.hash = gx_hash_bytes(px->data(), px->size(), 0x9A1E77E5ull);
+        pal.pixels = std::move(px);
+        m_pending_textures.push_back(std::move(pal));
+        m_tex_keys.push_back({0u, 0u, 0u, 0u}); // never looked up (address 0)
+        ref.palette = static_cast<std::int32_t>(m_pending_textures.size() - 1u);
+        ref.palette_bits = idx8 ? 8u : 4u;
+        key_tlut = tlut;
+        key_gen = gen;
+        MPT_LOG_FIRST(mpt::diag::LogCategory::GX, mpt::diag::LogLevel::Info, "gx_efb_copy_palette", addr,
+                      "EFB copy at 0x{:08X} (copy format {}) read as C{} with a palette", addr, cf,
+                      idx8 ? 8 : 4);
+      }
+    }
     m_pending_textures.push_back(std::move(ref));
-    m_tex_keys.push_back({addr, image0, 0u, 0xFFFFFFFEu});
+    m_tex_keys.push_back({addr, image0, key_tlut, key_gen});
     return static_cast<std::int32_t>(m_pending_textures.size() - 1u);
   }
   if (const auto copy = m_efb_copies.find(addr); use_copy && copy != m_efb_copies.end()) {

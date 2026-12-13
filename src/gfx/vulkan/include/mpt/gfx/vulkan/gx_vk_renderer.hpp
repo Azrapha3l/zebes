@@ -158,6 +158,10 @@ private:
     std::uint32_t levels = 1;
     std::uint8_t pixel_format = 0; // GxTexture::pixel_format
     std::shared_ptr<const std::vector<std::uint8_t>> pixels;
+    // An EFB copy read through a palette: the palette texture's index and hash, and the index bits.
+    std::int32_t palette = -1;
+    std::uint64_t palette_hash = 0;
+    std::uint8_t palette_bits = 0;
   };
   struct Draw {
     std::uint32_t first = 0, count = 0;
@@ -246,9 +250,19 @@ private:
   bool ensure_buffer(GpuBuffer& buf, VkDeviceSize size, VkBufferUsageFlags usage, bool readback = false);
   void destroy_buffer(GpuBuffer& buf);
   VkPipeline gx_pipeline(std::uint32_t blend_key);
-  VkPipeline create_blit_pipeline(VkFormat color_format);
+  VkPipeline create_blit_pipeline(VkFormat color_format, VkShaderModule frag = VK_NULL_HANDLE,
+                                  VkPipelineLayout layout = VK_NULL_HANDLE);
   void begin_efb(VkCommandBuffer cmd, bool clear, const std::array<float, 4>& color);
   void run_copy(VkCommandBuffer cmd, const mpt::gx::GxEfbCopy& copy);
+  // Copies read as C4/C8: the copy image through its palette, into a derived image per
+  // (copy address, palette).
+  struct PaletteImage {
+    GpuImage image;
+    std::uint64_t last_frame = 0;
+  };
+  using PaletteKey = std::pair<std::uint32_t, std::uint64_t>;
+  void apply_palette(VkCommandBuffer cmd, Slot& slot, const PaletteKey& key, VkImageView palette_view,
+                     std::uint8_t bits);
   // EFB copies to RAM: whether `copy` is written back, recording its readback, and handing the
   // readbacks of a slot whose fence has signalled to m_copy_writeback.
   bool wants_writeback(const mpt::gx::GxEfbCopy& copy) const noexcept;
@@ -295,6 +309,10 @@ private:
   std::array<Slot, VkContext::kFramesInFlight> m_slots{};
   std::unordered_map<std::uint64_t, GpuImage> m_textures;
   std::map<std::uint32_t, GpuImage> m_copy_images; // by destination address
+  std::map<PaletteKey, PaletteImage> m_palette_images;
+  VkShaderModule m_palette_frag = VK_NULL_HANDLE;
+  VkPipelineLayout m_palette_layout = VK_NULL_HANDLE;
+  VkPipeline m_palette_pipeline = VK_NULL_HANDLE;
   std::vector<std::pair<std::uint64_t, GpuImage>> m_graveyard;
   std::uint64_t m_frame_counter = 0;
   bool m_capture_requested = false;

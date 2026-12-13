@@ -36,6 +36,10 @@ struct GxTexture {
   std::uint64_t hash = 0;
   std::uint32_t levels = 1; // mip levels in `pixels`, each level half the size of the last
   std::shared_ptr<const std::vector<std::uint8_t>> pixels; // RGBA8 levels, row-major, back to back
+  // A GPU EFB copy read as a C4/C8 texture: the snapshot texture holding its palette (RGBA8,
+  // 16 or 256 x 1) and the index bits; -1 when the copy is read as it is.
+  std::int32_t palette = -1;
+  std::uint8_t palette_bits = 0;
   const std::uint8_t* rgba() const noexcept { return pixels ? pixels->data() : nullptr; }
   std::size_t rgba_size() const noexcept { return pixels ? pixels->size() : 0u; }
   std::uint32_t data_width() const noexcept { return pixel_width != 0u ? pixel_width : width; }
@@ -400,6 +404,7 @@ private:
   // range still hashes as it did when the copy was made; a newer copy over the range drops it.
   struct CopyEntry {
     std::uint32_t width = 0, height = 0, bpp = 0, size = 0;
+    std::uint32_t format = 0; // copy format (R4 ... GB8, see the BP copy command)
     std::uint64_t hash = 0;
   };
   std::map<std::uint32_t, CopyEntry> m_gpu_copy_dims;
