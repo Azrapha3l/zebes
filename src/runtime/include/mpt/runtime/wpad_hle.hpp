@@ -66,6 +66,11 @@ struct WpadKeyboardMouse {
 
 class WpadHle {
 public:
+  // Accelerometer 1 g in WPADStatus units (readings are zero-centred), as Aurora's
+  // WPADGetAccGravityUnit reports them; written into WPAD's calibration so KPAD can divide by it.
+  static constexpr std::uint16_t kAccOneG = 106u;
+  static constexpr std::uint16_t kNunchukAccOneG = 204u;
+
   // Maps modern dual-stick gamepad input to virtual Wii Remote + Nunchuk state.
   // `ly > 0` means stick pushed up; `ry > 0` moves IR cursor upward.
   void update_from_gamepad(float lx,

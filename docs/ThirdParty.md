@@ -20,7 +20,7 @@
 
 | Repository | Commit SHA | License | Usage Policy |
 |---|---|---|---|
-| `encounter/aurora` | `f77492f` | MIT | Reuse allowed. GX/TEV/XF/WPAD reference (Stage 3K: CP/XF register, `LOAD_INDX` and projection/viewport layouts checked against it; no code copied) |
+| `encounter/aurora` | `f77492f` | MIT | Reuse allowed. GX/TEV/XF/WPAD reference (Stage 3K: CP/XF register, `LOAD_INDX` and projection/viewport layouts checked against it; no code copied. Wii Remote / Nunchuk accelerometer 1 g units 106 / 204 from its `WPADGetAccGravityUnit`, used for the emulated calibration in `sdk_hle.cpp` / `wpad_hle.hpp`) |
 | `hedge-dev/XenonRecomp` | `ddd128b` | MIT | Static PPC recompiler design reference |
 | `N64Recomp/N64Recomp` | `598ce20` | MIT | Static recompiler pipeline & TOML patching reference |
 | `encounter/nod` | `ebd80ca` | MIT / Apache-2.0 | RVZ/WIA/Wii disc specification reference |

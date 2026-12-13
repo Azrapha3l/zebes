@@ -191,10 +191,10 @@ void WpadHle::write_wpad_status(mpt::mem::GuestMemory& mem,
   }
 
   mem.write_u16(dst_va + 0x00u, m_state.buttons);
-  // Neutral gravity reading on Z axis
+  // At rest, pointing at the screen: 1 g on Z (zero-centred, in the calibration's 1 g units)
   mem.write_u16(dst_va + 0x02u, 0u);
   mem.write_u16(dst_va + 0x04u, 0u);
-  mem.write_u16(dst_va + 0x06u, 100u);
+  mem.write_u16(dst_va + 0x06u, kAccOneG);
 
   // Two synthetic sensor-bar LED dots in the 1024x768 camera image. The camera sees the bar move
   // opposite to where the remote points (pointing right/up moves the dots left/down), and KPAD maps
@@ -220,7 +220,7 @@ void WpadHle::write_wpad_status(mpt::mem::GuestMemory& mem,
   mem.write_u8(dst_va + 0x29u, 0u); // WPAD_ERR_NONE
 
   if (include_nunchuk) {
-    mem.write_u16(dst_va + 0x2Eu, 100u); // fsAccZ neutral
+    mem.write_u16(dst_va + 0x2Eu, kNunchukAccOneG); // fsAccZ: 1 g, held level
     mem.write_u8(dst_va + 0x30u, static_cast<std::uint8_t>(m_state.stick_x));
     mem.write_u8(dst_va + 0x31u, static_cast<std::uint8_t>(m_state.stick_y));
   }

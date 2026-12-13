@@ -1407,6 +1407,9 @@ MPT_TEST(wpad_hle_gamepad_mapping_and_audio_be16_convert) {
   MPT_CHECK_EQ(mem.read_u8(st0 + 0x29u), 0u);   // WPAD_ERR_NONE
   MPT_CHECK(static_cast<std::int8_t>(mem.read_u8(st0 + 0x30u)) > 60);
   MPT_CHECK_EQ(static_cast<std::int8_t>(mem.read_u8(st0 + 0x31u)), -127);
+  // At rest: 1 g on Z for the remote and the Nunchuk, in the units written to WPAD's calibration
+  MPT_CHECK_EQ(mem.read_u16(st0 + 0x06u), mpt::rt::WpadHle::kAccOneG);
+  MPT_CHECK_EQ(mem.read_u16(st0 + 0x2Eu), mpt::rt::WpadHle::kNunchukAccOneG);
 
   // Channel 1 disconnected -> WPAD_DEV_NONE, err = -1
   MPT_CHECK_EQ(mem.read_u8(st1 + 0x28u), 0xFDu);

@@ -196,6 +196,30 @@ struct WpadDpdState {
 };
 WpadDpdState g_wpad_dpd;
 
+// Accelerometer calibration. A real Wii Remote's 0 g / 1 g readings are read from its EEPROM over
+// Bluetooth during the connect handshake; with the BT stack bypassed WPAD's control block keeps zeros, so
+// WPADGetAccGravityUnit (1 g minus 0 g) returns 0 and KPAD divides by it: every acceleration, and the
+// tilt and twist angles derived from it, becomes NaN (the MP3 "twist the Wii Remote" handles then
+// never move). WpadHle reports zero-centred readings with 1 g = 106 (remote) / 204 (Nunchuk), the
+// units Aurora's WPADGetAccGravityUnit returns, so 0 g is 0 and 1 g is that unit on each axis.
+// Control block layout from MP3's WPADGetAccGravityUnit (0x804F8570): remote 0 g at +0x874, 1 g at
+// +0x87A; Nunchuk 0 g at +0x88E, 1 g at +0x894 (three s16 each).
+void wpad_write_acc_calibration(mpt::mem::GuestMemory& mem) {
+  if (g_wpad_dpd.control_block_table == 0u) {
+    return;
+  }
+  const std::uint32_t cb = mem.read_u32(g_wpad_dpd.control_block_table);
+  if (cb < 0x80000000u || cb >= 0x81800000u) {
+    return;
+  }
+  for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+    mem.write_u16(cb + 0x874u + axis * 2u, 0u);
+    mem.write_u16(cb + 0x87Au + axis * 2u, WpadHle::kAccOneG);
+    mem.write_u16(cb + 0x88Eu + axis * 2u, 0u);
+    mem.write_u16(cb + 0x894u + axis * 2u, WpadHle::kNunchukAccOneG);
+  }
+}
+
 // WPADRead(s32 chan, WPADStatus* status): the emulated core Wii Remote state from WpadHle.
 void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   WpadHle src;
@@ -210,6 +234,7 @@ void wpad_read_hle(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   const std::uint32_t format = chan < 4u ? g_wpad_dpd.data_format[chan] : 0u;
   if (chan == 0u) {
     PrimeControls::instance().on_wpad_read(ctx, mem);
+    wpad_write_acc_calibration(mem);
   }
   src.write_wpad_status(mem, status, static_cast<int>(chan), format >= 3u && format <= 5u);
   std::uint16_t forced = g_wpad_forced_buttons.load(std::memory_order_relaxed);
@@ -615,6 +640,8 @@ void SdkHleManager::deliver_deferred_events(const RuntimeDispatcher& disp,
     // (+0x8BC; -1 = nothing connected, 0 = bare Wii Remote). Games that check for the Nunchuk read
     // it directly (Metroid Prime: "Please connect a Nunchuk") rather than through WPADProbe.
     wpad_mirror_field(mem, 0u, 0x8BCu, kWpadDevFreestyle);
+    // KPAD reads the accelerometer's 1 g unit when the remote connects, so it must be in place now.
+    wpad_write_acc_calibration(mem);
     if (const std::uint32_t cb = g_wpad.connect_cbs[0]; cb != 0u) {
       ++g_wpad.deliveries;
       MPT_LOG_INFO(mpt::diag::LogCategory::OS, "WPAD: delivering channel 0 connect to callback 0x{:08X}", cb);
