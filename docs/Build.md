@@ -79,9 +79,14 @@ Runtime CLI flags supported by the generated `Zebes` executable:
 ```powershell
 powershell -ExecutionPolicy Bypass -File setup\deploy.ps1            # build, then package
 powershell -ExecutionPolicy Bypass -File setup\deploy.ps1 -NoBuild   # package what is built
+powershell -ExecutionPolicy Bypass -File setup\deploy.ps1 -Bump Revision   # 0.1.0 -> 0.1.1, then build and package
 ```
 
-Writes `build\Zebes-v<version>-Windows-x64.zip` (the version from `CMakeLists.txt`), the zip players and
+`-Bump Major|Minor|Revision` raises the version in `CMakeLists.txt` (the only place it is kept) before the
+build: `Major` resets minor and revision to 0, `Minor` resets revision. It cannot be combined with `-NoBuild`,
+since the tools carry the version. Commit the `CMakeLists.txt` change with the release.
+
+Writes `build\Zebes-x64-<version>-Windows.zip` (the version from `CMakeLists.txt`), the zip players and
 RecompLauncher install: `Zebes-Launcher.exe`, `zebes-build`, `zebes-recomp`, `zebes-shaderprep`,
 `recomplauncher.json`, `tools\link-kit`, every runtime DLL the tools load (walked from the MSYS2 DLLs;
 `vulkan-1.dll` is left to the graphics driver) and `tools\toolchain\ucrt64`: the MSYS2 UCRT64 `clang++` and GNU

@@ -3,7 +3,7 @@ param(
     [string]$BuildDir = "build\windows-ucrt64-clang-release",
     [string]$OutputDir = "build\package-dev",
     [string]$MsysBinDir = "C:\msys64\ucrt64\bin",
-    # Also writes the release zip (Zebes-v<version>-Windows-x64.zip) beside the staged folder,
+    # Also writes the release zip (Zebes-x64-<version>-Windows.zip) beside the staged folder,
     # with Zebes-Launcher.exe and recomplauncher.json at its top, as RecompLauncher installs it.
     [switch]$Zip,
     # Bundles the compiler the build runs on the player's PC (tools\toolchain), so a release
@@ -183,7 +183,7 @@ if ($Zip) {
     if ($cmake -notmatch 'project\(Zebes\s+VERSION\s+([0-9.]+)') {
         throw "Could not read the project version from CMakeLists.txt."
     }
-    $zipPath = Join-Path (Split-Path -Parent $out) ("Zebes-v{0}-Windows-x64.zip" -f $Matches[1])
+    $zipPath = Join-Path (Split-Path -Parent $out) ("Zebes-x64-{0}-Windows.zip" -f $Matches[1])
     if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
     # Entries are named with '/' (Windows PowerShell's Compress-Archive and .NET Framework's
     # CreateFromDirectory store '\', which other unzip tools take as part of the file name).
