@@ -1487,15 +1487,16 @@ void GxVulkanRenderer::deliver_readbacks(Slot& slot) {
       const mpt::gx::GxEfbCopy& c = rb.copy;
       const std::uint32_t w = c.half ? std::max(c.width / 2u, 1u) : c.width;
       const std::uint32_t h = c.half ? std::max(c.height / 2u, 1u) : c.height;
-      // The copy image is the copy at EFB scale: take the centre sample of each native texel.
+      // The copy image holds the copy at EFB scale or larger (an address that also took a larger
+      // copy this frame): take the centre sample of each native texel.
       const auto* src = static_cast<const std::uint8_t*>(slot.copy_readback.mapped) + rb.offset;
       texels.resize(static_cast<std::size_t>(w) * h * 4u);
       // An RGBA6 EFB keeps 6 bits per channel: the hardware reads them back widened to 8 bits.
       const bool rgba6 = c.pixel_format == 1u && !c.intensity;
       for (std::uint32_t y = 0; y < h; ++y) {
-        const std::uint32_t sy = std::min(y * rb.scale + rb.scale / 2u, rb.height - 1u);
+        const std::uint32_t sy = std::min((2u * y + 1u) * rb.height / (2u * h), rb.height - 1u);
         for (std::uint32_t x = 0; x < w; ++x) {
-          const std::uint32_t sx = std::min(x * rb.scale + rb.scale / 2u, rb.width - 1u);
+          const std::uint32_t sx = std::min((2u * x + 1u) * rb.width / (2u * w), rb.width - 1u);
           const std::uint8_t* p = src + (static_cast<std::size_t>(sy) * rb.width + sx) * 4u;
           std::uint8_t* d = &texels[(static_cast<std::size_t>(y) * w + x) * 4u];
           for (int k = 0; k < 4; ++k) {
@@ -1709,12 +1710,23 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
   }
 
   // 2. Destination images of this frame's EFB copies (created black, kept sampled between uses).
+  // Copies of different sizes to one address in a frame share its image, sized for the largest:
+  // MP2's Scan visor copies the full-screen EFB alpha (read through the palette as the tint) and
+  // then the scan window's 88x80 square to the same address. Sized per copy, the image was remade
+  // at the small size and the full-screen copy squeezed into it, which made the tint blocky. A
+  // smaller copy fills the larger image (sampled by normalized coordinates, so it reads the same).
+  std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> copy_sizes; // dest -> scaled w, h
   for (const CopyPass& cp : frame->copies) {
     const std::uint32_t w = cp.copy.half ? std::max(cp.copy.width / 2u, 1u) : cp.copy.width;
     const std::uint32_t h = cp.copy.half ? std::max(cp.copy.height / 2u, 1u) : cp.copy.height;
-    const std::uint32_t sw = w * m_efb_scale;
-    const std::uint32_t sh = h * m_efb_scale;
-    auto it = m_copy_images.find(cp.copy.dest);
+    auto& size = copy_sizes[cp.copy.dest];
+    size.first = std::max(size.first, w * m_efb_scale);
+    size.second = std::max(size.second, h * m_efb_scale);
+  }
+  for (const auto& [dest, size] : copy_sizes) {
+    const std::uint32_t sw = size.first;
+    const std::uint32_t sh = size.second;
+    auto it = m_copy_images.find(dest);
     if (it != m_copy_images.end() && (it->second.width != sw || it->second.height != sh)) {
       m_graveyard.emplace_back(m_frame_counter, it->second);
       m_copy_images.erase(it);
@@ -1738,7 +1750,7 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
                     VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-      m_copy_images.emplace(cp.copy.dest, img);
+      m_copy_images.emplace(dest, img);
     }
   }
   // Copies read through a palette: one derived image per (copy, palette), the copy's size.
