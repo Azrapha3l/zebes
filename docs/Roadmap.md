@@ -66,6 +66,7 @@
 - [ ] Portable `GxShaderKey` / `GxPipelineRecipe` catalog + `mpt_shaderprep` + `VK_EXT_graphics_pipeline_library` warmup
 - [ ] Internal resolution scaling, widescreen/ultrawide HUD/FOV handling, SMAA/FSR, anisotropic filtering
 - [ ] THP / Bink-style video & DSP streaming polish + optional enhanced cinematic replacement hook
+- [ ] VR mode through OpenXR (PC VR, Quest 3 via Link): stereo replay, helmet HUD, VR control mode with real motion ([VR.md](VR.md))
 
 ## Milestone 7 — Release Readiness
 - [ ] Full playthrough verification across MP1, MP2, MP3 with standard controller only (zero Wiimote/keyboard required)
