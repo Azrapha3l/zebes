@@ -8,6 +8,12 @@
 
 ## 0. Claude / Developer Handoff Summary (Read First)
 
+### 2026-12-15 VR stage 1 (built, not yet run)
+
+- **What**: `--vr` (and Zebes-Launcher > Play in VR) plays through OpenXR on the game's Vulkan device; design and the Quest 3S launch guide are in [VR.md](VR.md). New `src/vr` (`mpt_vr`: `VrSession`, the loader loaded at run time; `vr_math` with unit tests). `VkContext::set_create_hooks` lets the runtime create the Vulkan instance and device. `GxVulkanRenderer::set_stereo` redraws the newest guest frame per eye every headset refresh, applying each eye's pose relative to the camera the frame was drawn with (`GxFrameSnapshot::host_tag`, from `PrimeControls::vr_camera_tag`) to perspective draws only; readbacks on eye 0 of a new frame only. `PrimeControls` VR mode: in free look the head sets yaw (body yaw + head yaw) and pitch; the right stick snap-turns the body 30 degrees. Touch controls are merged into the gamepad snapshot in `main.cpp`. Smooth Motion is off in VR. `pack_tools.ps1` ships `libopenxr_loader.dll` and `LICENSE-openxr-loader.txt`.
+- **Checked**: Release build clean, `mpt_tests` 106/106 (3 new VR maths tests).
+- **Not checked yet**: the headset-free stereo run (`--vr-preview --hidden-run N --screenshot DIR --screenshot-every K`, side-by-side `shot_*.ppm`) was not run because the user was playing; nothing has been seen in a headset. Check first: the preview images (eyes differ slightly, HUD identical), Vulkan validation clean, then the MP3 opening through Quest Link.
+
 ### 2026-12-12 player fixes audit
 
 - **User-reported list**: keep the FE-to-game OSExec transition in one process/window; replace all visible controller prompts for the active controller; update MP1 map pan hints from Wii `Z + stick` to the active controller's left trigger + left stick; restore MP2 Scan visor color/target overlays (user says scanning works but visuals are missing throughout); fix an MP3 handle puzzle that cannot be turned; improve GX/Vulkan performance.

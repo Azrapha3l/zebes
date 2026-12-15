@@ -74,6 +74,44 @@ struct BlitPush {
   std::uint32_t mode;
 };
 
+// VR helpers. Matrices are column-major 4x4 (element (row r, column c) at [c * 4 + r]).
+std::array<float, 16> identity4() {
+  return {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+}
+
+// A projection whose w depends on view z (a perspective camera; HUD and 2D draws are orthographic).
+bool is_perspective(const float* mvp) {
+  return std::abs(mvp[11]) > 1e-6f;
+}
+
+// mvp * eye and the clip z row times eye: the draw seen from the eye instead of the game camera.
+void apply_eye_view(const float* mvp, const float* clip_z, const float* eye, float* mvp_out, float* clip_out) {
+  float m[16];
+  for (int c = 0; c < 4; ++c) {
+    for (int r = 0; r < 4; ++r) {
+      float v = 0.0f;
+      for (int k = 0; k < 4; ++k) {
+        v += mvp[k * 4 + r] * eye[c * 4 + k];
+      }
+      m[c * 4 + r] = v;
+    }
+  }
+  float z[4];
+  for (int c = 0; c < 4; ++c) {
+    float v = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+      v += clip_z[k] * eye[c * 4 + k];
+    }
+    z[c] = v;
+  }
+  std::memcpy(mvp_out, m, sizeof(m));
+  std::memcpy(clip_out, z, sizeof(z));
+}
+
+bool is_srgb(VkFormat f) {
+  return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
 template <std::size_t N>
 VkShaderModule create_shader_module(VkDevice device, const std::uint32_t (&words)[N]) {
   VkShaderModuleCreateInfo info{};
@@ -290,6 +328,8 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
   };
   m_device = vk.device();
   m_vma = vk.allocator();
+  m_queue = vk.queue();
+  m_queue_family = vk.queue_family();
   m_pipeline_cache = vk.pipeline_cache();
   m_swapchain_format = vk.swapchain_format();
   m_logic_op = vk.logic_op_enabled();
@@ -820,6 +860,18 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
     vkDestroyPipeline(dev, pipe, nullptr);
   }
   m_gx_pipelines.clear();
+  for (auto& [fmt, pipe] : m_eye_pipelines) {
+    vkDestroyPipeline(dev, pipe, nullptr);
+  }
+  m_eye_pipelines.clear();
+  for (GpuImage& img : m_preview_images) {
+    if (img.image != VK_NULL_HANDLE) {
+      destroy_image(img);
+    }
+  }
+  destroy_buffer(m_preview_readback);
+  m_last_frame.reset();
+  m_stereo = {};
   for (VkPipeline* p : {&m_copy_pipeline, &m_present_pipeline, &m_palette_pipeline}) {
     if (*p != VK_NULL_HANDLE) {
       vkDestroyPipeline(dev, *p, nullptr);
@@ -910,6 +962,7 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
 std::shared_ptr<GxVulkanRenderer::Frame> GxVulkanRenderer::build_frame(const mpt::gx::GxFrameSnapshot& snap) const {
   auto frame = std::make_shared<Frame>();
   frame->clear_color = snap.clear_color;
+  frame->host_tag = snap.host_tag;
   frame->efb_space = snap.efb_space;
   frame->xfb_rect = snap.efb_space ? snap.xfb_rect
                                    : std::array<float, 4>{0.0f, 0.0f, mpt::gx::GxFifoProcessor::kEfbWidth,
@@ -1599,6 +1652,14 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
       m_smooth_cur.reset();
     }
   }
+  // VR: the headset needs every refresh drawn with the newest head pose, so without a new frame
+  // the last one is drawn again (no RAM write-back for it).
+  m_redraw = false;
+  if (!frame && m_stereo.eyes != 0u && m_last_frame && m_efb_ready) {
+    frame = m_last_frame;
+    blend = 1.0f;
+    m_redraw = true;
+  }
   const bool first_use = !m_efb_ready;
   if (first_use) {
     // The white fallback texture and the initial EFB state.
@@ -1631,6 +1692,7 @@ void GxVulkanRenderer::prepare(VkCommandBuffer cmd, std::uint32_t slot_index) {
     return;
   }
   m_last_prepare_smooth = m_smooth_cur != nullptr;
+  m_last_frame = frame;
   draw_frame(cmd, m_slots[slot_index], *frame, blend, first_use);
 }
 
@@ -1954,115 +2016,142 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
   }
 
   // 5. Render into the EFB, with the EFB copies between draws.
-  image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, kColorAccess);
-  image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepthStages, kDepthAccess, kDepthStages, kDepthAccess);
-  begin_efb(cmd, true, frame->clear_color);
-  const VkDeviceSize zero = 0;
-  vkCmdBindVertexBuffers(cmd, 0, 1, &slot.vertices.buffer, &zero);
-  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gx_layout, 0, 1, &tev_set, 0, nullptr);
-  VkPipeline bound = VK_NULL_HANDLE;
-  VkDescriptorSet bound_set = VK_NULL_HANDLE;
-  std::size_t next_copy = 0;
-  auto do_copies = [&](std::size_t draw_index) {
-    while (next_copy < frame->copies.size() && frame->copies[next_copy].draw_end <= draw_index) {
-      const auto& pass = frame->copies[next_copy++];
-      const auto& cp = pass.copy;
-      vkCmdEndRendering(cmd);
-      run_copy(cmd, cp);
-      run_palettes(cp.dest);
-      if (readbacks && wants_writeback(cp)) {
-        record_readback(cmd, slot, cp, readback_offset);
-      }
-      // Depth written before the copy is read/written after it.
-      image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                    VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepthStages, kDepthAccess, kDepthStages, kDepthAccess);
-      begin_efb(cmd, cp.clear, cp.clear_color);
-      vkCmdBindVertexBuffers(cmd, 0, 1, &slot.vertices.buffer, &zero);
-      bound = VK_NULL_HANDLE;
-      bound_set = VK_NULL_HANDLE;
+  // VR: the frame is drawn once per eye, each into its eye target, with the eye's view applied
+  // to perspective draws. The first eye also writes small copies back to RAM (once per frame, and
+  // not for a frame drawn again); the last one is the frame captured and shown on the desktop.
+  const std::uint32_t eye_count = m_stereo.eyes != 0u ? m_stereo.eyes : 1u;
+  std::array<std::array<float, 16>, 2> eye_views{};
+  if (m_stereo.eyes != 0u) {
+    eye_views[0] = identity4();
+    eye_views[1] = identity4();
+    if (m_stereo.eye_views) {
+      m_stereo.eye_views(frame->host_tag, eye_views);
     }
-  };
-  for (std::size_t di = 0; di < frame->draws.size(); ++di) {
-    do_copies(di);
-    const Draw& d = frame->draws[di];
-    const VkPipeline pipe = gx_pipeline(d.blend_key);
-    if (pipe == VK_NULL_HANDLE || draw_sets[di] == VK_NULL_HANDLE) {
-      continue;
-    }
-    if (pipe != bound) {
-      vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gx_layout, 0, 1, &tev_set, 0, nullptr);
-      bound = pipe;
-      bound_set = VK_NULL_HANDLE;
-    }
-    if (draw_sets[di] != bound_set) {
-      vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gx_layout, 1, 1, &draw_sets[di], 0, nullptr);
-      bound_set = draw_sets[di];
-    }
-    if (d.scissor[2] == 0u || d.scissor[3] == 0u) {
-      continue; // an empty GX scissor draws nothing
-    }
-    // GX scissor is in EFB pixels; the EFB target is m_efb_scale times larger.
-    const VkRect2D dsc{{static_cast<std::int32_t>(d.scissor[0] * m_efb_scale), static_cast<std::int32_t>(d.scissor[1] * m_efb_scale)},
-                       {d.scissor[2] * m_efb_scale, d.scissor[3] * m_efb_scale}};
-    vkCmdSetScissor(cmd, 0, 1, &dsc);
-    vkCmdSetDepthTestEnable(cmd, d.z_enable ? VK_TRUE : VK_FALSE);
-    vkCmdSetDepthWriteEnable(cmd, d.z_enable && d.z_update ? VK_TRUE : VK_FALSE);
-    // GX compare functions use the same order as VkCompareOp (NEVER .. ALWAYS).
-    vkCmdSetDepthCompareOp(cmd, static_cast<VkCompareOp>(d.z_func & 7u));
-    GxPush push{};
-    std::copy(d.mvp.begin(), d.mvp.end(), push.mvp);
-    if (interp && d.prev_table != 0u) {
-      for (std::size_t k = 0; k < 16u; ++k) {
-        push.mvp[k] = d.prev_mvp[k] + (d.mvp[k] - d.prev_mvp[k]) * blend;
-      }
-      push.prev_table = d.prev_table + static_cast<std::uint32_t>(xf_words);
-      push.blend = blend;
-    }
-    push.tev = d.tev;
-    push.flags = d.flags;
-    std::copy(d.fog.begin(), d.fog.end(), push.fog);
-    std::memcpy(push.clip_z, d.clip_z.data(), sizeof(push.clip_z));
-    push.dst_alpha = d.dst_alpha;
-    push.xf_state = d.xf_state;
-    push.mtx_table = d.mtx_table;
-    vkCmdPushConstants(cmd, m_gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
-                       &push);
-    vkCmdDraw(cmd, d.count, 1, d.first, 0);
-    ++m_rendered_draws;
+    m_drawn_tag = frame->host_tag;
+    m_drawn_fov = frame_fov_tangents(*frame);
   }
-  do_copies(frame->draws.size());
-  vkCmdEndRendering(cmd);
-  m_present_rect = {frame->xfb_rect[0] / 640.0f, frame->xfb_rect[1] / 528.0f,
-                    (frame->xfb_rect[0] + frame->xfb_rect[2]) / 640.0f,
-                    (frame->xfb_rect[1] + frame->xfb_rect[3]) / 528.0f};
-  if (m_capture_requested && interp == m_capture_interp &&
-      ensure_buffer(m_readback, static_cast<VkDeviceSize>(m_efb_width) * m_efb_height * 4u,
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
-    image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  kColorAccess, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    VkBufferImageCopy region{};
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {m_efb_width, m_efb_height, 1u};
-    vkCmdCopyImageToBuffer(cmd, m_efb_color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_readback.buffer, 1,
-                           &region);
-    image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                  VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-    m_capture_requested = false;
-    m_capture_ready = true;
-    m_capture_frame = m_frame_counter;
-    m_capture_rect = m_present_rect;
-  } else {
-    image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                  kColorAccess, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+  for (std::uint32_t eye = 0; eye < eye_count; ++eye) {
+    const bool eye_first_use = first_use && eye == 0u;
+    const bool eye_readbacks = readbacks && eye == 0u && !m_redraw;
+    const float* eye_view = m_stereo.eyes != 0u ? eye_views[eye].data() : nullptr;
+    image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                  eye_first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, kColorAccess);
+    image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepthStages, kDepthAccess, kDepthStages, kDepthAccess);
+    begin_efb(cmd, true, frame->clear_color);
+    const VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &slot.vertices.buffer, &zero);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gx_layout, 0, 1, &tev_set, 0, nullptr);
+    VkPipeline bound = VK_NULL_HANDLE;
+    VkDescriptorSet bound_set = VK_NULL_HANDLE;
+    std::size_t next_copy = 0;
+    auto do_copies = [&](std::size_t draw_index) {
+      while (next_copy < frame->copies.size() && frame->copies[next_copy].draw_end <= draw_index) {
+        const auto& pass = frame->copies[next_copy++];
+        const auto& cp = pass.copy;
+        vkCmdEndRendering(cmd);
+        run_copy(cmd, cp);
+        run_palettes(cp.dest);
+        if (eye_readbacks && wants_writeback(cp)) {
+          record_readback(cmd, slot, cp, readback_offset);
+        }
+        // Depth written before the copy is read/written after it.
+        image_barrier(cmd, m_efb_depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, kDepthStages, kDepthAccess, kDepthStages, kDepthAccess);
+        begin_efb(cmd, cp.clear, cp.clear_color);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &slot.vertices.buffer, &zero);
+        bound = VK_NULL_HANDLE;
+        bound_set = VK_NULL_HANDLE;
+      }
+    };
+    for (std::size_t di = 0; di < frame->draws.size(); ++di) {
+      do_copies(di);
+      const Draw& d = frame->draws[di];
+      const VkPipeline pipe = gx_pipeline(d.blend_key);
+      if (pipe == VK_NULL_HANDLE || draw_sets[di] == VK_NULL_HANDLE) {
+        continue;
+      }
+      if (pipe != bound) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gx_layout, 0, 1, &tev_set, 0, nullptr);
+        bound = pipe;
+        bound_set = VK_NULL_HANDLE;
+      }
+      if (draw_sets[di] != bound_set) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_gx_layout, 1, 1, &draw_sets[di], 0, nullptr);
+        bound_set = draw_sets[di];
+      }
+      if (d.scissor[2] == 0u || d.scissor[3] == 0u) {
+        continue; // an empty GX scissor draws nothing
+      }
+      // GX scissor is in EFB pixels; the EFB target is m_efb_scale times larger.
+      const VkRect2D dsc{{static_cast<std::int32_t>(d.scissor[0] * m_efb_scale), static_cast<std::int32_t>(d.scissor[1] * m_efb_scale)},
+                         {d.scissor[2] * m_efb_scale, d.scissor[3] * m_efb_scale}};
+      vkCmdSetScissor(cmd, 0, 1, &dsc);
+      vkCmdSetDepthTestEnable(cmd, d.z_enable ? VK_TRUE : VK_FALSE);
+      vkCmdSetDepthWriteEnable(cmd, d.z_enable && d.z_update ? VK_TRUE : VK_FALSE);
+      // GX compare functions use the same order as VkCompareOp (NEVER .. ALWAYS).
+      vkCmdSetDepthCompareOp(cmd, static_cast<VkCompareOp>(d.z_func & 7u));
+      GxPush push{};
+      std::copy(d.mvp.begin(), d.mvp.end(), push.mvp);
+      if (interp && d.prev_table != 0u) {
+        for (std::size_t k = 0; k < 16u; ++k) {
+          push.mvp[k] = d.prev_mvp[k] + (d.mvp[k] - d.prev_mvp[k]) * blend;
+        }
+        push.prev_table = d.prev_table + static_cast<std::uint32_t>(xf_words);
+        push.blend = blend;
+      }
+      if (eye_view != nullptr && is_perspective(push.mvp)) {
+        // VR: this eye's view of the scene (HUD and other orthographic draws stay as they are).
+        apply_eye_view(push.mvp, d.clip_z.data(), eye_view, push.mvp, push.clip_z);
+      } else {
+        std::memcpy(push.clip_z, d.clip_z.data(), sizeof(push.clip_z));
+      }
+      push.tev = d.tev;
+      push.flags = d.flags;
+      std::copy(d.fog.begin(), d.fog.end(), push.fog);
+      push.dst_alpha = d.dst_alpha;
+      push.xf_state = d.xf_state;
+      push.mtx_table = d.mtx_table;
+      vkCmdPushConstants(cmd, m_gx_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
+                         &push);
+      vkCmdDraw(cmd, d.count, 1, d.first, 0);
+      ++m_rendered_draws;
+    }
+    do_copies(frame->draws.size());
+    vkCmdEndRendering(cmd);
+    m_present_rect = {frame->xfb_rect[0] / 640.0f, frame->xfb_rect[1] / 528.0f,
+                      (frame->xfb_rect[0] + frame->xfb_rect[2]) / 640.0f,
+                      (frame->xfb_rect[1] + frame->xfb_rect[3]) / 528.0f};
+    if (m_capture_requested && interp == m_capture_interp && eye + 1u == eye_count &&
+        ensure_buffer(m_readback, static_cast<VkDeviceSize>(m_efb_width) * m_efb_height * 4u,
+                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
+      image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    kColorAccess, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+      VkBufferImageCopy region{};
+      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.imageExtent = {m_efb_width, m_efb_height, 1u};
+      vkCmdCopyImageToBuffer(cmd, m_efb_color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_readback.buffer, 1,
+                             &region);
+      image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+      m_capture_requested = false;
+      m_capture_ready = true;
+      m_capture_frame = m_frame_counter;
+      m_capture_rect = m_present_rect;
+    } else {
+      image_barrier(cmd, m_efb_color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    kColorAccess, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    if (m_stereo.eyes != 0u) {
+      blit_to_eye(cmd, eye);
+    }
   }
   m_efb_ready = true;
   if (interp) {
@@ -2207,6 +2296,195 @@ void GxVulkanRenderer::render(VkCommandBuffer cmd, VkExtent2D extent) {
   vkCmdPushConstants(cmd, m_blit_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                      &push);
   vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
+void GxVulkanRenderer::set_stereo(std::uint32_t eyes, const std::array<EyeTarget, 2>& targets, EyeViewsFn eye_views) {
+  m_stereo.eyes = std::min(eyes, 2u);
+  m_stereo.targets = targets;
+  m_stereo.eye_views = std::move(eye_views);
+}
+
+std::array<float, 4> GxVulkanRenderer::frame_fov_tangents(const Frame& frame) const {
+  // The view of the presented rectangle: from the projection of the first perspective draw (the
+  // game camera's), the view-space x and y at depth 1 of the rectangle's edges. The projection
+  // maps to the whole 640x528 EFB (Vulkan NDC, y down); view space looks down -z with y up.
+  for (const Draw& d : frame.draws) {
+    const float* m = d.mvp.data();
+    if (!is_perspective(m) || std::abs(m[0]) < 1e-6f || std::abs(m[5]) < 1e-6f) {
+      continue;
+    }
+    const float w = m[15] - m[11];
+    if (w <= 0.0f) {
+      continue;
+    }
+    const auto view_x = [&](float ndc) { return (ndc * w + m[8] - m[12]) / m[0]; };
+    const auto view_y = [&](float ndc) { return (ndc * w + m[9] - m[13]) / m[5]; };
+    const float ndc_l = frame.xfb_rect[0] / 640.0f * 2.0f - 1.0f;
+    const float ndc_r = (frame.xfb_rect[0] + frame.xfb_rect[2]) / 640.0f * 2.0f - 1.0f;
+    const float ndc_t = frame.xfb_rect[1] / 528.0f * 2.0f - 1.0f;
+    const float ndc_b = (frame.xfb_rect[1] + frame.xfb_rect[3]) / 528.0f * 2.0f - 1.0f;
+    const float l = view_x(ndc_l);
+    const float r = view_x(ndc_r);
+    const float t = view_y(ndc_t);
+    const float b = view_y(ndc_b);
+    if (l < r && b < t) {
+      return {l, r, t, b};
+    }
+  }
+  return m_drawn_fov; // no 3D draw (a menu): keep the last view
+}
+
+void GxVulkanRenderer::blit_to_eye(VkCommandBuffer cmd, std::uint32_t eye) {
+  const EyeTarget& t = m_stereo.targets[eye];
+  if (t.image == VK_NULL_HANDLE || t.width == 0u || t.height == 0u) {
+    return;
+  }
+  VkPipeline pipe = VK_NULL_HANDLE;
+  for (const auto& [fmt, p] : m_eye_pipelines) {
+    if (fmt == t.format) {
+      pipe = p;
+    }
+  }
+  if (pipe == VK_NULL_HANDLE) {
+    pipe = create_blit_pipeline(t.format);
+    if (pipe == VK_NULL_HANDLE) {
+      return;
+    }
+    m_eye_pipelines.emplace_back(t.format, pipe);
+  }
+  // The target stays in COLOR_ATTACHMENT_OPTIMAL; order this write after earlier ones.
+  image_barrier(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+  VkRenderingAttachmentInfo att{};
+  att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  att.imageView = t.view;
+  att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  VkRenderingInfo ri{};
+  ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+  ri.renderArea = {{0, 0}, {t.width, t.height}};
+  ri.layerCount = 1;
+  ri.colorAttachmentCount = 1;
+  ri.pColorAttachments = &att;
+  vkCmdBeginRendering(cmd, &ri);
+  VkViewport vp{0.0f, 0.0f, static_cast<float>(t.width), static_cast<float>(t.height), 0.0f, 1.0f};
+  vkCmdSetViewport(cmd, 0, 1, &vp);
+  VkRect2D sc{{0, 0}, {t.width, t.height}};
+  vkCmdSetScissor(cmd, 0, 1, &sc);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+  vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1, &m_efb_set, 0, nullptr);
+  BlitPush push{};
+  std::copy(m_present_rect.begin(), m_present_rect.end(), push.rect);
+  push.mode = is_srgb(t.format) ? 0x400u : 0u; // blit.frag: write linear values for an sRGB target
+  vkCmdPushConstants(cmd, m_blit_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
+                     &push);
+  vkCmdDraw(cmd, 3, 1, 0, 0);
+  vkCmdEndRendering(cmd);
+
+  // --vr-preview capture: the preview images (owned here) side by side into the readback buffer.
+  if (m_stereo_capture_requested && t.image == m_preview_images[eye].image) {
+    const VkDeviceSize eye_bytes = static_cast<VkDeviceSize>(t.width) * t.height * 4u;
+    if (ensure_buffer(m_preview_readback, eye_bytes * 2u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true)) {
+      image_barrier(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+      VkBufferImageCopy region{};
+      region.bufferOffset = eye_bytes * eye;
+      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      region.imageExtent = {t.width, t.height, 1u};
+      vkCmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_preview_readback.buffer, 1,
+                             &region);
+      image_barrier(cmd, t.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+      if (eye + 1u == m_stereo.eyes) {
+        m_stereo_capture_requested = false;
+        m_stereo_capture_ready = true;
+        m_stereo_capture_frame = m_frame_counter;
+      }
+    }
+  }
+}
+
+bool GxVulkanRenderer::create_preview_targets(std::uint32_t width, std::uint32_t height,
+                                              std::array<EyeTarget, 2>& out) {
+  for (std::size_t e = 0; e < 2u; ++e) {
+    GpuImage& img = m_preview_images[e];
+    if (img.image != VK_NULL_HANDLE) {
+      destroy_image(img);
+    }
+    if (!create_image(VK_FORMAT_R8G8B8A8_UNORM, width, height,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+                      img)) {
+      return false;
+    }
+    out[e] = {img.image, img.view, VK_FORMAT_R8G8B8A8_UNORM, width, height};
+  }
+  // Into the layout eye targets are kept in, before the first frame uses them.
+  VkCommandPool pool = VK_NULL_HANDLE;
+  VkCommandPoolCreateInfo pci{};
+  pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+  pci.queueFamilyIndex = m_queue_family;
+  if (vkCreateCommandPool(m_device, &pci, nullptr, &pool) != VK_SUCCESS) {
+    return false;
+  }
+  VkCommandBufferAllocateInfo ai{};
+  ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  ai.commandPool = pool;
+  ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  ai.commandBufferCount = 1;
+  VkCommandBuffer cmd = VK_NULL_HANDLE;
+  vkAllocateCommandBuffers(m_device, &ai, &cmd);
+  VkCommandBufferBeginInfo bi{};
+  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  vkBeginCommandBuffer(cmd, &bi);
+  for (const GpuImage& img : m_preview_images) {
+    image_barrier(cmd, img.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+  }
+  vkEndCommandBuffer(cmd);
+  VkSubmitInfo si{};
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  vkQueueSubmit(m_queue, 1, &si, VK_NULL_HANDLE);
+  vkQueueWaitIdle(m_queue);
+  vkDestroyCommandPool(m_device, pool, nullptr);
+  return true;
+}
+
+bool GxVulkanRenderer::take_stereo_capture(std::vector<std::uint8_t>& rgb, std::uint32_t& width,
+                                           std::uint32_t& height) {
+  if (!m_stereo_capture_ready || m_preview_readback.mapped == nullptr ||
+      m_frame_counter < m_stereo_capture_frame + VkContext::kFramesInFlight) {
+    return false;
+  }
+  m_stereo_capture_ready = false;
+  const std::uint32_t w = m_preview_images[0].width;
+  const std::uint32_t h = m_preview_images[0].height;
+  vmaInvalidateAllocation(m_vma, m_preview_readback.alloc, 0, VK_WHOLE_SIZE);
+  const auto* src = static_cast<const std::uint8_t*>(m_preview_readback.mapped);
+  width = w * 2u;
+  height = h;
+  rgb.resize(static_cast<std::size_t>(width) * height * 3u);
+  for (std::uint32_t y = 0; y < h; ++y) {
+    for (std::uint32_t e = 0; e < 2u; ++e) {
+      const std::uint8_t* row = src + (static_cast<std::size_t>(e) * w * h + static_cast<std::size_t>(y) * w) * 4u;
+      std::uint8_t* dst = &rgb[(static_cast<std::size_t>(y) * width + static_cast<std::size_t>(e) * w) * 3u];
+      for (std::uint32_t x = 0; x < w; ++x) {
+        dst[x * 3u + 0u] = row[x * 4u + 0u];
+        dst[x * 3u + 1u] = row[x * 4u + 1u];
+        dst[x * 3u + 2u] = row[x * 4u + 2u];
+      }
+    }
+  }
+  return true;
 }
 
 } // namespace mpt::vk

@@ -62,7 +62,9 @@ Copy-Item -LiteralPath (Join-Path $root 'recomplauncher.json') -Destination (Joi
 # Runtime DLLs: every DLL the tools load from MSYS2, and the ones those load (SDL3.dll needs
 # libiconv-2.dll), so the release runs on a PC without MSYS2. The game links against the same set:
 # zebes-build copies these DLLs beside Zebes.exe when it builds into another folder.
-$runtimeDlls = @('SDL3.dll', 'libzstd.dll', 'libstdc++-6.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll')
+# libopenxr_loader.dll: VR mode (Zebes.exe --vr, docs/VR.md) loads it at run time, not at startup.
+$runtimeDlls = @('SDL3.dll', 'libzstd.dll', 'libstdc++-6.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll',
+    'libopenxr_loader.dll')
 $objdumpExe = Join-Path $MsysBinDir 'objdump.exe'
 $dllQueue = New-Object 'System.Collections.Generic.Queue[string]'
 foreach ($n in @('Zebes-Launcher.exe', 'zebes-build.exe', 'zebes-recomp.exe', 'zebes-shaderprep.exe')) {
@@ -165,6 +167,12 @@ if ($Toolchain) {
         ('Packages: ' + (($packages | Sort-Object) -join ', ')))
     $mb = [math]::Round(((Get-ChildItem -LiteralPath $tc -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
     Write-Host ("Toolchain: {0} files, {1} MB, from {2} packages" -f $files.Count, $mb, $packages.Count)
+}
+
+# The OpenXR loader's license (Apache-2.0) beside it.
+$openxrLicense = Join-Path (Split-Path -Parent $MsysBinDir) 'share\licenses\openxr-sdk\LICENSE'
+if (Test-Path -LiteralPath $openxrLicense -PathType Leaf) {
+    Copy-Item -LiteralPath $openxrLicense -Destination (Join-Path $out 'LICENSE-openxr-loader.txt') -Force
 }
 
 # Safety invariant check: refuse any proprietary/game artifacts in the staged package.

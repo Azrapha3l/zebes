@@ -7,6 +7,7 @@
 | **SDL3** | System (`MSYS2 UCRT64` / Vulkan SDK) | **zlib** | Windowing, Vulkan surface, Gamepad/Gyro/Rumble input, Audio | `find_package(SDL3)` |
 | **Vulkan Loader & Headers** | `1.4.363.1` (`VULKAN_SDK` / MSYS2) | **Apache-2.0** | Vulkan 1.3 graphics API | `find_package(Vulkan)` |
 | **Vulkan Memory Allocator (VMA)** | Vulkan SDK `1.4.363.1` | **MIT** | GPU memory & buffer/image allocation (`vk_mem_alloc.h`) | `${VULKAN_SDK}/Include/vma` |
+| **OpenXR loader & headers** | System (`MSYS2 UCRT64` `openxr-sdk`) | **Apache-2.0** | VR mode (`--vr`): headset rendering and Touch controllers; the loader DLL ships beside Zebes.exe with `LICENSE-openxr-loader.txt` and is loaded at run time | `src/vr` |
 | **shaderc** | System (`MSYS2 UCRT64`) | **Apache-2.0** | Runtime & ShaderPrep GLSL -> SPIR-V compilation | `shaderc_shared` |
 | **zstd** | System (`MSYS2 UCRT64`) | **BSD-3-Clause** | Decompression for RVZ disc chunks & caches | `zstd` |
 | **libpng** | System (`MSYS2 UCRT64`, static) | **libpng License (PNG Reference Library License v2)** | Texture pack PNGs and texture dumps | `src/gfx/texpack` |

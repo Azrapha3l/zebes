@@ -28,8 +28,22 @@ struct GpuInfo {
   bool is_discrete = false;
 };
 
+// Replacements for the plain Vulkan calls that create the instance, pick the GPU and create the
+// device. VR mode sets them: an OpenXR runtime (XR_KHR_vulkan_enable2) creates the instance and
+// device itself, adding the extensions it needs, and names the GPU the headset is attached to.
+struct VkCreateHooks {
+  std::function<VkResult(const VkInstanceCreateInfo&, VkInstance*)> create_instance;
+  std::function<VkPhysicalDevice(VkInstance)> physical_device;
+  std::function<VkResult(VkPhysicalDevice, const VkDeviceCreateInfo&, VkDevice*)> create_device;
+};
+
 class VkContext {
 public:
+  // Before init(): VR mode's instance, GPU and device creation (see VkCreateHooks).
+  void set_create_hooks(VkCreateHooks hooks) { m_hooks = std::move(hooks); }
+  VkInstance instance() const noexcept { return m_instance; }
+  VkQueue queue() const noexcept { return m_queue; }
+  std::uint32_t queue_family() const noexcept { return m_queue_family; }
   static constexpr std::uint32_t kFramesInFlight = 2;
 
   VkContext() = default;
@@ -107,6 +121,7 @@ private:
   SDL_Window* m_window = nullptr;
   std::filesystem::path m_cache_dir;
 
+  VkCreateHooks m_hooks;
   VkInstance m_instance = VK_NULL_HANDLE;
   VkDebugUtilsMessengerEXT m_debug_messenger = VK_NULL_HANDLE;
   bool m_validation_active = false;

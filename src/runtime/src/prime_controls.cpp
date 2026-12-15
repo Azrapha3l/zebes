@@ -188,11 +188,56 @@ struct State {
 
   std::atomic<bool> camera_active{false};
   std::atomic<bool> menu_active{true};
+
+  // VR (guest thread): the body's yaw (the right stick's snap turns), whether the head drove the
+  // camera last sample, the last snap count seen; and the published camera tag (vr_camera_tag).
+  bool vr = false; // PrimeControlSettings::vr, as of this sample
+  float body_yaw = 0.0f;
+  bool vr_free = false;
+  bool vr_published = false; // this sample published its camera
+  std::int32_t snap_seen = 0;
+  std::atomic<float> tag_yaw{0.0f};
+  std::atomic<float> tag_pitch{0.0f};
+  std::atomic<bool> tag_first_person{false};
 };
 
 State& st() {
   static State s;
   return s;
+}
+
+constexpr float kSnapTurn = 0.5235988f; // 30 degrees per snap turn (VR)
+
+// VR: in free look the head turns the camera (body yaw + head yaw, head pitch). Returns false
+// when VR is off or there is no head pose, leaving the stick look to the caller.
+bool vr_free_look(State& s, const PrimeControlInput& in, float max_pitch) {
+  if (!s.vr || !in.head_valid) {
+    return false;
+  }
+  if (!s.vr_free) {
+    // Entering free look (game start, after lock-on or the morph ball): keep the current facing.
+    s.body_yaw = prime_math::wrap_yaw(s.yaw - in.head_yaw);
+    s.snap_seen = in.snap_turns;
+    s.vr_free = true;
+  }
+  const std::int32_t steps = in.snap_turns - s.snap_seen;
+  s.snap_seen = in.snap_turns;
+  s.body_yaw = prime_math::wrap_yaw(s.body_yaw - static_cast<float>(steps) * kSnapTurn);
+  s.yaw = prime_math::wrap_yaw(s.body_yaw + in.head_yaw);
+  s.pitch = std::clamp(in.head_pitch, -max_pitch, max_pitch);
+  return true;
+}
+
+// VR: publishes the camera the game draws this sample with (vr_camera_tag). Outside free look the
+// head no longer drives the camera; free look picks the facing up again when it resumes.
+void vr_publish(State& s, bool first_person, bool free_look) {
+  s.vr_published = true;
+  if (!free_look) {
+    s.vr_free = false;
+  }
+  s.tag_yaw.store(prime_math::wrap_yaw(s.yaw - s.body_yaw), std::memory_order_relaxed);
+  s.tag_pitch.store(s.pitch, std::memory_order_relaxed);
+  s.tag_first_person.store(first_person, std::memory_order_relaxed);
 }
 
 void read_xf(const mpt::mem::GuestMemory& mem, std::uint32_t addr, float m[3][4]) {
@@ -314,6 +359,12 @@ bool PrimeControls::camera_active() const noexcept {
   return st().camera_active.load(std::memory_order_relaxed);
 }
 
+std::array<float, 4> PrimeControls::vr_camera_tag() const noexcept {
+  const State& s = st();
+  return {s.tag_yaw.load(std::memory_order_relaxed), s.tag_pitch.load(std::memory_order_relaxed),
+          s.tag_first_person.load(std::memory_order_relaxed) ? 1.0f : 0.0f, 0.0f};
+}
+
 bool PrimeControls::menu_active() const noexcept {
   return st().menu_active.load(std::memory_order_relaxed);
 }
@@ -375,6 +426,7 @@ void PrimeControls::on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   dt = std::clamp(dt, 0.0f, 0.05f);
   s.last_tb = tb;
   if (!s.active) {
+    s.tag_first_person.store(false, std::memory_order_relaxed);
     if (s.trace_cockpit) {
       run_mp3_context(mem, {});
     }
@@ -382,6 +434,7 @@ void PrimeControls::on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
     s.menu_active.store(true, std::memory_order_relaxed);
     return;
   }
+  s.vr = settings.vr;
   if (settings.invert_x) {
     in.look_x = -in.look_x;
   }
@@ -390,10 +443,14 @@ void PrimeControls::on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   }
   in.look_x *= settings.sensitivity;
   in.look_y *= settings.sensitivity;
+  s.vr_published = false;
   if (s.game == Game::Mp3) {
     run_mp3(mem, in, dt);
   } else {
     run_game(mem, in, dt, ctx.gpr[13]);
+  }
+  if (!s.vr_published) {
+    vr_publish(s, false, false); // no player, loading, pointer-only states: the virtual screen
   }
 }
 
@@ -499,6 +556,7 @@ void PrimeControls::run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput
       s.bv_menu_open = true;
     }
     s.camera_active.store(false, std::memory_order_relaxed);
+    vr_publish(s, !bv_menu, false); // locked on: still the first-person view
     return;
   }
   if (s.bv_menu_open) {
@@ -519,10 +577,13 @@ void PrimeControls::run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput
     s.yaw = std::atan2(m[1][1], m[0][1]);
     s.pitch = 0.0f;
     s.camera_active.store(false, std::memory_order_relaxed);
+    vr_publish(s, false, false);
     return;
   }
 
-  if (!menu) {
+  if (!menu && vr_free_look(s, in, kMaxPitch)) {
+    // VR: the head turned the camera.
+  } else if (!menu) {
     if (in.recentre_pitch) {
       s.pitch = std::abs(s.pitch) < 0.05f ? 0.0f : s.pitch * std::max(0.0f, 1.0f - dt * 8.0f);
     } else {
@@ -532,6 +593,7 @@ void PrimeControls::run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput
     s.yaw = prime_math::wrap_yaw(s.yaw - prime_math::yaw_rate(in.look_x, 1.0f) * dt);
   }
   s.camera_active.store(!menu, std::memory_order_relaxed);
+  vr_publish(s, !menu, !menu);
   mem.write_f32(player + g.pitch, s.pitch);
   prime_math::build_yaw_rotation(s.yaw, m);
   write_xf(mem, xf, m);
@@ -662,6 +724,7 @@ void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput&
     mem.write_f32(player + kPitch, s.pitch);
     mode = "lock-on";
     set_cam(false, false);
+    vr_publish(s, !bv_menu, false); // locked on: still the first-person view
     return;
   }
 
@@ -680,6 +743,7 @@ void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput&
     s.pitch = 0.0f;
     mode = "morph ball";
     set_cam(false, false);
+    vr_publish(s, false, false);
     return;
   }
   const std::uint32_t cs = mem.read_u32(player + kControlStatePtr);
@@ -687,9 +751,12 @@ void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput&
     // Not in free first-person control (ship cockpit, cutscene): the stick moves the pointer.
     mode = "no free control (pointer)";
     set_cam(false, true);
+    vr_publish(s, false, false);
     return;
   }
-  if (!menu) {
+  if (!menu && vr_free_look(s, in, kMaxPitch)) {
+    // VR: the head turned the camera.
+  } else if (!menu) {
     if (in.recentre_pitch) {
       s.pitch = std::abs(s.pitch) < 0.05f ? 0.0f : s.pitch * std::max(0.0f, 1.0f - dt * 8.0f);
     } else {
@@ -700,6 +767,7 @@ void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput&
   }
   mode = menu ? "paused" : "free look";
   set_cam(!menu, menu);
+  vr_publish(s, !menu, !menu);
   mem.write_f32(player + kPitch, s.pitch);
   prime_math::build_yaw_rotation(s.yaw, m);
   write_xf(mem, xf, m);

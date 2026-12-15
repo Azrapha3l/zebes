@@ -3,6 +3,7 @@
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/runtime/ppc_context.hpp"
 
+#include <array>
 #include <cstdint>
 
 namespace mpt::rt {
@@ -28,6 +29,12 @@ struct PrimeControlInput {
   // Move stick [-1, 1] (positive = right / forward): motion puzzles, rotary locks.
   float move_x = 0.0f;
   float move_y = 0.0f;
+  // VR (docs/VR.md): the headset's yaw (positive = left) and pitch (positive = up) in radians, in
+  // the room's frame; and a running count of snap turns (+1 per step to the right).
+  bool head_valid = false;
+  float head_yaw = 0.0f;
+  float head_pitch = 0.0f;
+  std::int32_t snap_turns = 0;
 };
 
 struct PrimeControlSettings {
@@ -35,6 +42,7 @@ struct PrimeControlSettings {
   float sensitivity = 1.0f; // multiplier on PrimeHack's default controller turn rates
   bool invert_x = false;
   bool invert_y = false;
+  bool vr = false; // the head turns the camera in first-person play (PrimeControlInput::head_*)
 };
 
 // PrimeHack-style first-person controls for Metroid Prime 1, 2 and 3 (Trilogy, NTSC-U), ported from
@@ -60,6 +68,10 @@ public:
   bool camera_active() const noexcept;
   // True outside first-person play (no player yet, pause menu, map): buttons keep their menu roles.
   bool menu_active() const noexcept;
+  // VR: the camera the game is drawing with, relative to the body (yaw, pitch in radians), and 1
+  // while that is the first-person view (head-driven or locked on) or 0 when the frame belongs on
+  // the virtual screen (menus, morph ball, cutscenes). GxFrameSnapshot::host_tag.
+  std::array<float, 4> vr_camera_tag() const noexcept;
 
   // Code patch hook (patch_hook::kMp1BeamChange).
   static void mp1_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);

@@ -124,6 +124,31 @@ public:
   float guest_period_ms() const noexcept { return m_guest_period_ms.load(std::memory_order_relaxed); }
   std::uint64_t interpolation_cuts() const noexcept { return m_interp_cuts.load(std::memory_order_relaxed); }
 
+  // VR (docs/VR.md). An eye target: a color image the frame is drawn into for one eye (an OpenXR
+  // swapchain image, or a preview image), in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL before and
+  // after the frame. sRGB formats get linear values.
+  struct EyeTarget {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    std::uint32_t width = 0, height = 0;
+  };
+  // Fills each eye's view (column-major 4x4 taking the game's view space to the eye's) from the
+  // drawn frame's host tag (GxFrameSnapshot::host_tag).
+  using EyeViewsFn = std::function<void(const std::array<float, 4>& tag, std::array<std::array<float, 16>, 2>& eye_view)>;
+  // Render thread, before prepare(): `eyes` 0 = off, 1 = one image (the virtual screen), 2 = stereo.
+  // While on, every prepare() draws a frame: the newest one, or the last one again with new views.
+  void set_stereo(std::uint32_t eyes, const std::array<EyeTarget, 2>& targets, EyeViewsFn eye_views);
+  // Render thread, after prepare() with stereo on: the drawn frame's host tag, and the tangents of
+  // its view (left, right, up, down; negative left and down) from its perspective projection.
+  std::array<float, 4> drawn_tag() const noexcept { return m_drawn_tag; }
+  std::array<float, 4> drawn_fov() const noexcept { return m_drawn_fov; }
+  // Headset-free preview (--vr-preview): two eye images the renderer owns, and a side-by-side
+  // capture of them (left | right) like take_capture().
+  bool create_preview_targets(std::uint32_t width, std::uint32_t height, std::array<EyeTarget, 2>& out);
+  void request_stereo_capture() noexcept { m_stereo_capture_requested = true; }
+  bool take_stereo_capture(std::vector<std::uint8_t>& rgb, std::uint32_t& width, std::uint32_t& height);
+
 private:
   // gx.vert's vertex: a GxRawVertex (untransformed, with the slots of its draw's matrix table), or
   // for CPU-transformed frames the view-space position, final colors and texture coordinates.
@@ -210,6 +235,7 @@ private:
     std::vector<std::uint32_t> set_first_draw;
     std::array<float, 4> clear_color{};
     std::array<float, 4> xfb_rect{0.0f, 0.0f, 640.0f, 480.0f}; // EFB pixels
+    std::array<float, 4> host_tag{};                              // GxFrameSnapshot::host_tag
     bool efb_space = false;
   };
   struct GpuImage {
@@ -273,6 +299,8 @@ private:
 
   VkDevice m_device = VK_NULL_HANDLE;
   VmaAllocator m_vma = nullptr;
+  VkQueue m_queue = VK_NULL_HANDLE;   // the preview targets' one-off layout change
+  std::uint32_t m_queue_family = 0;
   VkPipelineCache m_pipeline_cache = VK_NULL_HANDLE;
   VkFormat m_swapchain_format = VK_FORMAT_B8G8R8A8_UNORM;
 
@@ -320,6 +348,22 @@ private:
   bool m_capture_ready = false;
   std::uint64_t m_capture_frame = 0; // m_frame_counter when the readback was recorded
   GpuBuffer m_readback;
+  // VR (set_stereo).
+  struct StereoState {
+    std::uint32_t eyes = 0;
+    std::array<EyeTarget, 2> targets{};
+    EyeViewsFn eye_views;
+  } m_stereo;
+  std::shared_ptr<Frame> m_last_frame; // drawn again while stereo is on and no new frame came
+  bool m_redraw = false;
+  std::array<float, 4> m_drawn_tag{};
+  std::array<float, 4> m_drawn_fov{-1.0f, 1.0f, 1.0f, -1.0f};
+  std::vector<std::pair<VkFormat, VkPipeline>> m_eye_pipelines;
+  std::array<GpuImage, 2> m_preview_images{};
+  GpuBuffer m_preview_readback;
+  bool m_stereo_capture_requested = false;
+  bool m_stereo_capture_ready = false;
+  std::uint64_t m_stereo_capture_frame = 0;
   std::array<float, 4> m_capture_rect{};
 
   mutable std::mutex m_mutex;
@@ -353,6 +397,10 @@ private:
   // Render thread: records and draws `frame` (prepare's steps 1-5); `blend` < 1 draws an
   // in-between frame at that weight toward it from its previous frame.
   void draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& frame, float blend, bool first_use);
+  // VR: the presented rectangle of the EFB into stereo target `eye`.
+  void blit_to_eye(VkCommandBuffer cmd, std::uint32_t eye);
+  // VR: tangents of the frame's view (see drawn_fov) from its first perspective draw.
+  std::array<float, 4> frame_fov_tangents(const Frame& frame) const;
   std::atomic<bool> m_smooth{false};
   std::shared_ptr<Frame> m_smooth_cur;  // newest frame, not yet drawn as it is
   std::uint64_t m_smooth_arrival_ns = 0; // when prepare() took it

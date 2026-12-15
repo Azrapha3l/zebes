@@ -443,7 +443,7 @@ bool execute_prepare_pipeline(const std::filesystem::path& data_dir,
   return true;
 }
 
-int cmd_play(const std::filesystem::path& data_dir, const std::string& game_mod) {
+int cmd_play(const std::filesystem::path& data_dir, const std::string& game_mod, bool vr = false) {
   const auto st = check_install_state(data_dir, game_mod);
   if (!st.ready) {
     std::fprintf(stderr, "Cannot launch game: %s\n", st.reason.c_str());
@@ -456,6 +456,9 @@ int cmd_play(const std::filesystem::path& data_dir, const std::string& game_mod)
       "--data", data_dir.string(),
       "--game", game_mod,
   };
+  if (vr) {
+    args.push_back("--vr"); // docs/VR.md: needs an OpenXR runtime (Meta Horizon Link for a Quest)
+  }
   if (!mpt::platform::launch_detached_process(args, data_dir, &err)) {
     std::fprintf(stderr, "Failed to start %s: %s\n", exe_p.string().c_str(), err.c_str());
     return 21;
@@ -494,6 +497,7 @@ struct CliOpts {
   bool prepare = false;
   bool prepare_shaders = false;
   bool play = false;
+  bool vr = false; // --play --vr: in a VR headset (docs/VR.md)
   bool smoke_test = false;
   bool poc_subset = false;
   std::filesystem::path data_dir;
@@ -515,6 +519,7 @@ CliOpts parse_cli(int argc, char** argv) {
     else if (a == "--prepare") o.prepare = true;
     else if (a == "--prepare-shaders") o.prepare_shaders = true;
     else if (a == "--play") o.play = true;
+    else if (a == "--vr") o.vr = true;
     else if (a == "--smoke-test") o.smoke_test = true;
     else if (a == "--poc-subset") o.poc_subset = true;
     else if (a == "--data" && i + 1 < argc) o.data_dir = argv[++i];
@@ -681,7 +686,7 @@ int main(int argc, char** argv) {
   }
 
   if (cli.play) {
-    return cmd_play(data_dir, cli.game_mod);
+    return cmd_play(data_dir, cli.game_mod, cli.vr);
   }
 
   if (pack_cli) {
@@ -970,6 +975,16 @@ int main(int argc, char** argv) {
       const std::string play_mod =
           (std::strcmp(kTargetChoices[target_idx], "all") == 0) ? "fe" : kTargetChoices[target_idx];
       cmd_play(data_dir, play_mod);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Play in VR", ImVec2(150.0f, 38.0f))) {
+      const std::string play_mod =
+          (std::strcmp(kTargetChoices[target_idx], "all") == 0) ? "fe" : kTargetChoices[target_idx];
+      cmd_play(data_dir, play_mod, true);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip("Play in a VR headset (Quest through Meta Horizon Link, or SteamVR).\n"
+                        "Connect the headset and start Link first. See docs/VR.md.");
     }
     ImGui::EndDisabled();
 

@@ -7,7 +7,8 @@ layout(set = 0, binding = 0) uniform sampler2D src;
 
 layout(push_constant) uniform Push {
   vec4 rect;
-  uint mode; // bit 0 intensity, bit 1 EFB copy, bits 4-7 copy format, bit 8 EFB has alpha, bit 9 depth
+  uint mode; // bit 0 intensity, bit 1 EFB copy, bits 4-7 copy format, bit 8 EFB has alpha, bit 9 depth,
+             // bit 10 XFB to an sRGB target (VR)
 } pc;
 
 layout(location = 0) in vec2 v_uv;
@@ -16,7 +17,13 @@ layout(location = 0) out vec4 o_color;
 void main() {
   vec4 s = texture(src, v_uv);
   if ((pc.mode & 2u) == 0u) {
-    o_color = vec4(s.rgb, 1.0); // XFB
+    vec3 c = s.rgb;
+    if ((pc.mode & 0x400u) != 0u) {
+      // VR eye target in an sRGB format: the EFB holds display (sRGB) values, so write them linear
+      // for the hardware to encode back.
+      c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+    }
+    o_color = vec4(c, 1.0); // XFB
     return;
   }
   uvec4 c = uvec4(clamp(round(s * 255.0), 0.0, 255.0));

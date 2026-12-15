@@ -294,7 +294,8 @@ bool VkContext::create_instance(bool enable_validation, bool headless, std::stri
     ci.ppEnabledLayerNames = &validation_layer;
   }
 
-  const VkResult r = vkCreateInstance(&ci, nullptr, &m_instance);
+  const VkResult r = m_hooks.create_instance ? m_hooks.create_instance(ci, &m_instance)
+                                             : vkCreateInstance(&ci, nullptr, &m_instance);
   if (r != VK_SUCCESS) {
     if (error_out) {
       *error_out = "vkCreateInstance failed with VkResult " + std::to_string(static_cast<int>(r));
@@ -399,7 +400,23 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid,
   }
 
   m_active_gpu_index = -1;
-  if (!preferred_uuid.empty()) {
+  if (m_hooks.physical_device) {
+    // VR: the GPU the headset's runtime renders on.
+    const VkPhysicalDevice want = m_hooks.physical_device(m_instance);
+    for (int i = 0; i < static_cast<int>(m_gpus.size()); ++i) {
+      if (m_gpus[static_cast<std::size_t>(i)].physical_device == want) {
+        m_active_gpu_index = i;
+        break;
+      }
+    }
+    if (m_active_gpu_index < 0) {
+      if (error_out) {
+        *error_out = "The VR runtime's GPU is not a usable Vulkan 1.3 device.";
+      }
+      return false;
+    }
+  }
+  if (m_active_gpu_index < 0 && !preferred_uuid.empty()) {
     for (int i = 0; i < static_cast<int>(m_gpus.size()); ++i) {
       if (m_gpus[static_cast<std::size_t>(i)].uuid_hex == preferred_uuid) {
         m_active_gpu_index = i;
@@ -476,7 +493,8 @@ bool VkContext::create_logical_device(bool headless, std::string* error_out) {
     dci.ppEnabledExtensionNames = dev_exts;
   }
 
-  const VkResult r = vkCreateDevice(m_phys, &dci, nullptr, &m_device);
+  const VkResult r = m_hooks.create_device ? m_hooks.create_device(m_phys, dci, &m_device)
+                                           : vkCreateDevice(m_phys, &dci, nullptr, &m_device);
   if (r != VK_SUCCESS) {
     if (error_out) {
       *error_out = "vkCreateDevice failed with VkResult " + std::to_string(static_cast<int>(r));

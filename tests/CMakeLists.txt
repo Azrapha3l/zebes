@@ -9,6 +9,7 @@ add_executable(mpt_tests
   test_runtime_recomp.cpp
   test_tools_protocol.cpp
   test_achievements.cpp
+  test_vr_math.cpp
 )
 target_include_directories(mpt_tests PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -27,6 +28,7 @@ target_link_libraries(mpt_tests PRIVATE
   mpt_runtime
   mpt_recomp_lib
   mpt_achievements
+  mpt_vr
 )
 mpt_set_warnings(mpt_tests)
 

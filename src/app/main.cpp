@@ -33,6 +33,7 @@
 #include "mpt/gx/gx_texture.hpp"
 #include "mpt/texpack/button_prompts.hpp"
 #include "mpt/texpack/texture_pack.hpp"
+#include "mpt/vr/vr_session.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -49,6 +50,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <cmath>
 #include <iterator>
 #include <string>
 #include <thread>
@@ -76,6 +78,9 @@ struct CliOptions {
   int texture_packs = -1;      // --texture-packs 0|1: HD texture packs off/on (this run only)
   bool cpu_transform = false;  // --cpu-transform: GX vertex transform on the CPU (comparisons)
   bool mute = false;           // --mute: no sound output (--dump-audio still records)
+  bool vr = false;             // --vr: play in a VR headset through OpenXR (docs/VR.md)
+  bool vr_preview = false;     // --vr-preview: draw both eyes with a made-up head motion (no headset);
+                               // --screenshot saves them side by side
   bool smooth_motion = false;  // --smooth-motion: Smooth Motion on whatever the config says
   bool smooth_capture = false; // --smooth-capture: screenshots of in-between frames only
   std::uint64_t wpad_pulse_until = 0; // --wpad-pulse-until <guest frame>: stop --wpad-pulse there
@@ -164,6 +169,10 @@ CliOptions parse_cli(int argc, char** argv) {
       opts.cpu_transform = true;
     } else if (std::strcmp(argv[i], "--mute") == 0) {
       opts.mute = true;
+    } else if (std::strcmp(argv[i], "--vr") == 0) {
+      opts.vr = true;
+    } else if (std::strcmp(argv[i], "--vr-preview") == 0) {
+      opts.vr_preview = true;
     } else if (std::strcmp(argv[i], "--smooth-motion") == 0) {
       opts.smooth_motion = true;
     } else if (std::strcmp(argv[i], "--smooth-capture") == 0) {
@@ -1163,6 +1172,19 @@ int run_session(int argc, char** argv, HostSession& host) {
   }
 
   mpt::vk::VkContext vk;
+  // VR mode: the OpenXR runtime creates the Vulkan instance and device (it picks the GPU the
+  // headset is on). Without a runtime or headset the game starts on the desktop as usual.
+  mpt::vr::VrSession vr;
+  bool vr_on = false;
+  if (cli.vr) {
+    std::string vr_err;
+    if (vr.load(mpt::platform::get_executable_dir(), &vr_err) && vr.create_instance(&vr_err)) {
+      vk.set_create_hooks(vr.vk_hooks());
+      vr_on = true;
+    } else {
+      MPT_LOG_ERROR(mpt::diag::LogCategory::Vulkan, "VR mode is off: {}", vr_err);
+    }
+  }
   std::string vk_err;
   const bool vk_ok = vk.init(window, cfg, cache_dir, &vk_err);
   // The instance is created: drop the run-only overrides so nothing below saves them.
@@ -1175,6 +1197,18 @@ int run_session(int argc, char** argv, HostSession& host) {
     host.close();
     mpt::diag::shutdown_logging();
     return 1;
+  }
+
+  if (vk_ok && vr_on) {
+    std::string vr_err;
+    if (vr.create_session(vk, &vr_err)) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "VR mode on ({}): put the headset on", vr.runtime_name());
+      vk.set_vsync(false); // the headset paces the frames (xrWaitFrame), not the desktop window
+    } else {
+      MPT_LOG_ERROR(mpt::diag::LogCategory::Vulkan, "VR mode is off: {}", vr_err);
+      vr.shutdown();
+      vr_on = false;
+    }
   }
 
   mpt::vk::GxVulkanRenderer gx_renderer;
@@ -1299,6 +1333,7 @@ int run_session(int argc, char** argv, HostSession& host) {
     }
     achievements.on_guest_frame(mem);
     const std::uint64_t snap_frame = snap.frame_index;
+    snap.host_tag = mpt::rt::PrimeControls::instance().vr_camera_tag(); // VR: the camera it was drawn with
     gx_renderer.submit_frame(std::move(snap)); // converted on the renderer's converter thread
     guest_xfb_copies.fetch_add(1, std::memory_order_relaxed);
     // Pacing: guest frame intervals (host clock), summarized every 300 guest frames.
@@ -1569,8 +1604,46 @@ int run_session(int argc, char** argv, HostSession& host) {
     menu.show_toast("Report " + std::to_string(report_count) + " saved: reports/" + dir.filename().string());
   };
 
+  // VR state for the loop: this frame's head and controllers, snap turns, and --vr-preview's
+  // eye images.
+  mpt::vr::VrFrame vr_frame;
+  bool vr_frame_begun = false;
+  std::int32_t vr_snap_turns = 0;
+  bool vr_snap_armed = true;
+  bool vr_recentre_held = false;
+  std::array<mpt::vk::GxVulkanRenderer::EyeTarget, 2> vr_preview_targets{};
+  const bool vr_preview = cli.vr_preview && !vr_on &&
+                          gx_renderer.create_preview_targets(720u, 600u, vr_preview_targets);
+  if (cli.vr_preview && !vr_preview) {
+    MPT_LOG_ERROR(mpt::diag::LogCategory::Vulkan, "--vr-preview: could not create the eye images");
+  }
   while (running) {
     achievements.on_host_frame();
+    if (vr_on) {
+      if (!vr.poll()) {
+        MPT_LOG_WARN(mpt::diag::LogCategory::Vulkan, "VR session ended; continuing on the desktop");
+        vr.shutdown();
+        vr_on = false;
+        gx_renderer.set_stereo(0u, {}, {});
+      }
+    }
+    vr_frame = mpt::vr::VrFrame{};
+    vr_frame_begun = vr_on && vr.running() && vr.begin_frame(vr_frame);
+    if (vr_preview) {
+      // A made-up head: looking around slowly, eyes 64 mm apart.
+      const float t = static_cast<float>(rendered_frames) / 60.0f;
+      vr_frame.head_yaw = 0.35f * std::sin(t * 0.8f);
+      vr_frame.head_pitch = 0.15f * std::sin(t * 0.5f);
+      vr_frame.head_valid = true;
+      vr_frame.head.orientation = mpt::vr::quat_from_yaw_pitch(vr_frame.head_yaw, vr_frame.head_pitch);
+      vr_frame.head.position = {0.0f, 0.0f, 0.0f};
+      for (int e = 0; e < 2; ++e) {
+        vr_frame.eyes[static_cast<std::size_t>(e)].orientation = vr_frame.head.orientation;
+        vr_frame.eyes[static_cast<std::size_t>(e)].position =
+            mpt::vr::quat_rotate(vr_frame.head.orientation, {e == 0 ? -0.032f : 0.032f, 0.0f, 0.0f});
+      }
+      vr_frame.render = true;
+    }
     if (menu.quit_requested()) {
       MPT_LOG_INFO(mpt::diag::LogCategory::Core, "Quit Game chosen in the F1 menu.");
       break;
@@ -1609,7 +1682,48 @@ int run_session(int argc, char** argv, HostSession& host) {
     }
     input.poll(cfg);
     if (run_guest) {
-      const auto& pad = input.snapshot();
+      mpt::input::GamepadSnapshot pad = input.snapshot();
+      if (vr_frame.controllers.active) {
+        // Touch controllers (docs/VR.md): left stick moves, triggers fire and lock on, A jumps,
+        // B fires missiles, X morphs, Y opens the map, the left menu button pauses. The right
+        // stick snap-turns in first-person play; with a grip held it picks visors (right grip,
+        // D-pad) or beams (left grip, LB + D-pad); clicking it recentres the view.
+        const auto& c = vr_frame.controllers;
+        const bool first_person = mpt::rt::PrimeControls::instance().camera_active();
+        pad.left_stick = {c.move_x, -c.move_y};
+        pad.right_trigger = std::max(pad.right_trigger, c.trigger_r);
+        pad.left_trigger = std::max(pad.left_trigger, c.trigger_l);
+        pad.a_south = pad.a_south || c.a;
+        pad.y_north = pad.y_north || c.b;
+        pad.x_west = pad.x_west || c.x;
+        pad.back = pad.back || c.y;
+        pad.start = pad.start || c.menu;
+        pad.left_stick_click = pad.left_stick_click || c.stick_l;
+        if (c.stick_r && !vr_recentre_held) {
+          vr.recentre();
+        }
+        vr_recentre_held = c.stick_r;
+        const bool grip = c.grip_l > 0.5f || c.grip_r > 0.5f;
+        if (grip) {
+          const bool horiz = std::abs(c.look_x) > std::abs(c.look_y);
+          const bool push = std::max(std::abs(c.look_x), std::abs(c.look_y)) > 0.6f;
+          pad.dpad_up = pad.dpad_up || (push && !horiz && c.look_y > 0.0f);
+          pad.dpad_down = pad.dpad_down || (push && !horiz && c.look_y < 0.0f);
+          pad.dpad_left = pad.dpad_left || (push && horiz && c.look_x < 0.0f);
+          pad.dpad_right = pad.dpad_right || (push && horiz && c.look_x > 0.0f);
+          pad.lb = pad.lb || (c.grip_l > 0.5f && c.grip_r <= 0.5f);
+        } else if (first_person) {
+          // Snap turn: 30 degrees per push, again after the stick comes back.
+          if (vr_snap_armed && std::abs(c.look_x) > 0.7f) {
+            vr_snap_turns += c.look_x > 0.0f ? 1 : -1;
+            vr_snap_armed = false;
+          } else if (std::abs(c.look_x) < 0.3f) {
+            vr_snap_armed = true;
+          }
+        } else {
+          pad.right_stick = {c.look_x, -c.look_y}; // menus: the stick moves the pointer
+        }
+      }
       std::uint32_t pad_buttons = 0;
       namespace pm = mpt::rt::pad_mask;
       pad_buttons |= pad.a_south ? pm::kA : 0u;
@@ -1644,7 +1758,11 @@ int run_session(int argc, char** argv, HostSession& host) {
       const bool prime_mp3 = game_module == "mp3";
       const bool prime_layout =
           cfg.dual_stick_controls && (game_module == "mp1" || game_module == "mp2" || prime_mp3);
-      prime.set_settings({prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y});
+      {
+        mpt::rt::PrimeControlSettings ps{prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y};
+        ps.vr = vr_on || vr_preview; // the head turns the camera
+        prime.set_settings(ps);
+      }
       {
         // Icons follow the controller in use and the layout the buttons are on right now.
         const bool use_pad = input.has_active_controller() &&
@@ -1820,6 +1938,12 @@ int run_session(int argc, char** argv, HostSession& host) {
         }
         wpad_input.apply_keyboard_mouse(km);
       }
+      if (prime_layout && vr_frame.head_valid) {
+        look.head_valid = true;
+        look.head_yaw = vr_frame.head_yaw;
+        look.head_pitch = vr_frame.head_pitch;
+        look.snap_turns = vr_snap_turns;
+      }
       if (prime_layout) {
         if (prime_mp3 && !menu.is_open()) {
           // The motion controls use the same movement input as the virtual Nunchuk.
@@ -1842,7 +1966,8 @@ int run_session(int argc, char** argv, HostSession& host) {
     // Present once per new guest frame, once the converter thread has built it (even pacing on
     // variable-refresh displays, no duplicate redraws). Time out so the UI keeps running while the
     // guest is idle; smoke tests keep a fixed host-frame count.
-    gx_renderer.set_smooth_motion(cfg.smooth_motion || cli.smooth_motion);
+    // Off in VR: every headset refresh is drawn with the newest head pose instead.
+    gx_renderer.set_smooth_motion((cfg.smooth_motion || cli.smooth_motion) && !vr_on && !vr_preview);
     gx_renderer.set_capture_interpolated(cli.smooth_capture);
     if (gx_renderer.smooth_motion()) {
       const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
@@ -1880,6 +2005,28 @@ int run_session(int argc, char** argv, HostSession& host) {
       }
       stats.game_fps = game_fps;
     }
+    if (vr_frame.render) {
+      // Each eye sees the frame from its own pose, relative to the camera the game drew it with
+      // (GxFrameSnapshot::host_tag). Outside first-person play the frame goes on a screen.
+      const mpt::vr::VrFrame vf = vr_frame;
+      std::array<mpt::vk::GxVulkanRenderer::EyeTarget, 2> targets = vr_preview_targets;
+      if (!vr_preview) {
+        for (std::size_t e = 0; e < 2u; ++e) {
+          const auto& im = vf.images[e];
+          targets[e] = {im.image, im.view, im.format, im.width, im.height};
+        }
+      }
+      gx_renderer.set_stereo(2u, targets, [vf](const std::array<float, 4>& tag, std::array<std::array<float, 16>, 2>& eye) {
+        if (tag[2] < 0.5f) {
+          return; // virtual screen: both eyes get the game's own view
+        }
+        for (std::size_t e = 0; e < 2u; ++e) {
+          eye[e] = mpt::vr::eye_view_matrix(vf.eyes[e], vf.head.position, tag[0], tag[1], 1.0f);
+        }
+      });
+    } else if (vr_on || vr_preview) {
+      gx_renderer.set_stereo(0u, {}, {});
+    }
     const bool frame_ok = vk.render_frame(
         [&](VkCommandBuffer cmd, std::uint32_t slot) { gx_renderer.prepare(cmd, slot); },
         [&](VkCommandBuffer cmd, VkExtent2D extent) {
@@ -1894,6 +2041,12 @@ int run_session(int argc, char** argv, HostSession& host) {
       menu.render(cmd, extent, cfg, config_path, vk, input, stats);
     });
 
+    if (vr_frame_begun) {
+      mpt::vr::VrSubmit submit;
+      submit.first_person = gx_renderer.drawn_tag()[2] > 0.5f;
+      submit.fov = gx_renderer.drawn_fov();
+      vr.end_frame(submit);
+    }
     if (!frame_ok) {
       MPT_LOG_ERROR(mpt::diag::LogCategory::Vulkan, "render_frame returned false; exiting.");
       break;
@@ -1931,10 +2084,15 @@ int run_session(int argc, char** argv, HostSession& host) {
         guest_xfb_copies.load(std::memory_order_relaxed) >= cli.screenshot_from) {
       // Capture requested at frame N is read back at N+3, once its frame slot's fence has signalled.
       if (rendered_frames % cli.screenshot_every == 0) {
-        gx_renderer.request_capture();
+        if (vr_preview) {
+          gx_renderer.request_stereo_capture();
+        } else {
+          gx_renderer.request_capture();
+        }
       } else if (rendered_frames % cli.screenshot_every == 3) {
         mpt::gx::GxRasterImage shot;
-        if (gx_renderer.take_capture(shot.rgb, shot.width, shot.height)) {
+        if (vr_preview ? gx_renderer.take_stereo_capture(shot.rgb, shot.width, shot.height)
+                       : gx_renderer.take_capture(shot.rgb, shot.width, shot.height)) {
           std::error_code ec;
           std::filesystem::create_directories(cli.screenshot, ec);
           char name[48];

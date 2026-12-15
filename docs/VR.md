@@ -1,137 +1,196 @@
-# VR mode (design, not started)
+# VR mode
 
-Playing the Trilogy in a VR headset, starting with the Meta Quest 3 streamed from the PC. This is a design
-document: nothing here is built yet. Status and results go in [Status.md](Status.md) once work starts.
+Play the Trilogy in a VR headset, streamed from the PC. The first target is the Meta Quest 3S (and Quest 3,
+Quest 2, Quest Pro the same way). Stage 1 is built: stereo, head-driven camera and Touch controllers. It has
+not yet been checked in a headset. Status and results go in [Status.md](Status.md).
 
 The games suit VR well. Samus sees the world through her visor, so the HUD already reads as the inside of a
-helmet, and the Wii versions aim by pointing the Wii Remote at the screen, which a tracked VR controller does
-naturally. Real hand motion can also take the place of the Wii's motion gestures (levers, twists, the MP3
-grapple lasso) instead of the stick stand-ins the flat-screen modes use.
+helmet, and the Wii versions aim by pointing the Wii Remote at the screen, which a tracked VR controller can
+do. Real hand motion can also take the place of the Wii's motion gestures (levers, twists, the MP3 grapple
+lasso), replacing the stick stand-ins the flat-screen modes use.
+
+## Playing on a Meta Quest 3S
+
+Zebes runs on the PC and sends the picture to the headset, like any PC VR game. Nothing is installed on the
+headset.
+
+### What you need
+
+- A Windows PC with a graphics card that supports Vulkan 1.3, and the game already built with Zebes-Launcher
+  (Play works on the desktop).
+- The **Meta Horizon Link** app for Windows (formerly "Oculus" / Quest Link), from meta.com. This is the PC
+  side of Quest Link and Air Link, and the OpenXR runtime Zebes talks to.
+- One of:
+  - a **USB-C cable** (USB 3, 3 m or longer is comfortable). This is Quest Link.
+  - **Air Link** over Wi-Fi: the PC wired to the router by Ethernet and the headset on 5 GHz or 6 GHz Wi-Fi
+    in the same room.
+- A Touch Plus controller in each hand.
+
+### One-time setup
+
+1. Install Meta Horizon Link on the PC and sign in with the same Meta account as the headset.
+2. In the Link app, go to **Settings > General** and click **Set Meta Horizon Link as active** next to
+   *OpenXR Runtime*. Skip this if it says Link is already the active runtime. If SteamVR was installed
+   later, it may have taken this over; set it back here.
+3. Still in **Settings > General**, turn on **Unknown Sources**. Zebes is not from the Meta store.
+4. For Air Link: in **Settings > Beta**, turn on **Air Link**. Older versions show it there; newer versions
+   have it on by default.
+5. On the headset, open **Settings > Advanced** (or **Settings > System > Quest Link**) and turn on
+   **Quest Link**.
+
+### Each time you play
+
+1. Start the Meta Horizon Link app on the PC.
+2. Connect the headset:
+   - **Cable:** plug the cable into the headset and a USB 3 port on the PC. In the headset, accept
+     *Enable Quest Link?* or open **Quick Settings > Quest Link** and click **Launch**.
+   - **Air Link:** in the headset, open **Quick Settings > Quest Link**, turn on **Use Air Link**, pick the PC
+     and click **Launch**.
+
+   You are now in the grey Link home inside the headset.
+3. On the PC, start Zebes in VR, either way:
+   - **Zebes-Launcher > Play in VR**, or
+   - from a terminal in the game folder: `.\Zebes.exe --vr`. Add `--game mp1`, `mp2` or `mp3` to go
+     straight to one game.
+4. Put the headset on. The game appears in front of you. Menus, the Trilogy menu, cutscenes and the Morph
+   Ball show on a large screen ahead; in first-person play you are inside Samus's visor.
+5. Sit or stand facing the way you want to play and click the **right stick** to recentre.
+
+The desktop window keeps showing the game (one eye), so others can watch. Closing the game, or quitting the
+Link home, ends VR mode. If the headset is not connected when Zebes starts, the game starts on the desktop
+and the log (`zebes.log`, or F12 report) says why, for example *No headset found* or *No OpenXR runtime is
+active*.
+
+**Other ways to connect** work the same way. Each one is its own OpenXR runtime, so set it as active:
+Virtual Desktop (its *VDXR* runtime), Steam Link (SteamVR), or ALVR (SteamVR).
+
+### Controls (Touch controllers)
+
+| Touch | Game |
+|---|---|
+| Head | Look and aim: the camera follows your head, and the reticle stays at the centre of your view |
+| Left stick | Move |
+| Right stick left/right | Snap turn, 30 degrees |
+| Right stick click | Recentre the view |
+| Right trigger | Fire |
+| Left trigger | Lock on |
+| A | Jump |
+| B | Missile |
+| X | Morph Ball |
+| Y | Map |
+| Left menu button | Pause |
+| Right grip + right stick | Visors (up, down, left, right as the D-pad) |
+| Left grip + right stick | Beams (as LB + D-pad) |
+| Left stick click | The gamepad's left stick click |
+
+These go through the dual-stick (PrimeHack-style) layout, so they need **Dual-stick controls** on in the F1
+menu (the default). A gamepad still works alongside the Touch controllers; its right stick still turns.
+
+**Comfort.** Turning is in steps (snap turn) to avoid motion sickness. The game's field of view is narrower
+than the headset's, so the edges of the view are dark in first-person play. Take a break if you feel unwell.
+
+### Testing without a headset
+
+`Zebes.exe --vr-preview --hidden-run N --screenshot DIR --screenshot-every K` draws both eyes as VR mode does,
+with a made-up head motion, and saves them side by side (left | right) as `shot_*.ppm`. It needs no OpenXR
+runtime.
 
 ## 1. Platform
 
-**PC VR through OpenXR (first).** Zebes keeps running on the PC and renders to the headset through OpenXR's
-Vulkan binding. The Quest 3 connects with Quest Link (cable), Air Link, Virtual Desktop or Steam Link, as for
-any PC VR game. Any other OpenXR headset (Index, Pico, WMR) works the same way. No separate installer: VR is
-a mode of the normal build (`--vr`, and a "Play in VR" button in Zebes-Launcher).
-
-- OpenXR loader: Apache-2.0, compatible with GPL-3.0-or-later; add it to [ThirdParty.md](ThirdParty.md).
-- Dolphin's VR fork may serve as a reference for stereo replay of GX draw lists (Dolphin is
-  GPL-2.0-or-later); credit it in ThirdParty.md if any code is taken.
+**PC VR through OpenXR.** Zebes renders to the headset through OpenXR's Vulkan binding
+(`XR_KHR_vulkan_enable2`): the runtime creates the Vulkan instance and device (`VkCreateHooks` in
+`VkContext`), so the game renders on the GPU the headset is connected to. The OpenXR loader
+(`libopenxr_loader.dll`, Apache-2.0, from MSYS2's `openxr-sdk`) ships beside Zebes.exe and is loaded only
+when VR mode starts. Builds and runs without `--vr` do not need it. No separate installer: VR is a mode of
+the normal build.
 
 **Standalone Quest (later, maybe).** An Android ARM64 build sideloaded as an APK. The recompiled game code is
 C++ and not tied to x86, but the runtime, audio, input and Vulkan paths need an Android port, zebes-build
 needs an Android NDK cross toolchain to build the game modules from the player's disc on the PC, and the
 Quest's mobile GPU has far less headroom for stereo rendering. Only worth trying once PC VR works.
 
-## 2. Rendering
+## 2. Rendering (stage 1, built)
 
-The Vulkan renderer already records each guest frame's draws and can replay them with changed matrices:
-Smooth Motion draws in-between frames that way (`GxVulkanRenderer`, per-draw projection and Xf records). VR
-reuses that replay.
+- **Head-driven camera.** The headset's yaw and pitch drive the game's camera through the dual-stick camera
+  code (`PrimeControls`): in free look, camera yaw = body yaw + head yaw, and camera pitch = head pitch. The
+  right stick's snap turns change the body yaw. So you look and aim with your head, the reticle sits at the
+  centre of the view, and the game draws what you look at.
+- **Two eyes, latency hidden.** The guest renders 60 frames a second; the headset refreshes at 72 to 120 Hz.
+  Each headset frame, `GxVulkanRenderer` redraws the newest guest frame once per eye with the eye's pose
+  relative to the camera the game drew it with. The camera yaw and pitch travel with the frame in
+  `GxFrameSnapshot::host_tag`. The difference (the head moved since the guest sampled it, and each eye's
+  offset from the head centre) is applied as a view matrix to every draw with a perspective projection
+  (`apply_eye_view`). Orthographic draws (HUD, text) stay as they are, at infinity. Readbacks of EFB copies
+  run for the first eye of a new frame only.
+- **Projection layer.** The eye images keep the game's own projection. The OpenXR projection layer gives the
+  compositor each eye's pose and the field of view taken from that projection (`drawn_fov`), and the
+  compositor places the image. The headset's wider view outside it stays dark.
+- **Virtual screen.** When the frame is not the first-person view (menus, Trilogy menu, map, cutscenes,
+  Morph Ball, cockpit, loading), it is drawn once, unchanged, and shown on a quad layer 2.5 m ahead and 3 m
+  wide. The detection is `PrimeControls::vr_camera_tag()`, the same states the dual-stick mode uses.
+- **Smooth Motion** is off in VR. Every headset refresh is already drawn with the newest head pose.
+- **sRGB eye images.** The runtime's eye images are sRGB; the eye blit (`blit.frag`, mode bit 10) writes
+  linear values so the compositor shows the same colours as the desktop.
 
-- **Two eyes.** Each guest frame is drawn once per eye into the OpenXR swapchain images, with the view matrix
-  offset by that eye's pose (half the IPD) and the eye's own projection (OpenXR field of view). Only draws with
-  a perspective GX projection get the eye transform.
-- **HUD on a helmet panel.** Orthographic draws (visor HUD, text, scan window) go to a separate layer drawn on
-  a curved panel at a fixed distance in front of the eyes, head-locked like a helmet. HUD distance and size are
-  settings. Draws that are perspective but HUD-like (MP1/MP2 visor frame geometry, the arm cannon) may need a
-  per-game list; to be found by dumping a frame (`--dump-batches`).
-- **Head tracking is render-only.** Head rotation turns the rendered view; the game's camera and aim do not
-  move with it (see section 5). This keeps latency low and the game unchanged.
-- **Virtual screen for non-first-person scenes.** Cutscenes, the Morph Ball, the map, menus, the Trilogy
-  frontend, the ship cockpit views and anything else with a camera outside Samus's head are shown flat on a
-  large virtual screen, to avoid motion sickness. Detection: the game's camera mode or player state (per game,
-  from the same memory the PrimeHack camera patches read), with a manual toggle as a fallback.
-- **Frame rate.** The games run at 60 fps; the Quest 3 runs at 72, 90 or 120 Hz. Head pose is applied at
-  presentation time from the newest frame, Smooth Motion supplies in-between frames, and the runtime's own
-  reprojection covers the rest.
-- **EFB effects.** Screen-space effects built from EFB copies (Scan visor tint, Thermal and X-Ray visors,
-  bloom, the Echo visor) are copied per eye. The copy-image sizing fixed for the MP2 scan tint (one image per
-  address, sized for its largest copy) must hold per eye.
-- **Cost.** Two views at roughly 2064x2208 per eye (Quest 3 default) is about 3.5x the pixels of a 1080p
-  frame; internal resolution in VR is set per eye.
+### Later rendering work
+
+- **HUD on a helmet panel.** Orthographic draws on a curved, head-locked panel at a set distance (the stage 1
+  HUD is at infinity). Draws that are perspective but HUD-like (MP1/MP2 visor frame geometry, the arm cannon)
+  may need a per-game list.
+- **Wider field of view.** Widen the game's projection to the headset's field of view, so the dark border
+  goes away (the game then draws more of the scene).
+- **Internal resolution per eye**, and the copy-image sizing of EFB effects checked per eye.
 
 ## 3. Control mode
 
-VR is its own control mode, beside the standard and dual-stick (PrimeHack) modes, and is switched on with VR
-mode. The flat-screen workarounds are runtime groups already (`RuntimeDispatcher::patch_on`, the context
-controls in [ControllerSupport.md](ControllerSupport.md)), so VR mode turns them off rather than removing
-anything:
+VR is its own control mode, beside the standard and dual-stick modes. Stage 1 uses the dual-stick layout with
+the head in place of the right stick. The flat-screen workarounds are runtime groups already
+(`RuntimeDispatcher::patch_on`, the context controls in [ControllerSupport.md](ControllerSupport.md)), so
+later stages turn them off in VR mode rather than removing anything:
 
 | Flat-screen feature | In VR mode | Why |
 |---|---|---|
-| PrimeHack camera patches (stick aims the reticle, pitch, cursor) | Off, except possibly turning | The controller points, as on the Wii |
-| Stick stand-ins for push/pull, twist, DNA scanners, pumps | Off | Real hand motion does these |
-| MP3 lasso on Y with hold-to-pull | Off | Real Nunchuk-style yank |
-| Jump button as Wii Remote shake (spring ball) | Off | Real shake |
-| D-pad direct visor and beam hotkeys | Optional | The game's own hold-and-point wheel works again |
-| Button prompt replacement | Quest icon set | Prompts show Quest buttons |
+| PrimeHack camera patches | On (stage 1): the head drives them | The game camera follows the head |
+| Stick stand-ins for push/pull, twist, DNA scanners, pumps | On until stage 3, then off | Real hand motion does these |
+| MP3 lasso on Y with hold-to-pull | On until stage 3, then off | Real Nunchuk-style yank |
+| Jump button as Wii Remote shake (spring ball) | On until stage 3, then off | Real shake |
+| D-pad direct visor and beam hotkeys | On (grip + right stick) | No pointing wheel yet |
+| Button prompt replacement | Quest icon set (later) | Prompts show Quest buttons |
 
-## 4. Mapping
+### Pointer aim (later option)
 
-The right controller is the Wii Remote and the left is the Nunchuk; a left-handed option swaps them.
+On the Wii, the reticle follows the pointer. As an option, the right controller's ray can be intersected
+with the plane the game image is projected on and converted to the pointer's screen coordinates, so the
+reticle sits where the controller points (aim with the hand, look with the head). On the virtual screen the
+ray is intersected with the screen quad instead (menus, map, cockpit).
 
-| Quest | Wii | Action |
-|---|---|---|
-| Right controller pointing | IR pointer | Aim, menu cursor |
-| Right trigger | A | Fire, confirm |
-| Right A | B | Jump |
-| Right B | 1 | Map |
-| Right grip | Missile input | Missile |
-| Right stick | (none) | Turn (snap or smooth) |
-| Right stick click | (none) | Recentre the view |
-| Left stick | Nunchuk stick | Move |
-| Left trigger | Z | Lock-on |
-| Left grip | C | Morph Ball |
-| Left X | `-` | Visor wheel (hold and point) |
-| Left Y | `+` | Beam wheel / Hypermode (hold) |
-| Left menu | 2 | Pause |
-| Shake right controller | Wii Remote shake | Spring Ball, shake-offs |
-| Thrust / yank left controller | Nunchuk thrust / pull | Grapple lasso, voltage |
-| Push, pull, twist right controller | Wii Remote motion | Levers, pistons, rotary switches, locks, scanners |
-| Long press left menu | Home | F1 menu |
-
-The exact missile input differs between games (MP1/MP2 vs MP3); the table entry stands for "whatever the game
-uses for missiles". Each game gets a pass through the [motion inventory](MotionInteractions.md) to confirm
-every row.
-
-### Pointer
-
-The Wii pointer is a 2D position on the TV. In VR the right controller's ray is intersected with the plane the
-game image is projected on (the eye-centre projection plane of the current frame) and converted to the
-pointer's screen coordinates, so the reticle sits where the controller points in the world. On the virtual
-screen the ray is intersected with the screen quad instead (menus, map, cockpit).
-
-### Motion
+### Motion (later)
 
 Controller pose and velocity from OpenXR become accelerometer readings for the emulated Wii Remote and
 Nunchuk (gravity plus linear acceleration in the controller's frame, in the WPAD units and calibration the
 runtime already reports). Gesture thresholds stay the game's own. Twist uses the controller's roll.
 
-## 5. Open questions
+## 4. Open questions
 
-- **Turning.** On the Wii, pointing at the screen edge turns Samus; with head tracking that feels wrong.
-  Right-stick turning likely needs the turn part of the camera patch kept on in VR, or a direct write of the
-  player's yaw. Snap turn by default, smooth turn as an option.
-- **Head versus aim.** Render-only head tracking (above) is the starting point; an option could let the head
-  nudge the game's look direction.
-- **Pointer plane.** Whether aim lines up well enough near the edges of the field of view, given the game's own
-  bounding box for free aim.
+- **World scale.** Eye offsets are applied at 1 game unit per metre (`eye_view_matrix`'s `world_scale`).
+  To check in the headset; may become a setting.
+- **Lock-on.** While locked on, the game turns the camera; the frame shows where it points relative to the
+  body, which can differ from the head. To check for comfort.
+- **Pointer plane.** Whether pointer aim lines up well enough near the edges of the field of view.
 - **HUD-like 3D draws.** Which perspective draws belong on the helmet layer in each game.
 - **Seated or standing**, and a height setting for standing play.
 - **F1 menu** on a floating panel used with a laser pointer.
 - **Quest prompt icons** as a fourth family beside Xbox, PlayStation and Nintendo in the prompt replacer.
 
-## 6. Plan
+## 5. Plan
 
-1. **Stereo MP3.** OpenXR session, per-eye replay, head-locked HUD panel, virtual screen for cutscenes and
-   menus. Check: the opening cockpit and first room seen in the headset through Quest Link, with no Vulkan
-   validation errors.
-2. **Controllers.** Pointer from the right controller, button mapping, VR control mode toggling the flat-screen
-   workarounds off. Check: shoot, lock on, scan and use the visor wheel in MP3.
-3. **Motion.** Accelerometer synthesis; the MP3 lasso, levers, rotary switches and DNA scanners by hand. Check
-   each MP3 row of the motion inventory.
+1. **Stereo and head tracking** (built). OpenXR session, per-eye redraw, head-driven camera, snap turn, Touch
+   controls, virtual screen for menus and cutscenes, `--vr-preview`. Check: the MP3 opening and first rooms
+   in the headset through Quest Link, with no Vulkan validation errors.
+2. **Pointer and HUD.** Optional pointer aim from the right controller, the head-locked HUD panel, a wider
+   field of view.
+3. **Motion.** Accelerometer synthesis; the MP3 lasso, levers, rotary switches and DNA scanners by hand.
+   Check each MP3 row of the motion inventory.
 4. **MP1 and MP2.** HUD-like draw lists, spring ball, the MP2 Echo and Dark visors in stereo.
-5. **Comfort and polish.** Snap/smooth turn, HUD distance, height, the F1 menu panel, Quest prompts.
+5. **Comfort and polish.** Smooth turn option, HUD distance, height, the F1 menu panel, Quest prompts.
 6. **Standalone Quest** (optional, separate project): Android port and cross-compiling installer.

@@ -230,6 +230,10 @@ struct GxFrameSnapshot {
   std::vector<GxRawVertex> raw_vertices;
   std::vector<std::uint32_t> xf_data;
   std::uint64_t frame_index = 0;
+  // Set by the host when the frame is submitted, passed through to the renderer untouched. VR mode:
+  // the camera yaw and pitch (radians, relative to the body) the game drew this frame with, and
+  // whether the head drove the camera (1) or the frame goes on the virtual screen (0).
+  std::array<float, 4> host_tag{};
   // Size of the EFB rectangle copied to the XFB (BP 0x4A).
   std::uint32_t width = 640;
   std::uint32_t height = 480;
