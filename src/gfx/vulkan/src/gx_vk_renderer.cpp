@@ -2028,7 +2028,14 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
       m_stereo.eye_views(frame->host_tag, eye_views);
     }
     m_drawn_tag = frame->host_tag;
-    m_drawn_fov = frame_fov_tangents(*frame);
+    const auto fov = frame_fov_tangents(*frame);
+    if (std::abs(fov[0] - m_drawn_fov[0]) + std::abs(fov[1] - m_drawn_fov[1]) + std::abs(fov[2] - m_drawn_fov[2]) +
+            std::abs(fov[3] - m_drawn_fov[3]) > 0.02f) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan,
+                   "VR: game view tangents left {:.3f} right {:.3f} up {:.3f} down {:.3f} (first person {})", fov[0],
+                   fov[1], fov[2], fov[3], frame->host_tag[2] > 0.5f);
+    }
+    m_drawn_fov = fov;
   }
   for (std::uint32_t eye = 0; eye < eye_count; ++eye) {
     const bool eye_first_use = first_use && eye == 0u;
@@ -2361,7 +2368,25 @@ void GxVulkanRenderer::blit_to_eye(VkCommandBuffer cmd, std::uint32_t eye) {
   att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
   att.imageView = t.view;
   att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  // A headset eye's image covers the eye's whole (lopsided) view; the game's view goes where its
+  // tangents fall inside it (both linear in tangent), and the rest is cleared black. A first-person
+  // frame only: a frame for the virtual screen fills the image.
+  const bool place = t.fov[1] > t.fov[0] && t.fov[2] > t.fov[3] && m_drawn_tag[2] > 0.5f;
+  float vx = 0.0f;
+  float vy = 0.0f;
+  float vw = static_cast<float>(t.width);
+  float vh = static_cast<float>(t.height);
+  if (place) {
+    const auto& g = m_drawn_fov;
+    const float sx = static_cast<float>(t.width) / (t.fov[1] - t.fov[0]);
+    const float sy = static_cast<float>(t.height) / (t.fov[2] - t.fov[3]);
+    vx = (g[0] - t.fov[0]) * sx;
+    vw = (g[1] - g[0]) * sx;
+    vy = (t.fov[2] - g[2]) * sy; // image rows run down from the top (up tangent)
+    vh = (g[2] - g[3]) * sy;
+  }
+  att.loadOp = place ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+  att.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
   att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
   VkRenderingInfo ri{};
   ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
@@ -2370,9 +2395,17 @@ void GxVulkanRenderer::blit_to_eye(VkCommandBuffer cmd, std::uint32_t eye) {
   ri.colorAttachmentCount = 1;
   ri.pColorAttachments = &att;
   vkCmdBeginRendering(cmd, &ri);
-  VkViewport vp{0.0f, 0.0f, static_cast<float>(t.width), static_cast<float>(t.height), 0.0f, 1.0f};
+  VkViewport vp{vx, vy, std::max(vw, 1.0f), std::max(vh, 1.0f), 0.0f, 1.0f};
   vkCmdSetViewport(cmd, 0, 1, &vp);
-  VkRect2D sc{{0, 0}, {t.width, t.height}};
+  const auto clamp_px = [](float v, std::uint32_t hi) {
+    return static_cast<std::int32_t>(std::clamp(v, 0.0f, static_cast<float>(hi)));
+  };
+  const std::int32_t sx0 = clamp_px(vx, t.width);
+  const std::int32_t sy0 = clamp_px(vy, t.height);
+  const std::int32_t sx1 = clamp_px(vx + vw, t.width);
+  const std::int32_t sy1 = clamp_px(vy + vh, t.height);
+  VkRect2D sc{{sx0, sy0},
+              {static_cast<std::uint32_t>(std::max(sx1 - sx0, 1)), static_cast<std::uint32_t>(std::max(sy1 - sy0, 1))}};
   vkCmdSetScissor(cmd, 0, 1, &sc);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1, &m_efb_set, 0, nullptr);

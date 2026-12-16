@@ -1619,6 +1619,12 @@ int run_session(int argc, char** argv, HostSession& host) {
   if (cli.vr_preview && !vr_preview) {
     MPT_LOG_ERROR(mpt::diag::LogCategory::Vulkan, "--vr-preview: could not create the eye images");
   }
+  if (vr_preview) {
+    // A headset-like eye view (wider than the game's, lopsided toward the nose side as a Quest's
+    // is), so the preview places the game's view inside each eye image as VR mode does.
+    vr_preview_targets[0].fov = {-1.00f, 0.85f, 0.95f, -1.10f};
+    vr_preview_targets[1].fov = {-0.85f, 1.00f, 0.95f, -1.10f};
+  }
   while (running) {
     achievements.on_host_frame();
     if (vr_on) {
@@ -2043,7 +2049,7 @@ int run_session(int argc, char** argv, HostSession& host) {
       if (!vr_preview) {
         for (std::size_t e = 0; e < 2u; ++e) {
           const auto& im = vf.images[e];
-          targets[e] = {im.image, im.view, im.format, im.width, im.height};
+          targets[e] = {im.image, im.view, im.format, im.width, im.height, vf.eye_fov[e]};
         }
       }
       gx_renderer.set_stereo(2u, targets, [vf](const std::array<float, 4>& tag, std::array<std::array<float, 16>, 2>& eye) {

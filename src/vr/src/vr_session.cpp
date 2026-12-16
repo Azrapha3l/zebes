@@ -122,6 +122,7 @@ struct VrSession::Impl {
   XrTime display_time = 0;
   std::array<XrView, 2> located{};
   bool views_valid = false;
+  bool fov_logged = false;
 
   std::string result(XrResult r) const {
     char buf[XR_MAX_RESULT_STRING_SIZE] = {};
@@ -655,6 +656,13 @@ bool VrSession::begin_frame(VrFrame& frame) {
   s.views_valid = true;
   for (std::size_t e = 0; e < 2u; ++e) {
     frame.eyes[e] = to_pose(s.located[e].pose);
+    const XrFovf& f = s.located[e].fov;
+    frame.eye_fov[e] = {std::tan(f.angleLeft), std::tan(f.angleRight), std::tan(f.angleUp), std::tan(f.angleDown)};
+    if (!s.fov_logged) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "VR: eye {} view tangents left {:.3f} right {:.3f} up {:.3f} down {:.3f}",
+                   e, frame.eye_fov[e][0], frame.eye_fov[e][1], frame.eye_fov[e][2], frame.eye_fov[e][3]);
+      s.fov_logged = e == 1u;
+    }
     Impl::Eye& eye = s.eyes[e];
     XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     if (XR_FAILED(s.f.xrAcquireSwapchainImage(eye.swapchain, &ai, &eye.acquired))) {
@@ -691,14 +699,12 @@ void VrSession::end_frame(const VrSubmit& submit) {
   const XrCompositionLayerBaseHeader* layer = nullptr;
   if (s.images_acquired && s.views_valid) {
     if (submit.first_person) {
-      // The eye images show the game's view from each eye's pose: the game's field of view, which
-      // is narrower than the headset's, so the edges of the headset view stay dark.
-      const XrFovf fov{std::atan(submit.fov[0]), std::atan(submit.fov[1]), std::atan(submit.fov[2]),
-                       std::atan(submit.fov[3])};
+      // The eye images cover each eye's own view (as located); the game's view, narrower than
+      // the headset's, is drawn into its part of them and the edges stay dark.
       for (std::size_t e = 0; e < 2u; ++e) {
         views[e] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
         views[e].pose = s.located[e].pose;
-        views[e].fov = fov;
+        views[e].fov = s.located[e].fov;
         views[e].subImage.swapchain = s.eyes[e].swapchain;
         views[e].subImage.imageRect = {{0, 0},
                                        {static_cast<std::int32_t>(s.eyes[e].width),

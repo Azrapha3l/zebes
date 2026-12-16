@@ -55,6 +55,8 @@ struct VrEyeImage {
 struct VrFrame {
   bool render = false; // false: the runtime does not want this frame drawn (headset off, hidden)
   std::array<Pose, 2> eyes{}; // eye poses in the play space
+  // Each eye's view (the runtime's, usually lopsided): tangents (left, right, up, down).
+  std::array<std::array<float, 4>, 2> eye_fov{};
   Pose head{};                // head (view) pose in the play space
   float head_yaw = 0.0f, head_pitch = 0.0f; // of `head`
   bool head_valid = false;
@@ -65,7 +67,8 @@ struct VrFrame {
 // How the drawn frame is shown (end_frame).
 struct VrSubmit {
   bool first_person = true; // projection layer from the eye poses; false: a screen in front of you
-  // The drawn image's view: tangents (left, right, up, down) of the game's projection.
+  // The drawn image's view: tangents (left, right, up, down) of the game's projection. A
+  // first-person frame is drawn into each eye's own view (VrFrame::eye_fov) instead.
   std::array<float, 4> fov{-1.0f, 1.0f, 1.0f, -1.0f};
 };
 

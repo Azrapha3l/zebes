@@ -132,6 +132,10 @@ public:
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     std::uint32_t width = 0, height = 0;
+    // The view the image covers: tangents (left, right, up, down; left and down negative). Set for a
+    // headset eye: the game's narrower view is drawn into its part of the image and the rest is
+    // black. Unset (all zero): the game's view fills the image.
+    std::array<float, 4> fov{};
   };
   // Fills each eye's view (column-major 4x4 taking the game's view space to the eye's) from the
   // drawn frame's host tag (GxFrameSnapshot::host_tag).
