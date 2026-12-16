@@ -50,6 +50,7 @@ namespace {
   X(xrCreateActionSet)                                                                                                 \
   X(xrDestroyActionSet)                                                                                                \
   X(xrCreateAction)                                                                                                    \
+  X(xrCreateActionSpace)                                                                                               \
   X(xrSuggestInteractionProfileBindings)                                                                               \
   X(xrAttachSessionActionSets)                                                                                         \
   X(xrSyncActions)                                                                                                     \
@@ -112,6 +113,8 @@ struct VrSession::Impl {
   XrAction trigger_l = XR_NULL_HANDLE, trigger_r = XR_NULL_HANDLE, grip_l = XR_NULL_HANDLE, grip_r = XR_NULL_HANDLE;
   XrAction a = XR_NULL_HANDLE, b = XR_NULL_HANDLE, x = XR_NULL_HANDLE, y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE;
   XrAction stick_l = XR_NULL_HANDLE, stick_r = XR_NULL_HANDLE;
+  XrAction aim = XR_NULL_HANDLE;
+  XrSpace aim_space = XR_NULL_HANDLE;
 
   // This frame (begin_frame -> end_frame).
   bool frame_begun = false;
@@ -154,6 +157,11 @@ struct VrSession::Impl {
   bool create_swapchains(std::string* error_out);
   void read_controllers(VrControllers& c);
 };
+
+float screen_aspect(const std::array<float, 4>& fov) noexcept {
+  const float h = fov[2] - fov[3];
+  return h > 0.0f ? std::clamp((fov[1] - fov[0]) / h, 1.0f, 2.4f) : 4.0f / 3.0f;
+}
 
 VrSession::VrSession() : m(std::make_unique<Impl>()) {}
 
@@ -431,7 +439,8 @@ bool VrSession::Impl::create_actions(std::string* error_out) {
                   make_action("map", "Map", XR_ACTION_TYPE_BOOLEAN_INPUT, y) &&
                   make_action("pause", "Pause", XR_ACTION_TYPE_BOOLEAN_INPUT, menu) &&
                   make_action("stick_left", "Left stick click", XR_ACTION_TYPE_BOOLEAN_INPUT, stick_l) &&
-                  make_action("recentre", "Recentre", XR_ACTION_TYPE_BOOLEAN_INPUT, stick_r);
+                  make_action("recentre", "Recentre", XR_ACTION_TYPE_BOOLEAN_INPUT, stick_r) &&
+                  make_action("point", "Point", XR_ACTION_TYPE_POSE_INPUT, aim);
   if (!ok) {
     if (error_out) {
       *error_out = "Could not create the controller actions.";
@@ -452,6 +461,7 @@ bool VrSession::Impl::create_actions(std::string* error_out) {
       {menu, path("/user/hand/left/input/menu/click")},
       {stick_l, path("/user/hand/left/input/thumbstick/click")},
       {stick_r, path("/user/hand/right/input/thumbstick/click")},
+      {aim, path("/user/hand/right/input/aim/pose")},
   };
   XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
   sb.interactionProfile = path("/interaction_profiles/oculus/touch_controller");
@@ -467,6 +477,12 @@ bool VrSession::Impl::create_actions(std::string* error_out) {
   r = f.xrAttachSessionActionSets(session, &ai);
   if (XR_FAILED(r)) {
     return fail(error_out, "Could not attach the controller actions", r);
+  }
+  XrActionSpaceCreateInfo asi{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+  asi.action = aim;
+  asi.poseInActionSpace.orientation.w = 1.0f;
+  if (XR_FAILED(f.xrCreateActionSpace(session, &asi, &aim_space))) {
+    aim_space = XR_NULL_HANDLE; // no pointing; everything else works
   }
   return true;
 }
@@ -559,6 +575,16 @@ void VrSession::Impl::read_controllers(VrControllers& c) {
   c.menu = btn(menu);
   c.stick_l = btn(stick_l);
   c.stick_r = btn(stick_r);
+  if (aim_space != XR_NULL_HANDLE) {
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    constexpr XrSpaceLocationFlags kValid =
+        XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+    if (XR_SUCCEEDED(f.xrLocateSpace(aim_space, play, display_time, &loc)) &&
+        (loc.locationFlags & kValid) == kValid) {
+      c.aim = to_pose(loc.pose);
+      c.aim_valid = true;
+    }
+  }
 }
 
 bool VrSession::begin_frame(VrFrame& frame) {
@@ -684,7 +710,7 @@ void VrSession::end_frame(const VrSubmit& submit) {
       layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&proj);
     } else {
       // Menus, cutscenes, morph ball: the frame on a screen 2.5 m ahead, 3 m wide.
-      const float aspect = std::clamp((submit.fov[1] - submit.fov[0]) / (submit.fov[2] - submit.fov[3]), 1.0f, 2.4f);
+      const float aspect = screen_aspect(submit.fov);
       quad.space = s.play;
       quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
       quad.subImage.swapchain = s.eyes[0].swapchain;
@@ -692,8 +718,8 @@ void VrSession::end_frame(const VrSubmit& submit) {
                                  {static_cast<std::int32_t>(s.eyes[0].width),
                                   static_cast<std::int32_t>(s.eyes[0].height)}};
       quad.pose.orientation.w = 1.0f;
-      quad.pose.position = {0.0f, 0.0f, -2.5f};
-      quad.size = {3.0f, 3.0f / aspect};
+      quad.pose.position = {0.0f, 0.0f, -kScreenDistance};
+      quad.size = {kScreenWidth, kScreenWidth / aspect};
       layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
   }
@@ -725,7 +751,7 @@ void VrSession::shutdown() {
       eye.swapchain = XR_NULL_HANDLE;
     }
   }
-  for (XrSpace* sp : {&s.play, &s.local, &s.view}) {
+  for (XrSpace* sp : {&s.aim_space, &s.play, &s.local, &s.view}) {
     if (*sp != XR_NULL_HANDLE) {
       s.f.xrDestroySpace(*sp);
       *sp = XR_NULL_HANDLE;

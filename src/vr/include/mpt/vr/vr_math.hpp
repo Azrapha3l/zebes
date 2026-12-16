@@ -38,4 +38,15 @@ void yaw_pitch_of(const Quat& q, float& yaw, float& pitch) noexcept;
 std::array<float, 16> eye_view_matrix(const Pose& eye, const Vec3& head_position, float camera_yaw,
                                       float camera_pitch, float world_scale) noexcept;
 
+// Where a controller's aim ray (from `aim`, along its -Z) meets a flat screen facing +Z, centred
+// `distance` metres ahead (-Z) of the room's origin and `width` x `height` metres. Returns false if
+// the ray points away from it; `u`, `v` are in [-1, 1] across the screen (positive = right / up)
+// when it hits and run past that when it misses to the side.
+bool aim_on_screen(const Pose& aim, float distance, float width, float height, float& u, float& v) noexcept;
+
+// Where a controller points within the view the eyes see: the aim direction relative to `head`,
+// as fractions of the view's tangents `fov` (left, right, up, down; left and down negative).
+// Returns false if it points behind the head.
+bool aim_in_view(const Pose& aim, const Pose& head, const std::array<float, 4>& fov, float& u, float& v) noexcept;
+
 } // namespace mpt::vr

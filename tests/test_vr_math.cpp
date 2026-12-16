@@ -72,3 +72,31 @@ MPT_TEST(vr_eye_matrix_offsets_and_turns) {
   MPT_CHECK_NEAR(o.y, 0.0f, 1e-5f);
   MPT_CHECK_NEAR(o.z, 0.0f, 1e-5f);
 }
+
+MPT_TEST(vr_aim_on_screen_and_in_view) {
+  // A controller at the origin pointing straight ahead hits the centre of a 3 x 2 m screen 2.5 m
+  // ahead; held 0.5 m up and turned right by atan(0.6), it hits 1.5 m right, 0.5 m up: (1, 0.5).
+  Pose aim;
+  float u = 9.0f, v = 9.0f;
+  MPT_CHECK(aim_on_screen(aim, 2.5f, 3.0f, 2.0f, u, v));
+  MPT_CHECK_NEAR(u, 0.0f, 1e-5f);
+  MPT_CHECK_NEAR(v, 0.0f, 1e-5f);
+  aim.orientation = quat_from_yaw_pitch(-std::atan(0.6f), 0.0f); // turned right
+  aim.position = {0.0f, 0.5f, 0.0f};
+  MPT_CHECK(aim_on_screen(aim, 2.5f, 3.0f, 2.0f, u, v));
+  MPT_CHECK_NEAR(u, 1.0f, 1e-4f);
+  MPT_CHECK_NEAR(v, 0.5f, 1e-4f);
+  // Pointing backwards misses.
+  aim.orientation = quat_from_yaw_pitch(3.1415926f, 0.0f);
+  MPT_CHECK(!aim_on_screen(aim, 2.5f, 3.0f, 2.0f, u, v));
+
+  // In view: the head turned left 0.3 rad, the controller turned left 0.3 + atan(0.5): half way to
+  // the left edge of a view with tangents of 1 each side.
+  Pose head;
+  head.orientation = quat_from_yaw_pitch(0.3f, 0.0f);
+  Pose hand;
+  hand.orientation = quat_from_yaw_pitch(0.3f + std::atan(0.5f), 0.0f);
+  MPT_CHECK(aim_in_view(hand, head, {-1.0f, 1.0f, 1.0f, -1.0f}, u, v));
+  MPT_CHECK_NEAR(u, -0.5f, 1e-4f);
+  MPT_CHECK_NEAR(v, 0.0f, 1e-4f);
+}

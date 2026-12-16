@@ -1216,6 +1216,7 @@ int run_session(int argc, char** argv, HostSession& host) {
   std::string gx_vk_err;
   if (!gx_renderer.init(vk, &gx_vk_err)) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::Vulkan, "GX Vulkan renderer init failed: {}", gx_vk_err);
+    vr.shutdown();
     vk.shutdown();
     audio.shutdown();
     input.shutdown();
@@ -1384,6 +1385,7 @@ int run_session(int argc, char** argv, HostSession& host) {
   if (!menu.init(window, vk)) {
     MPT_LOG_FATAL(mpt::diag::LogCategory::UI, "Visor UI initialization failed.");
     gx_renderer.shutdown(vk);
+    vr.shutdown();
     vk.shutdown();
     audio.shutdown();
     input.shutdown();
@@ -1722,6 +1724,11 @@ int run_session(int argc, char** argv, HostSession& host) {
           }
         } else {
           pad.right_stick = {c.look_x, -c.look_y}; // menus: the stick moves the pointer
+          if (game_module == "fe") {
+            // The Trilogy menu: the right trigger selects where the controller points (Wii A),
+            // as in the games, where it is already A.
+            pad.a_south = pad.a_south || c.trigger_r > 0.5f;
+          }
         }
       }
       std::uint32_t pad_buttons = 0;
@@ -1934,6 +1941,29 @@ int run_session(int argc, char** argv, HostSession& host) {
           if (scripted_look && prime_layout) {
             look.look_x = lx;
             look.look_y = ly;
+          }
+        }
+        if (vr_frame.controllers.aim_valid) {
+          // VR: the right controller points like a Wii Remote. Menus, cutscenes and the Morph Ball
+          // are on a screen ahead (where the ray meets it); first-person pointer scenes (the MP3
+          // cockpit, scan pointers) take where it points within the view. Off-screen leaves the
+          // stick pointer.
+          const auto tag = gx_renderer.drawn_tag();
+          const auto fov = gx_renderer.drawn_fov();
+          float u = 0.0f;
+          float v = 0.0f;
+          bool hit = false;
+          if (tag[2] > 0.5f) {
+            hit = vr_frame.head_valid && !prime.camera_active() &&
+                  mpt::vr::aim_in_view(vr_frame.controllers.aim, vr_frame.head, fov, u, v);
+          } else {
+            hit = mpt::vr::aim_on_screen(vr_frame.controllers.aim, mpt::vr::kScreenDistance, mpt::vr::kScreenWidth,
+                                         mpt::vr::kScreenWidth / mpt::vr::screen_aspect(fov), u, v);
+          }
+          if (hit && std::abs(u) <= 1.0f && std::abs(v) <= 1.0f) {
+            km.pointer_valid = true;
+            km.pointer_x = u;
+            km.pointer_y = v;
           }
         }
         wpad_input.apply_keyboard_mouse(km);
@@ -2156,6 +2186,9 @@ int run_session(int argc, char** argv, HostSession& host) {
   vk.shutdown_imgui_vulkan();
   menu.shutdown();
   gx_renderer.shutdown(vk);
+  // The OpenXR swapchains and session live on this Vulkan device: end them before it goes
+  // (destroying them afterwards crashed the runtime on the menu's OSExec into a game).
+  vr.shutdown();
   vk.shutdown();
   input.shutdown();
   audio.shutdown();

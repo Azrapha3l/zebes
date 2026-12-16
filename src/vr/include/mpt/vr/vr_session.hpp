@@ -33,7 +33,16 @@ struct VrControllers {
   bool a = false, b = false, x = false, y = false;
   bool menu = false;                 // left controller's menu button
   bool stick_l = false, stick_r = false;
+  bool aim_valid = false; // the right controller's aim pose (its pointing ray along -Z), play space
+  Pose aim{};
 };
+
+// The screen menus, cutscenes and the Morph Ball are shown on (VrSubmit::first_person false):
+// centred kScreenDistance metres ahead of the recentred view, kScreenWidth metres wide.
+inline constexpr float kScreenDistance = 2.5f;
+inline constexpr float kScreenWidth = 3.0f;
+// Its width over height for a frame with the view tangents `fov` (VrSubmit::fov).
+float screen_aspect(const std::array<float, 4>& fov) noexcept;
 
 // One eye image to draw into this frame (an OpenXR swapchain image, COLOR_ATTACHMENT_OPTIMAL).
 struct VrEyeImage {

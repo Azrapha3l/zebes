@@ -66,4 +66,31 @@ std::array<float, 16> eye_view_matrix(const Pose& eye, const Vec3& head_position
   return m;
 }
 
+bool aim_on_screen(const Pose& aim, float distance, float width, float height, float& u, float& v) noexcept {
+  const Vec3 d = quat_rotate(aim.orientation, Vec3{0.0f, 0.0f, -1.0f});
+  if (d.z > -1e-4f || width <= 0.0f || height <= 0.0f) {
+    return false;
+  }
+  const float t = (-distance - aim.position.z) / d.z;
+  if (t <= 0.0f) {
+    return false;
+  }
+  u = (aim.position.x + d.x * t) / (width * 0.5f);
+  v = (aim.position.y + d.y * t) / (height * 0.5f);
+  return true;
+}
+
+bool aim_in_view(const Pose& aim, const Pose& head, const std::array<float, 4>& fov, float& u, float& v) noexcept {
+  const Vec3 w = quat_rotate(aim.orientation, Vec3{0.0f, 0.0f, -1.0f});
+  const Vec3 d = quat_rotate(quat_conj(head.orientation), w);
+  if (d.z > -1e-4f || fov[1] <= fov[0] || fov[2] <= fov[3]) {
+    return false;
+  }
+  const float tx = d.x / -d.z;
+  const float ty = d.y / -d.z;
+  u = (tx - (fov[0] + fov[1]) * 0.5f) / ((fov[1] - fov[0]) * 0.5f);
+  v = (ty - (fov[2] + fov[3]) * 0.5f) / ((fov[2] - fov[3]) * 0.5f);
+  return true;
+}
+
 } // namespace mpt::vr

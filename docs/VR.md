@@ -53,7 +53,9 @@ headset.
    - from a terminal in the game folder: `.\Zebes.exe --vr`. Add `--game mp1`, `mp2` or `mp3` to go
      straight to one game.
 4. Put the headset on. The game appears in front of you. Menus, the Trilogy menu, cutscenes and the Morph
-   Ball show on a large screen ahead; in first-person play you are inside Samus's visor.
+   Ball show on a large flat screen ahead (this is expected, not a fullscreen problem); once you play in
+   first person you are inside Samus's visor and the view follows your head. Point the right controller at
+   the screen to move the Wii Remote pointer and pull the right trigger (or press A) to select.
 5. Sit or stand facing the way you want to play and click the **right stick** to recentre.
 
 The desktop window keeps showing the game (one eye), so others can watch. Closing the game, or quitting the
@@ -72,7 +74,8 @@ Virtual Desktop (its *VDXR* runtime), Steam Link (SteamVR), or ALVR (SteamVR).
 | Left stick | Move |
 | Right stick left/right | Snap turn, 30 degrees |
 | Right stick click | Recentre the view |
-| Right trigger | Fire |
+| Right controller (pointing) | The Wii Remote pointer in menus and pointer scenes (the MP3 cockpit) |
+| Right trigger | Fire; select in the Trilogy menu |
 | Left trigger | Lock on |
 | A | Jump |
 | B | Missile |
