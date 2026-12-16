@@ -8,6 +8,8 @@
 #include "mpt/platform/platform.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -22,6 +24,16 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #ifndef MPT_VERSION
 #define MPT_VERSION "0.1.0"
@@ -101,6 +113,63 @@ std::string file_stamp_string(const std::filesystem::path& p, std::string_view e
   std::ostringstream ss;
   ss << p.lexically_normal().string() << "|" << sz << "|" << ticks << "|" << extra;
   return ss.str();
+}
+
+// Content fingerprints (FNV-1a, 64-bit) that let `code` skip work whose inputs did not change.
+constexpr std::uint64_t kFnvSeed = 1469598103934665603ull;
+
+std::uint64_t fnv1a(std::uint64_t h, const void* data, std::size_t n) {
+  const auto* b = static_cast<const unsigned char*>(data);
+  for (std::size_t i = 0; i < n; ++i) {
+    h ^= b[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+std::uint64_t fnv1a(std::uint64_t h, std::string_view s) {
+  h = fnv1a(h, s.data(), s.size());
+  const char sep = '\0';
+  return fnv1a(h, &sep, 1);
+}
+
+// Mixes a file's bytes into `h`; false (and `h` marked) when it cannot be read.
+bool fnv1a_file(std::uint64_t& h, const std::filesystem::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in) {
+    h = fnv1a(h, "<missing>");
+    return false;
+  }
+  std::vector<char> buf(1u << 20);
+  while (in) {
+    in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+    h = fnv1a(h, buf.data(), static_cast<std::size_t>(in.gcount()));
+  }
+  return true;
+}
+
+std::string hex64(std::uint64_t v) {
+  char out[17]{};
+  std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(v));
+  return out;
+}
+
+// Parallel compile jobs when --jobs is not given: every hardware thread, but no more than the
+// memory allows (one large generated chunk at -O1 can take about 3 GB).
+std::size_t default_jobs() {
+  std::size_t n = std::thread::hardware_concurrency();
+  if (n == 0u) {
+    n = 4u;
+  }
+#if defined(_WIN32)
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (GlobalMemoryStatusEx(&ms) != 0) {
+    const auto by_memory = static_cast<std::size_t>(ms.ullTotalPhys / (3ull << 30));
+    n = std::min(n, std::max<std::size_t>(by_memory, 1u));
+  }
+#endif
+  return n;
 }
 
 std::string game_exe_filename() {
@@ -578,6 +647,12 @@ int cmd_code(const std::filesystem::path& data_dir,
   std::filesystem::create_directories(gamebuild_dir, ec);
   std::filesystem::create_directories(logs_dir, ec);
 
+  // A module's translation is redone only when its inputs change: the recompiler (its bytes and
+  // the game library ABI), the DOL, its RSO/SEL files and the subset flag. Skipping it keeps the
+  // generated files' timestamps, so their objects are not recompiled either.
+  std::uint64_t recomp_hash = fnv1a(kFnvSeed, MPT_GAMELIB_ID);
+  fnv1a_file(recomp_hash, recomp_exe);
+
   // Stage 1: Translate DOLs to C++23 chunks
   mpt::proto::emit_stage("translate", "Translating game code for PC");
   for (std::size_t ti = 0; ti < targets.size(); ++ti) {
@@ -590,6 +665,29 @@ int cmd_code(const std::filesystem::path& data_dir,
 
     const auto mod_gen_dir = gamebuild_dir / mod->id;
     std::filesystem::create_directories(mod_gen_dir, ec);
+
+    std::uint64_t tr_hash = fnv1a(recomp_hash, poc_subset ? "subset" : "all");
+    tr_hash = fnv1a(tr_hash, file_stamp_string(dol_path, ""));
+    {
+      std::vector<std::filesystem::path> inputs;
+      for (const auto& ent : std::filesystem::directory_iterator(extracted_dir / "rso" / mod->id, ec)) {
+        if (ent.is_regular_file()) {
+          inputs.push_back(ent.path());
+        }
+      }
+      std::sort(inputs.begin(), inputs.end());
+      for (const auto& in : inputs) {
+        tr_hash = fnv1a(tr_hash, file_stamp_string(in, ""));
+      }
+    }
+    const std::string tr_fp = hex64(tr_hash);
+    const auto tr_fp_path = mod_gen_dir / ".translate.fp";
+    const auto rso_index_path = mod_gen_dir / (std::string("mpt_") + mod->id + "_rso_index.cpp");
+    if (read_text_file(tr_fp_path) == tr_fp && std::filesystem::is_regular_file(rso_index_path, ec)) {
+      mpt::proto::emit_info(std::string(mod->id) + ": game code unchanged, translation skipped");
+      continue;
+    }
+    std::filesystem::remove(tr_fp_path, ec); // written again once this translation succeeds
     // Remove stale generated chunks so shrinking chunk counts never leave duplicate symbols behind.
     for (const auto& old_ent : std::filesystem::directory_iterator(mod_gen_dir, ec)) {
       if (old_ent.is_regular_file() &&
@@ -730,6 +828,7 @@ int cmd_code(const std::filesystem::path& data_dir,
         return 1;
       }
     }
+    write_text_file(tr_fp_path, tr_fp);
   }
   mpt::proto::emit_progress(1.0, "Translation complete");
 
@@ -747,9 +846,12 @@ int cmd_code(const std::filesystem::path& data_dir,
   }
 
   const std::string inc_flag = "-I" + (link_kit / "gamelib-src" / "include").string();
-  const std::size_t hw = std::thread::hardware_concurrency();
-  const std::size_t num_workers = static_cast<std::size_t>(
-      jobs > 0 ? jobs : static_cast<int>(std::clamp<std::size_t>(hw > 0 ? hw : 4, 1, 8)));
+  const std::size_t num_workers = jobs > 0 ? static_cast<std::size_t>(jobs) : default_jobs();
+  mpt::proto::emit_info("Compiling with " + std::to_string(num_workers) + " parallel jobs");
+  // What the game module DLLs link against: when the host's exports and a module's objects are
+  // unchanged, its DLL is not relinked.
+  std::uint64_t implib_hash = kFnvSeed;
+  fnv1a_file(implib_hash, implib_path);
 
   for (std::size_t ti = 0; ti < targets.size(); ++ti) {
     const auto* mod = targets[ti];
@@ -868,6 +970,21 @@ int cmd_code(const std::filesystem::path& data_dir,
     const std::string dll_name = game_dll_filename(mod->id);
     const auto dll_final = extracted_dir / dll_name;
     const auto dll_tmp = extracted_dir / (dll_name + ".tmp");
+    std::uint64_t link_hash = fnv1a(implib_hash, MPT_GAMELIB_ID);
+    for (const auto& a : cxx_cmd) {
+      link_hash = fnv1a(link_hash, a);
+    }
+    for (const auto& obj : objs) {
+      link_hash = fnv1a(link_hash, file_stamp_string(obj, ""));
+    }
+    const std::string link_fp = hex64(link_hash);
+    const auto link_fp_path = mod_gen_dir / ".link.fp";
+    if (read_text_file(link_fp_path) == link_fp && std::filesystem::is_regular_file(dll_final, ec)) {
+      write_text_file(extracted_dir / (dll_name + ".id"), MPT_GAMELIB_ID);
+      mpt::proto::emit_info(dll_name + " is up to date");
+      continue;
+    }
+    std::filesystem::remove(link_fp_path, ec); // written again once this link succeeds
     std::vector<std::string> largs = cxx_cmd;
     largs.push_back("-shared");
     largs.push_back("-o");
@@ -905,6 +1022,7 @@ int cmd_code(const std::filesystem::path& data_dir,
     }
 
     write_text_file(extracted_dir / (dll_name + ".id"), MPT_GAMELIB_ID);
+    write_text_file(link_fp_path, link_fp);
     mpt::proto::emit_info("Built " + dll_name + " (" + std::to_string(objs.size()) + " object(s))");
   }
 
