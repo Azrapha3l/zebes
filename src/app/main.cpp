@@ -1610,8 +1610,9 @@ int run_session(int argc, char** argv, HostSession& host) {
   // eye images.
   mpt::vr::VrFrame vr_frame;
   bool vr_frame_begun = false;
-  std::int32_t vr_snap_turns = 0;
-  bool vr_snap_armed = true;
+  float vr_turn = 0.0f;           // smooth turning, radians to the right in total
+  std::uint64_t vr_turn_ns = 0;   // when the turn was last advanced
+  bool vr_menu_combo_held = false; // Y + menu: the F1 menu
   bool vr_recentre_held = false;
   std::array<mpt::vk::GxVulkanRenderer::EyeTarget, 2> vr_preview_targets{};
   const bool vr_preview = cli.vr_preview && !vr_on &&
@@ -1698,6 +1699,12 @@ int run_session(int argc, char** argv, HostSession& host) {
         // D-pad) or beams (left grip, LB + D-pad); clicking it recentres the view.
         const auto& c = vr_frame.controllers;
         const bool first_person = mpt::rt::PrimeControls::instance().camera_active();
+        // Y + menu (as Back + Start on a gamepad): the F1 menu. It shows in the desktop window.
+        const bool combo = c.y && c.menu;
+        if (combo && !vr_menu_combo_held && !cli.smoke_test) {
+          menu.set_open(!menu.is_open(), cfg, config_path);
+        }
+        vr_menu_combo_held = combo;
         pad.left_stick = {c.move_x, -c.move_y};
         pad.right_trigger = std::max(pad.right_trigger, c.trigger_r);
         pad.left_trigger = std::max(pad.left_trigger, c.trigger_l);
@@ -1721,13 +1728,17 @@ int run_session(int argc, char** argv, HostSession& host) {
           pad.dpad_right = pad.dpad_right || (push && horiz && c.look_x > 0.0f);
           pad.lb = pad.lb || (c.grip_l > 0.5f && c.grip_r <= 0.5f);
         } else if (first_person) {
-          // Snap turn: 30 degrees per push, again after the stick comes back.
-          if (vr_snap_armed && std::abs(c.look_x) > 0.7f) {
-            vr_snap_turns += c.look_x > 0.0f ? 1 : -1;
-            vr_snap_armed = false;
-          } else if (std::abs(c.look_x) < 0.3f) {
-            vr_snap_armed = true;
+          // Smooth turn: up to 150 degrees a second at full tilt, past a small dead zone, with a
+          // gentle curve so small pushes turn slowly.
+          constexpr float kDeadZone = 0.15f;
+          constexpr float kTurnRate = 2.618f; // radians per second
+          const float mag = std::abs(c.look_x);
+          if (mag > kDeadZone && vr_turn_ns != 0u) {
+            const float dt = std::min(static_cast<float>(mpt::platform::now_ns() - vr_turn_ns) * 1e-9f, 0.05f);
+            const float t = (mag - kDeadZone) / (1.0f - kDeadZone);
+            vr_turn += (c.look_x > 0.0f ? 1.0f : -1.0f) * t * t * kTurnRate * dt;
           }
+          vr_turn_ns = mpt::platform::now_ns();
         } else {
           pad.right_stick = {c.look_x, -c.look_y}; // menus: the stick moves the pointer
           if (game_module == "fe") {
@@ -1978,7 +1989,7 @@ int run_session(int argc, char** argv, HostSession& host) {
         look.head_valid = true;
         look.head_yaw = vr_frame.head_yaw;
         look.head_pitch = vr_frame.head_pitch;
-        look.snap_turns = vr_snap_turns;
+        look.turn = vr_turn;
       }
       if (prime_layout) {
         if (prime_mp3 && !menu.is_open()) {
@@ -2011,7 +2022,9 @@ int run_session(int argc, char** argv, HostSession& host) {
         gx_renderer.set_display_period_ns(1e9 / static_cast<double>(mode->refresh_rate));
       }
     }
-    if (run_guest && !cli.smoke_test && !menu.is_open() && !gx_renderer.smooth_pending()) {
+    // VR: no waiting for the next guest frame: xrWaitFrame paces the loop at the headset's rate and
+    // a refresh without a new frame draws the last one again (waiting here lost headset frames).
+    if (run_guest && !cli.smoke_test && !menu.is_open() && !gx_renderer.smooth_pending() && !vr_on) {
       const std::uint64_t deadline = mpt::platform::now_ns() + 50'000'000u;
       while (gx_renderer.ready_frames() == 0u && !guest_finished.load(std::memory_order_acquire) &&
              mpt::platform::now_ns() < deadline) {

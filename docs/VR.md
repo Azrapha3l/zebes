@@ -72,7 +72,7 @@ Virtual Desktop (its *VDXR* runtime), Steam Link (SteamVR), or ALVR (SteamVR).
 |---|---|
 | Head | Look and aim: the camera follows your head, and the reticle stays at the centre of your view |
 | Left stick | Move |
-| Right stick left/right | Snap turn, 30 degrees |
+| Right stick left/right | Turn (smoothly; push further to turn faster) |
 | Right stick click | Recentre the view |
 | Right controller (pointing) | The Wii Remote pointer in menus and pointer scenes (the MP3 cockpit) |
 | Right trigger | Fire; select in the Trilogy menu |
@@ -82,6 +82,7 @@ Virtual Desktop (its *VDXR* runtime), Steam Link (SteamVR), or ALVR (SteamVR).
 | X | Morph Ball |
 | Y | Map |
 | Left menu button | Pause |
+| Y + left menu button | The F1 menu (it shows in the desktop window for now) |
 | Right grip + right stick | Visors (up, down, left, right as the D-pad) |
 | Left grip + right stick | Beams (as LB + D-pad) |
 | Left stick click | The gamepad's left stick click |
@@ -89,7 +90,7 @@ Virtual Desktop (its *VDXR* runtime), Steam Link (SteamVR), or ALVR (SteamVR).
 These go through the dual-stick (PrimeHack-style) layout, so they need **Dual-stick controls** on in the F1
 menu (the default). A gamepad still works alongside the Touch controllers; its right stick still turns.
 
-**Comfort.** Turning is in steps (snap turn) to avoid motion sickness. The game's field of view is narrower
+**Comfort.** Turning is smooth; if it makes you queasy, turn your body instead and take breaks. The game's field of view is narrower
 than the headset's, so the edges of the view are dark in first-person play. Take a break if you feel unwell.
 
 ### Testing without a headset
@@ -116,7 +117,7 @@ Quest's mobile GPU has far less headroom for stereo rendering. Only worth trying
 
 - **Head-driven camera.** The headset's yaw and pitch drive the game's camera through the dual-stick camera
   code (`PrimeControls`): in free look, camera yaw = body yaw + head yaw, and camera pitch = head pitch. The
-  right stick's snap turns change the body yaw. So you look and aim with your head, the reticle sits at the
+  right stick's smooth turning changes the body yaw. So you look and aim with your head, the reticle sits at the
   centre of the view, and the game draws what you look at.
 - **Two eyes, latency hidden.** The guest renders 60 frames a second; the headset refreshes at 72 to 120 Hz.
   Each headset frame, `GxVulkanRenderer` redraws the newest guest frame once per eye with the eye's pose
@@ -187,7 +188,7 @@ runtime already reports). Gesture thresholds stay the game's own. Twist uses the
 
 ## 5. Plan
 
-1. **Stereo and head tracking** (built). OpenXR session, per-eye redraw, head-driven camera, snap turn, Touch
+1. **Stereo and head tracking** (built). OpenXR session, per-eye redraw, head-driven camera, smooth turn, Touch
    controls, virtual screen for menus and cutscenes, `--vr-preview`. Check: the MP3 opening and first rooms
    in the headset through Quest Link, with no Vulkan validation errors.
 2. **Pointer and HUD.** Optional pointer aim from the right controller, the head-locked HUD panel, a wider

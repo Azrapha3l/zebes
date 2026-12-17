@@ -189,13 +189,13 @@ struct State {
   std::atomic<bool> camera_active{false};
   std::atomic<bool> menu_active{true};
 
-  // VR (guest thread): the body's yaw (the right stick's snap turns), whether the head drove the
-  // camera last sample, the last snap count seen; and the published camera tag (vr_camera_tag).
+  // VR (guest thread): the body's yaw (the right stick's turning), whether the head drove the
+  // camera last sample, the last turn total seen; and the published camera tag (vr_camera_tag).
   bool vr = false; // PrimeControlSettings::vr, as of this sample
   float body_yaw = 0.0f;
   bool vr_free = false;
   bool vr_published = false; // this sample published its camera
-  std::int32_t snap_seen = 0;
+  float turn_seen = 0.0f;
   std::atomic<float> tag_yaw{0.0f};
   std::atomic<float> tag_pitch{0.0f};
   std::atomic<bool> tag_first_person{false};
@@ -206,7 +206,6 @@ State& st() {
   return s;
 }
 
-constexpr float kSnapTurn = 0.5235988f; // 30 degrees per snap turn (VR)
 
 // VR: in free look the head turns the camera (body yaw + head yaw, head pitch). Returns false
 // when VR is off or there is no head pose, leaving the stick look to the caller.
@@ -217,12 +216,12 @@ bool vr_free_look(State& s, const PrimeControlInput& in, float max_pitch) {
   if (!s.vr_free) {
     // Entering free look (game start, after lock-on or the morph ball): keep the current facing.
     s.body_yaw = prime_math::wrap_yaw(s.yaw - in.head_yaw);
-    s.snap_seen = in.snap_turns;
+    s.turn_seen = in.turn;
     s.vr_free = true;
   }
-  const std::int32_t steps = in.snap_turns - s.snap_seen;
-  s.snap_seen = in.snap_turns;
-  s.body_yaw = prime_math::wrap_yaw(s.body_yaw - static_cast<float>(steps) * kSnapTurn);
+  const float turned = in.turn - s.turn_seen;
+  s.turn_seen = in.turn;
+  s.body_yaw = prime_math::wrap_yaw(s.body_yaw - turned);
   s.yaw = prime_math::wrap_yaw(s.body_yaw + in.head_yaw);
   s.pitch = std::clamp(in.head_pitch, -max_pitch, max_pitch);
   return true;

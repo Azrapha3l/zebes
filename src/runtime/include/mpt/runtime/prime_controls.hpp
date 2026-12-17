@@ -30,11 +30,11 @@ struct PrimeControlInput {
   float move_x = 0.0f;
   float move_y = 0.0f;
   // VR (docs/VR.md): the headset's yaw (positive = left) and pitch (positive = up) in radians, in
-  // the room's frame; and a running count of snap turns (+1 per step to the right).
+  // the room's frame; and the running total of stick turning in radians (positive = right).
   bool head_valid = false;
   float head_yaw = 0.0f;
   float head_pitch = 0.0f;
-  std::int32_t snap_turns = 0;
+  float turn = 0.0f;
 };
 
 struct PrimeControlSettings {
