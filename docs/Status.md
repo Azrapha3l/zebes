@@ -6,6 +6,19 @@
 **Last Updated**: 2026-12-12 (Stage 3T, in progress — player fixes audit)
 **Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3S verified; Stage 3T in progress — fixes from hands-on play reports, save-slot thumbnails, MP3 landing)
 
+## 2026-12-16 VR wider field of view
+
+In VR the game camera's vertical field of view now follows the headset's eyes (PrimeHack's `ViewModifier` FOV
+setting, Trilogy NTSC-U addresses): `PrimeControls::apply_fov` writes the camera FOV each input sample and moves
+the arm cannon in, and new patch groups `kMp1Fov`/`kMp2Fov`/`kMp3Fov` stop the game resetting the FOV and turn off
+view culling; MP3 camera changes are caught by hook `kMp3CameraChange` at 0x802B1CE4. Original words checked
+against the DOLs; the rebuild applied 14/20/41 patches with none rejected. `mpt_tests` 107/107.
+
+Hidden MP2 `--vr-preview` run (preview eyes up 0.95, down -1.10): "Field of view 95 degrees"; first-person view
+tangents went from about ±0.99 x ±0.52 to ±1.96 x 1.10/-1.26, and the desktop mirror shows each eye filled with
+no black band. No validation errors. Not yet checked in the headset: the arm cannon's place at the Quest 3's
+wider view, MP1 and MP3 in play, and cinematics.
+
 ## 0. Claude / Developer Handoff Summary (Read First)
 
 ### 2026-12-15 VR stage 1 (built, not yet run)

@@ -1785,6 +1785,19 @@ int run_session(int argc, char** argv, HostSession& host) {
       {
         mpt::rt::PrimeControlSettings ps{prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y};
         ps.vr = vr_on || vr_preview; // the head turns the camera
+        if (ps.vr) {
+          // Widen the game camera's vertical view to cover the eyes' (PrimeHack's FOV setting), so
+          // less of each eye is left black around the picture. The game's view is symmetric, so it
+          // takes the larger of up and down.
+          float half = 0.0f;
+          for (std::size_t e = 0; e < 2u; ++e) {
+            const auto& f = vr_on ? vr_frame.eye_fov[e] : vr_preview_targets[e].fov;
+            half = std::max({half, f[2], -f[3]});
+          }
+          if (half > 0.0f) {
+            ps.fov = std::clamp(2.0f * std::atan(half) * 57.29578f, 55.0f, 150.0f);
+          }
+        }
         prime.set_settings(ps);
       }
       {

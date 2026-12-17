@@ -28,7 +28,12 @@ inline constexpr unsigned kMp3VisorMenu = 13;  // no visor menu: visors are pick
 inline constexpr unsigned kMp3Lasso = 14;      // grapple lasso thrown and pulled from a button
 inline constexpr unsigned kMp3LassoAnim = 15;  // lasso pull animation from the runtime
 inline constexpr unsigned kMp3Rotary = 16;     // combination locks and DNA scanners turned from the stick
-inline constexpr unsigned kCount = 17;
+// A wider field of view (VR), from PrimeHack's ViewModifier: objects outside the game's own view
+// are not culled, the game stops resetting the field of view, and (MP3) camera changes are seen.
+inline constexpr unsigned kMp1Fov = 17;
+inline constexpr unsigned kMp2Fov = 18;
+inline constexpr unsigned kMp3Fov = 19;
+inline constexpr unsigned kCount = 20;
 } // namespace patch_group
 
 namespace patch_hook {
@@ -42,6 +47,7 @@ inline constexpr unsigned kMp3LassoState = 6;   // ProcessGrappleLasso result (r
 inline constexpr unsigned kMp3LassoAnim = 7;    // pull animation (f0, f2)
 inline constexpr unsigned kMp3TriggerGrapple = 8; // grapple throw (r3)
 inline constexpr unsigned kMp3Rotary = 9;         // rotary turn speed (f1) instead of the Wii Remote twist
+inline constexpr unsigned kMp3CameraChange = 10;  // the active camera changed (r0 = its id): set its FOV
 inline constexpr unsigned kCount = 16;
 } // namespace patch_hook
 

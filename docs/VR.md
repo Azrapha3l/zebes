@@ -90,8 +90,8 @@ Virtual Desktop (its *VDXR* runtime), Steam Link (SteamVR), or ALVR (SteamVR).
 These go through the dual-stick (PrimeHack-style) layout, so they need **Dual-stick controls** on in the F1
 menu (the default). A gamepad still works alongside the Touch controllers; its right stick still turns.
 
-**Comfort.** Turning is smooth; if it makes you queasy, turn your body instead and take breaks. The game's field of view is narrower
-than the headset's, so the edges of the view are dark in first-person play. Take a break if you feel unwell.
+**Comfort.** Turning is smooth; if it makes you queasy, turn your body instead and take breaks. In first-person play the game's field of view is
+widened to cover the headset's (top to bottom); a little of the sides may stay dark. Take a break if you feel unwell.
 
 ### Testing without a headset
 
@@ -141,8 +141,11 @@ Quest's mobile GPU has far less headroom for stereo rendering. Only worth trying
 - **HUD on a helmet panel.** Orthographic draws on a curved, head-locked panel at a set distance (the stage 1
   HUD is at infinity). Draws that are perspective but HUD-like (MP1/MP2 visor frame geometry, the arm cannon)
   may need a per-game list.
-- **Wider field of view.** Widen the game's projection to the headset's field of view, so the dark border
-  goes away (the game then draws more of the scene).
+- **Wider field of view** (built). In VR the game camera's vertical field of view is set from the eyes'
+  views (twice the arctangent of the larger of up and down, 55 to 150 degrees), as PrimeHack's FOV setting
+  does it (`ViewModifier`): the camera's FOV each input sample, the game's own FOV resets and view culling
+  patched out (`patch_group::kMp1Fov`/`kMp2Fov`/`kMp3Fov`), the arm cannon moved in, and MP3's camera
+  changes hooked. The same pixels then cover more of the scene, so a higher internal resolution helps.
 - **Internal resolution per eye**, and the copy-image sizing of EFB effects checked per eye.
 
 ## 3. Control mode

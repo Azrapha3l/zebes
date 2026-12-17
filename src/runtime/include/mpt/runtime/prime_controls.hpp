@@ -43,6 +43,9 @@ struct PrimeControlSettings {
   bool invert_x = false;
   bool invert_y = false;
   bool vr = false; // the head turns the camera in first-person play (PrimeControlInput::head_*)
+  // The game camera's vertical field of view in degrees (PrimeHack's ViewModifier), so the
+  // picture fills a headset's view; 0 leaves the game's own.
+  float fov = 0.0f;
 };
 
 // PrimeHack-style first-person controls for Metroid Prime 1, 2 and 3 (Trilogy, NTSC-U), ported from
@@ -75,6 +78,7 @@ public:
 
   // Code patch hook (patch_hook::kMp1BeamChange).
   static void mp1_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
+  static void mp3_camera_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem); // patch_hook::kMp3CameraChange
   static void mp2_beam_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem); // patch_hook::kMp2BeamChange
   // Metroid Prime 3 hooks (patch_hook::kMp3*).
   static void mp3_control_state_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem);
@@ -90,6 +94,7 @@ private:
   void run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt, std::uint32_t r13);
   void run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput& in, float dt);
   void run_mp3_context(mpt::mem::GuestMemory& mem, const PrimeControlInput& in);
+  void apply_fov(mpt::mem::GuestMemory& mem, float fov);
   void apply_patch_groups(bool enabled);
 };
 

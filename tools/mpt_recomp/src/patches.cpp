@@ -57,6 +57,10 @@ std::vector<CodePatch> mp1_trilogy_patches() {
       // Beam change from the runtime (PrimeHack's add_beam_change_code_mp1 at 0x8018E544, which
       // replaces the 0x68 bytes up to 0x8018E5AC).
       hook(0x8018E544u, 0x809B0004u, 0x8018E5ACu, ph::kMp1BeamChange, pg::kMp1BeamChange),
+      // Wider field of view (PrimeHack ViewModifier::init_mod_mp1): the view culling test always
+      // passes (li r3, 1; blr).
+      replace(0x802C7DBCu, 0xC003000Cu, 0x38600001u, pg::kMp1Fov),
+      replace(0x802C7DC0u, 0xC0230000u, 0x4E800020u, pg::kMp1Fov),
   };
 }
 
@@ -86,6 +90,13 @@ std::vector<CodePatch> mp2_trilogy_patches() {
       replace(0x8006FDC4u, 0x4BFFFC99u, kNop, pg::kMp2VisorMenu),
       // Beam change from the runtime (add_beam_change_code_mp2 at 0x8018CC88, 0x6C bytes).
       hook(0x8018CC88u, 0x809A0004u, 0x8018CCF4u, ph::kMp2BeamChange, pg::kMp2BeamChange),
+      // Wider field of view (ViewModifier::init_mod_mp2): the camera's FOV is not reset by the
+      // game, and the view culling test always passes.
+      replace(0x800A10B8u, 0xD02301E8u, kNop, pg::kMp2Fov),
+      replace(0x800A10F8u, 0xD02301E8u, kNop, pg::kMp2Fov),
+      replace(0x800A02DCu, 0xD0A30010u, kNop, pg::kMp2Fov),
+      replace(0x802C8114u, 0xC003000Cu, 0x38600001u, pg::kMp2Fov),
+      replace(0x802C8118u, 0xC0230000u, 0x4E800020u, pg::kMp2Fov),
   };
 }
 
@@ -144,6 +155,16 @@ std::vector<CodePatch> mp3_trilogy_patches() {
       // replaced by the runtime's speed from the stick (PrimeHack loads its rotary_velocity there).
       hook(0x801F807Cu, 0x4E800421u, 0x801F8080u, ph::kMp3Rotary, pg::kMp3Rotary),
       hook(0x801FA294u, 0x4E800421u, 0x801FA298u, ph::kMp3Rotary, pg::kMp3Rotary),
+      // Wider field of view (ViewModifier::init_mod_mp3): four calls that reset the camera's FOV
+      // skipped, the view culling test always passes, and the store of a new active camera id
+      // (stw r0, 0x14(r6)) also sets that camera's FOV (PrimeHack's on_camera_change VMCALL).
+      replace(0x8007F3DCu, 0x4BFFFBA9u, kNop, pg::kMp3Fov),
+      replace(0x800DBF50u, 0x4BFC10D5u, kNop, pg::kMp3Fov),
+      replace(0x800DB584u, 0x4BFC1AA1u, kNop, pg::kMp3Fov),
+      replace(0x80179860u, 0x4BF237C5u, kNop, pg::kMp3Fov),
+      replace(0x8031490Cu, 0xC003000Cu, 0x38600001u, pg::kMp3Fov),
+      replace(0x80314910u, 0xC0230000u, 0x4E800020u, pg::kMp3Fov),
+      hook(0x802B1CE4u, 0x90060014u, 0x802B1CE8u, ph::kMp3CameraChange, pg::kMp3Fov),
   };
 }
 

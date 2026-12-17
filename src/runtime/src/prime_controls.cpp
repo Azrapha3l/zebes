@@ -192,6 +192,8 @@ struct State {
   // VR (guest thread): the body's yaw (the right stick's turning), whether the head drove the
   // camera last sample, the last turn total seen; and the published camera tag (vr_camera_tag).
   bool vr = false; // PrimeControlSettings::vr, as of this sample
+  float fov = 0.0f;           // PrimeControlSettings::fov, as of this sample (read by the MP3 hook)
+  bool fov_group_on = false;  // the game's FOV patch group is switched on
   float body_yaw = 0.0f;
   bool vr_free = false;
   bool vr_published = false; // this sample published its camera
@@ -334,7 +336,9 @@ void PrimeControls::attach(RuntimeDispatcher& disp, Game game, bool trace_mp3_co
     disp.set_patch_hook(patch_hook::kMp3LassoAnim, &PrimeControls::mp3_lasso_anim_hook);
     disp.set_patch_hook(patch_hook::kMp3TriggerGrapple, &PrimeControls::mp3_trigger_grapple_hook);
     disp.set_patch_hook(patch_hook::kMp3Rotary, &PrimeControls::mp3_rotary_hook);
+    disp.set_patch_hook(patch_hook::kMp3CameraChange, &PrimeControls::mp3_camera_change_hook);
   }
+  s.fov_group_on = false;
   const std::lock_guard<std::mutex> lock(s.mutex);
   s.settings_dirty = true;
 }
@@ -424,6 +428,8 @@ void PrimeControls::on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   float dt = s.last_tb != 0u && tb > s.last_tb ? static_cast<float>(static_cast<double>(tb - s.last_tb) / tb_hz) : 0.0f;
   dt = std::clamp(dt, 0.0f, 0.05f);
   s.last_tb = tb;
+  s.fov = s.active ? std::min(settings.fov, 170.0f) : 0.0f;
+  apply_fov(mem, s.fov);
   if (!s.active) {
     s.tag_first_person.store(false, std::memory_order_relaxed);
     if (s.trace_cockpit) {
@@ -771,6 +777,162 @@ void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput&
   prime_math::build_yaw_rotation(s.yaw, m);
   write_xf(mem, xf, m);
   mem.write_f32(player + kAngularMomentZ, 1e-7f); // keeps the game's own turning from fighting the yaw
+}
+
+namespace {
+
+// PrimeHack ViewModifier::adjust_viewmodel with its automatic arm adjustment: the arm cannon moves
+// in and the near plane closer as the field of view widens, so the arm stays in view.
+void adjust_viewmodel(mpt::mem::GuestMemory& mem, float fov, std::uint32_t arm, std::uint32_t znear,
+                      std::uint32_t znear_value) {
+  float left = 0.25f;
+  float forward = 0.30f;
+  const float up = -0.35f;
+  bool apply_znear = false;
+  if (fov > 125.0f) {
+    left = 0.22f;
+    forward = -0.02f;
+    apply_znear = true;
+  } else if (fov >= 75.0f) {
+    const float t = (fov - 75.0f) / (125.0f - 75.0f);
+    left += (0.22f - left) * t;
+    forward += (-0.02f - forward) * t;
+    apply_znear = true;
+  }
+  if (apply_znear && guest_ptr(znear)) {
+    mem.write_u32(znear, znear_value);
+  }
+  if (guest_ptr(arm)) {
+    mem.write_f32(arm, left);
+    mem.write_f32(arm + 4u, forward);
+    mem.write_f32(arm + 8u, up);
+  }
+}
+
+// MP3 (PrimeHack ViewModifier::adjust_fov_mp3): the FOV of the camera with this id, unless it is a
+// cinematic camera that keeps its own.
+void adjust_fov_mp3(mpt::mem::GuestMemory& mem, float fov, std::uint16_t camera_id) {
+  constexpr std::uint32_t kStateManager = 0x805C6C68u;
+  const std::uint32_t sm = mem.read_u32(kStateManager);
+  const std::uint32_t object_list = guest_ptr(sm) ? mem.read_u32(sm + 0x1010u) : 0u;
+  if (!guest_ptr(object_list)) {
+    return;
+  }
+  const std::uint32_t camera = mem.read_u32(object_list + ((camera_id & 0x7FFu) << 3) + 4u);
+  if (!guest_ptr(camera)) {
+    return;
+  }
+  const std::uint32_t cine = mem.read_u32(camera + 0x2E4u);
+  if (guest_ptr(cine) && (mem.read_u8(cine + 0x38u) & 0x20u) != 0u) {
+    return;
+  }
+  const std::uint32_t params = mem.read_u32(camera + 0x178u);
+  if (guest_ptr(params)) {
+    mem.write_f32(params + 0x1Cu, fov);
+    mem.write_f32(params + 0x18u, fov);
+  }
+}
+
+} // namespace
+
+// The game camera's field of view each input sample (PrimeHack ViewModifier::run_mod_mp1/2/3, at
+// the Trilogy NTSC-U addresses from AddressDBInit.cpp; GPL-2.0-or-later). 0 switches it off.
+void PrimeControls::apply_fov(mpt::mem::GuestMemory& mem, float fov) {
+  State& s = st();
+  const unsigned group = s.game == Game::Mp1 ? pg::kMp1Fov : s.game == Game::Mp2 ? pg::kMp2Fov : pg::kMp3Fov;
+  const auto set_group = [&](bool on) {
+    if (on != s.fov_group_on) {
+      s.fov_group_on = on;
+      s.disp->set_patch_group(group, on);
+      MPT_LOG_INFO(mpt::diag::LogCategory::Input, "Field of view {}", on ? std::to_string(static_cast<int>(fov + 0.5f)) + " degrees" : std::string("game default"));
+    }
+  };
+  if (fov <= 0.0f) {
+    set_group(false);
+    return;
+  }
+  if (s.game == Game::Mp1) {
+    constexpr std::uint32_t kStaticFovFp = 0x805C0E38u, kStaticFovTp = 0x805C0E3Cu, kGunPos = 0x804DDAE4u;
+    set_group(true);
+    const std::uint32_t objects = mem.read_u32(kMp1.state_manager + kMp1.object_list_ptr);
+    const std::uint32_t cam_mgr = mem.read_u32(kMp1.state_manager + kMp1.camera_mgr_ptr);
+    if (!guest_ptr(objects) || !guest_ptr(cam_mgr)) {
+      return;
+    }
+    const std::uint16_t id = mem.read_u16(cam_mgr);
+    if (id == 0xFFFFu) {
+      return;
+    }
+    const std::uint32_t camera = mem.read_u32(objects + ((id & 0x3FFu) << 3) + 4u);
+    if (!guest_ptr(camera)) {
+      return;
+    }
+    mem.write_f32(camera + 0x164u, fov);
+    mem.write_f32(kStaticFovFp, fov);
+    mem.write_f32(kStaticFovTp, fov);
+    adjust_viewmodel(mem, fov, kGunPos, camera + 0x168u, 0x3D200000u);
+  } else if (s.game == Game::Mp2) {
+    constexpr std::uint32_t kMenuWorldId = 0x69802220u, kWorldIdPtr = 0x805081CCu, kTweakGun = 0x805CB274u;
+    const std::uint32_t world = mem.read_u32(kWorldIdPtr);
+    if (guest_ptr(world) && mem.read_u32(world) == kMenuWorldId) {
+      set_group(false); // the title menu world keeps its own views
+      return;
+    }
+    set_group(true);
+    const std::uint32_t objects = mem.read_u32(kMp2.state_manager + kMp2.object_list_ptr);
+    const std::uint32_t cam_ptr = mem.read_u32(kMp2.state_manager + kMp2.camera_mgr_ptr);
+    if (!guest_ptr(objects) || !guest_ptr(cam_ptr) || mem.read_u32(kMp2.state_manager + kMp2.load_state) != 1u) {
+      return;
+    }
+    const std::uint16_t id = mem.read_u16(cam_ptr + kMp2.camera_mgr_add);
+    if (id == 0xFFFFu) {
+      return;
+    }
+    const std::uint32_t camera = mem.read_u32(objects + ((id & 0x3FFu) << 3) + 4u);
+    if (!guest_ptr(camera)) {
+      return;
+    }
+    mem.write_f32(camera + 0x1E8u, fov);
+    const std::uint32_t tweak = mem.read_u32(kTweakGun);
+    const std::uint32_t gun = guest_ptr(tweak) ? mem.read_u32(tweak) : 0u;
+    adjust_viewmodel(mem, fov, guest_ptr(gun) ? gun + 0x4Cu : 0u, camera + 0x1C4u, 0x3D200000u);
+  } else if (s.game == Game::Mp3) {
+    constexpr std::uint32_t kStateManager = 0x805C6C68u, kTweakGun = 0x8066F87Cu;
+    set_group(true);
+    // camera_manager: [[state_manager + 0x10] + 0xC] + 0x16 (a u16 camera id).
+    const std::uint32_t a = mem.read_u32(kStateManager + 0x10u);
+    const std::uint32_t b = guest_ptr(a) ? mem.read_u32(a + 0xCu) : 0u;
+    if (!guest_ptr(b)) {
+      return;
+    }
+    const std::uint32_t cam_mgr = b + 0x16u;
+    const std::uint16_t id = mem.read_u16(cam_mgr);
+    if (id == 0xFFFFu) {
+      return;
+    }
+    adjust_fov_mp3(mem, fov, id);
+    if ((id & 0x7FFu) != 4u) {
+      adjust_fov_mp3(mem, fov, 4u); // the third-person camera, kept in step
+    }
+    // perspective_info: [[camera_manager + 0x2] + 0x14].
+    const std::uint32_t c = mem.read_u32(cam_mgr + 0x2u);
+    const std::uint32_t persp = guest_ptr(c) ? mem.read_u32(c + 0x14u) : 0u;
+    if (!guest_ptr(persp)) {
+      return;
+    }
+    const std::uint32_t tweak = mem.read_u32(kTweakGun);
+    const std::uint32_t gun = guest_ptr(tweak) ? mem.read_u32(tweak) : 0u;
+    adjust_viewmodel(mem, fov, guest_ptr(gun) ? gun + 0xE0u : 0u, persp + 0x8Cu, 0x3DCCCCCDu);
+  }
+}
+
+void PrimeControls::mp3_camera_change_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
+  // The original instruction (stw r0, 0x14(r6)), then the new camera's FOV.
+  mem.write_u32(ctx.gpr[6] + 0x14u, ctx.gpr[0]);
+  const float fov = st().fov;
+  if (fov > 0.0f) {
+    adjust_fov_mp3(mem, fov, static_cast<std::uint16_t>(ctx.gpr[0]));
+  }
 }
 
 void PrimeControls::mp3_control_state_hook(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
