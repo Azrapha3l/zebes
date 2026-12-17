@@ -86,7 +86,7 @@ powershell -ExecutionPolicy Bypass -File setup\deploy.ps1 -Bump Revision   # 0.1
 build: `Major` resets minor and revision to 0, `Minor` resets revision. It cannot be combined with `-NoBuild`,
 since the tools carry the version. Commit the `CMakeLists.txt` change with the release.
 
-Writes `build\Zebes-x64-v<version>-Windows.zip` (the version from `CMakeLists.txt`), the zip players and
+Writes `dist\Zebes-x64-v<version>-Windows.zip` (`dist\` is ignored by git) (the version from `CMakeLists.txt`), the zip players and
 RecompLauncher install: `Zebes-Launcher.exe`, `zebes-build`, `zebes-recomp`, `zebes-shaderprep`,
 `recomplauncher.json`, `tools\link-kit`, every runtime DLL the tools load (walked from the MSYS2 DLLs;
 `vulkan-1.dll` is left to the graphics driver) and `tools\toolchain\ucrt64`: the MSYS2 UCRT64 `clang++` and GNU

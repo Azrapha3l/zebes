@@ -10,7 +10,7 @@ param(
     [switch]$NoBuild
 )
 
-# Builds the tools and writes the release zip players get (build\Zebes-x64-v<version>-Windows.zip):
+# Builds the tools and writes the release zip players get (dist\Zebes-x64-v<version>-Windows.zip):
 # Zebes-Launcher.exe, zebes-build, zebes-recomp, zebes-shaderprep, the link kit, the runtime DLLs,
 # recomplauncher.json and the compiler the build runs on the player's PC (tools\toolchain), so
 # players need nothing installed but a Vulkan 1.3 driver. Never includes game files.
