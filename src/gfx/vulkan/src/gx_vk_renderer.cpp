@@ -461,10 +461,10 @@ bool GxVulkanRenderer::init(VkContext& vk, std::string* error_out) {
 
   // Descriptor pools: a static one (EFB blit source), one per frame slot (TEV + texture sets).
   {
-    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2};
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3};
     VkDescriptorPoolCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    ci.maxSets = 2;
+    ci.maxSets = 3; // EFB colour, EFB depth, VR desktop mirror
     ci.poolSizeCount = 1;
     ci.pPoolSizes = &size;
     if (vkCreateDescriptorPool(m_device, &ci, nullptr, &m_static_pool) != VK_SUCCESS) {
@@ -869,6 +869,11 @@ void GxVulkanRenderer::shutdown(VkContext& vk) {
       destroy_image(img);
     }
   }
+  if (m_mirror.image != VK_NULL_HANDLE) {
+    destroy_image(m_mirror);
+  }
+  m_mirror_set = VK_NULL_HANDLE; // freed with the static pool
+  m_mirror_ready = false;
   destroy_buffer(m_preview_readback);
   m_last_frame.reset();
   m_stereo = {};
@@ -2158,6 +2163,7 @@ void GxVulkanRenderer::draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& 
     }
     if (m_stereo.eyes != 0u) {
       blit_to_eye(cmd, eye);
+      blit_to_mirror(cmd, eye);
     }
   }
   m_efb_ready = true;
@@ -2270,10 +2276,16 @@ void GxVulkanRenderer::render(VkCommandBuffer cmd, VkExtent2D extent) {
   if (!m_efb_ready || m_present_pipeline == VK_NULL_HANDLE || extent.width == 0u || extent.height == 0u) {
     return;
   }
-  // Centre the frame at the display aspect ratio, with black bars (pillarbox/letterbox).
+  // Centre the frame at the display aspect ratio, with black bars (pillarbox/letterbox). In VR the
+  // window shows both eyes side by side: twice as wide.
+  const bool mirror = m_stereo.eyes == 2u && m_mirror_ready && m_mirror_set != VK_NULL_HANDLE;
   float x = 0.0f, y = 0.0f;
   float w = static_cast<float>(extent.width), h = static_cast<float>(extent.height);
-  if (const float aspect = m_display_aspect.load(std::memory_order_relaxed); aspect > 0.0f) {
+  float aspect = m_display_aspect.load(std::memory_order_relaxed);
+  if (mirror) {
+    aspect = (aspect > 0.0f ? aspect : 4.0f / 3.0f) * 2.0f;
+  }
+  if (aspect > 0.0f) {
     if (w / h > aspect) {
       x = std::floor((w - h * aspect) * 0.5f);
       w = std::round(h * aspect);
@@ -2296,6 +2308,91 @@ void GxVulkanRenderer::render(VkCommandBuffer cmd, VkExtent2D extent) {
   VkRect2D sc{{0, 0}, extent};
   vkCmdSetScissor(cmd, 0, 1, &sc);
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_present_pipeline);
+  BlitPush push{};
+  if (mirror) {
+    // VR: both eyes side by side, as each was drawn.
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1, &m_mirror_set, 0, nullptr);
+    push.rect[2] = 1.0f;
+    push.rect[3] = 1.0f;
+  } else {
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1, &m_efb_set, 0, nullptr);
+    std::copy(m_present_rect.begin(), m_present_rect.end(), push.rect);
+  }
+  push.mode = 0;
+  vkCmdPushConstants(cmd, m_blit_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
+                     &push);
+  vkCmdDraw(cmd, 3, 1, 0, 0);
+}
+
+void GxVulkanRenderer::blit_to_mirror(VkCommandBuffer cmd, std::uint32_t eye) {
+  constexpr VkFormat kMirrorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+  constexpr std::uint32_t kEyeW = 1280u, kEyeH = 960u;
+  if (m_mirror.image == VK_NULL_HANDLE) {
+    if (!create_image(kMirrorFormat, kEyeW * 2u, kEyeH, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                      VK_IMAGE_ASPECT_COLOR_BIT, m_mirror)) {
+      return;
+    }
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = m_static_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &m_blit_set_layout;
+    if (m_mirror_set == VK_NULL_HANDLE && vkAllocateDescriptorSets(m_device, &ai, &m_mirror_set) != VK_SUCCESS) {
+      m_mirror_set = VK_NULL_HANDLE;
+      return;
+    }
+    VkDescriptorImageInfo ii{m_linear_clamp, m_mirror.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = m_mirror_set;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
+    m_mirror_ready = false;
+  }
+  VkPipeline pipe = VK_NULL_HANDLE;
+  for (const auto& [fmt, p] : m_eye_pipelines) {
+    if (fmt == kMirrorFormat) {
+      pipe = p;
+    }
+  }
+  if (pipe == VK_NULL_HANDLE) {
+    pipe = create_blit_pipeline(kMirrorFormat);
+    if (pipe == VK_NULL_HANDLE) {
+      return;
+    }
+    m_eye_pipelines.emplace_back(kMirrorFormat, pipe);
+  }
+  if (eye == 0u) {
+    image_barrier(cmd, m_mirror.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                  m_mirror_ready ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+  }
+  VkRenderingAttachmentInfo att{};
+  att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+  att.imageView = m_mirror.view;
+  att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+  att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+  if (!m_mirror_ready && eye == 0u) {
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+  }
+  VkRenderingInfo ri{};
+  ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+  ri.renderArea = {{static_cast<std::int32_t>(eye * kEyeW), 0}, {kEyeW, kEyeH}};
+  ri.layerCount = 1;
+  ri.colorAttachmentCount = 1;
+  ri.pColorAttachments = &att;
+  vkCmdBeginRendering(cmd, &ri);
+  VkViewport vp{static_cast<float>(eye * kEyeW), 0.0f, static_cast<float>(kEyeW), static_cast<float>(kEyeH), 0.0f, 1.0f};
+  vkCmdSetViewport(cmd, 0, 1, &vp);
+  VkRect2D sc{{static_cast<std::int32_t>(eye * kEyeW), 0}, {kEyeW, kEyeH}};
+  vkCmdSetScissor(cmd, 0, 1, &sc);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
   vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_blit_layout, 0, 1, &m_efb_set, 0, nullptr);
   BlitPush push{};
   std::copy(m_present_rect.begin(), m_present_rect.end(), push.rect);
@@ -2303,6 +2400,14 @@ void GxVulkanRenderer::render(VkCommandBuffer cmd, VkExtent2D extent) {
   vkCmdPushConstants(cmd, m_blit_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                      &push);
   vkCmdDraw(cmd, 3, 1, 0, 0);
+  vkCmdEndRendering(cmd);
+  if (eye + 1u == m_stereo.eyes) {
+    image_barrier(cmd, m_mirror.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    m_mirror_ready = true;
+  }
 }
 
 void GxVulkanRenderer::set_stereo(std::uint32_t eyes, const std::array<EyeTarget, 2>& targets, EyeViewsFn eye_views) {
@@ -2312,14 +2417,43 @@ void GxVulkanRenderer::set_stereo(std::uint32_t eyes, const std::array<EyeTarget
 }
 
 std::array<float, 4> GxVulkanRenderer::frame_fov_tangents(const Frame& frame) const {
-  // The view of the presented rectangle: from the projection of the first perspective draw (the
-  // game camera's), the view-space x and y at depth 1 of the rectangle's edges. The projection
-  // maps to the whole 640x528 EFB (Vulkan NDC, y down); view space looks down -z with y up.
+  // The view of the presented rectangle: from the game camera's projection, the view-space x and
+  // y at depth 1 of the rectangle's edges. The projection maps to the whole 640x528 EFB (Vulkan
+  // NDC, y down); view space looks down -z with y up. The game camera is the perspective
+  // projection most draws use: the first one can be an off-centre one for a small viewport (a HUD
+  // model, a render to texture), which put the picture far up and right in the headset.
+  struct Candidate {
+    const float* m;
+    std::size_t draws;
+  };
+  std::vector<Candidate> seen;
   for (const Draw& d : frame.draws) {
     const float* m = d.mvp.data();
     if (!is_perspective(m) || std::abs(m[0]) < 1e-6f || std::abs(m[5]) < 1e-6f) {
       continue;
     }
+    bool found = false;
+    for (Candidate& c : seen) {
+      bool same = true;
+      for (int k : {0, 5, 8, 9, 11, 12, 13, 15}) {
+        if (std::abs(c.m[k] - m[k]) > 1e-4f * std::max(1.0f, std::abs(m[k]))) {
+          same = false;
+          break;
+        }
+      }
+      if (same) {
+        ++c.draws;
+        found = true;
+        break;
+      }
+    }
+    if (!found && seen.size() < 64u) {
+      seen.push_back({m, 1u});
+    }
+  }
+  std::stable_sort(seen.begin(), seen.end(), [](const Candidate& a, const Candidate& b) { return a.draws > b.draws; });
+  for (const Candidate& c : seen) {
+    const float* m = c.m;
     const float w = m[15] - m[11];
     if (w <= 0.0f) {
       continue;
@@ -2334,7 +2468,7 @@ std::array<float, 4> GxVulkanRenderer::frame_fov_tangents(const Frame& frame) co
     const float r = view_x(ndc_r);
     const float t = view_y(ndc_t);
     const float b = view_y(ndc_b);
-    if (l < r && b < t) {
+    if (l < 0.0f && r > 0.0f && b < 0.0f && t > 0.0f) { // the camera looks into the picture
       return {l, r, t, b};
     }
   }

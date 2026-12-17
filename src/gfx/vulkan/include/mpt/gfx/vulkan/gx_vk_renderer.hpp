@@ -364,6 +364,10 @@ private:
   std::array<float, 4> m_drawn_fov{-1.0f, 1.0f, 1.0f, -1.0f};
   std::vector<std::pair<VkFormat, VkPipeline>> m_eye_pipelines;
   std::array<GpuImage, 2> m_preview_images{};
+  // VR desktop mirror: both eyes side by side (left | right), shown in the window while stereo is on.
+  GpuImage m_mirror{};
+  VkDescriptorSet m_mirror_set = VK_NULL_HANDLE;
+  bool m_mirror_ready = false; // drawn at least once (SHADER_READ_ONLY between frames)
   GpuBuffer m_preview_readback;
   bool m_stereo_capture_requested = false;
   bool m_stereo_capture_ready = false;
@@ -403,6 +407,7 @@ private:
   void draw_frame(VkCommandBuffer cmd, Slot& slot, const Frame& frame, float blend, bool first_use);
   // VR: the presented rectangle of the EFB into stereo target `eye`.
   void blit_to_eye(VkCommandBuffer cmd, std::uint32_t eye);
+  void blit_to_mirror(VkCommandBuffer cmd, std::uint32_t eye);
   // VR: tangents of the frame's view (see drawn_fov) from its first perspective draw.
   std::array<float, 4> frame_fov_tangents(const Frame& frame) const;
   std::atomic<bool> m_smooth{false};
