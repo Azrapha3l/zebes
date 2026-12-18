@@ -60,6 +60,9 @@ StickVec2 apply_radial_deadzone(float raw_x, float raw_y, float deadzone) noexce
 ControllerFamily resolve_prompt_family(mpt::config::ButtonPromptStyle style,
                                        ControllerFamily detected) noexcept;
 const char* family_display_name(ControllerFamily family) noexcept;
+// Folds one controller's state into `into`, so every connected controller drives player one:
+// buttons are or-ed, each stick takes the one pushed furthest, each trigger the one pulled furthest.
+void merge_gamepad_snapshot(GamepadSnapshot& into, const GamepadSnapshot& pad) noexcept;
 
 class InputManager {
 public:
@@ -75,12 +78,13 @@ public:
   // Processes SDL gamepad hotplug & tracks last input modality.
   void handle_event(const SDL_Event& ev);
 
-  // Polls active gamepad state applying deadzones from `cfg`.
+  // Polls every connected gamepad, applying deadzones from `cfg`, merged into one snapshot.
   void poll(const mpt::config::AppConfig& cfg);
 
   bool trigger_rumble(float low_freq, float high_freq, std::uint32_t duration_ms,
                       const mpt::config::AppConfig& cfg);
 
+  // The active controller is the one used last (its button prompts and rumble); input comes from all.
   bool has_active_controller() const noexcept { return m_active_gamepad != nullptr; }
   const ControllerInfo& active_controller() const noexcept { return m_active_info; }
   std::vector<ControllerInfo> connected_controllers() const;
@@ -97,6 +101,7 @@ private:
   void open_device(std::uint32_t instance_id);
   void close_device(std::uint32_t instance_id);
   void select_primary();
+  void make_active(std::uint32_t instance_id);
 
   std::vector<OpenPad> m_pads;
   SDL_Gamepad* m_active_gamepad = nullptr;

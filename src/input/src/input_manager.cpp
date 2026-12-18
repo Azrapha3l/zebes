@@ -74,6 +74,37 @@ const char* family_display_name(ControllerFamily family) noexcept {
   }
 }
 
+void merge_gamepad_snapshot(GamepadSnapshot& into, const GamepadSnapshot& pad) noexcept {
+  if (!pad.connected) {
+    return;
+  }
+  into.connected = true;
+  const auto mag2 = [](const StickVec2& v) { return v.x * v.x + v.y * v.y; };
+  if (mag2(pad.left_stick) > mag2(into.left_stick)) {
+    into.left_stick = pad.left_stick;
+  }
+  if (mag2(pad.right_stick) > mag2(into.right_stick)) {
+    into.right_stick = pad.right_stick;
+  }
+  into.left_trigger = std::max(into.left_trigger, pad.left_trigger);
+  into.right_trigger = std::max(into.right_trigger, pad.right_trigger);
+  into.a_south |= pad.a_south;
+  into.b_east |= pad.b_east;
+  into.x_west |= pad.x_west;
+  into.y_north |= pad.y_north;
+  into.lb |= pad.lb;
+  into.rb |= pad.rb;
+  into.back |= pad.back;
+  into.start |= pad.start;
+  into.guide |= pad.guide;
+  into.dpad_up |= pad.dpad_up;
+  into.dpad_down |= pad.dpad_down;
+  into.dpad_left |= pad.dpad_left;
+  into.dpad_right |= pad.dpad_right;
+  into.left_stick_click |= pad.left_stick_click;
+  into.right_stick_click |= pad.right_stick_click;
+}
+
 InputManager::~InputManager() {
   shutdown();
 }
@@ -157,8 +188,30 @@ void InputManager::select_primary() {
     m_snapshot = GamepadSnapshot{};
     return;
   }
+  // Keep the controller used last while it stays connected; otherwise the first one.
+  for (const auto& p : m_pads) {
+    if (p.handle == m_active_gamepad) {
+      m_active_info = p.info;
+      return;
+    }
+  }
   m_active_gamepad = m_pads.front().handle;
   m_active_info = m_pads.front().info;
+}
+
+void InputManager::make_active(std::uint32_t instance_id) {
+  if (m_active_info.instance_id == instance_id && m_active_gamepad != nullptr) {
+    return;
+  }
+  for (const auto& p : m_pads) {
+    if (p.instance_id == instance_id) {
+      m_active_gamepad = p.handle;
+      m_active_info = p.info;
+      MPT_LOG_INFO(mpt::diag::LogCategory::Input, "Active controller: {} [{}]", p.info.name,
+                   family_display_name(p.info.family));
+      return;
+    }
+  }
 }
 
 void InputManager::handle_event(const SDL_Event& ev) {
@@ -171,8 +224,15 @@ void InputManager::handle_event(const SDL_Event& ev) {
     close_device(static_cast<std::uint32_t>(ev.gdevice.which));
     break;
   case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    m_last_was_gamepad = true;
+    make_active(static_cast<std::uint32_t>(ev.gbutton.which));
+    break;
   case SDL_EVENT_GAMEPAD_AXIS_MOTION:
     m_last_was_gamepad = true;
+    // A clear push, not stick drift or a resting trigger, makes this controller the active one.
+    if (std::abs(static_cast<int>(ev.gaxis.value)) > 16000) {
+      make_active(static_cast<std::uint32_t>(ev.gaxis.which));
+    }
     break;
   case SDL_EVENT_KEY_DOWN:
   case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -183,43 +243,54 @@ void InputManager::handle_event(const SDL_Event& ev) {
   }
 }
 
+namespace {
+
+GamepadSnapshot read_pad(SDL_Gamepad* pad, const mpt::config::AppConfig& cfg) {
+  GamepadSnapshot out{};
+  out.connected = true;
+
+  const float lx = norm_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX));
+  const float ly = norm_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
+  const float rx = norm_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX));
+  const float ry = norm_axis(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
+
+  out.left_stick = apply_radial_deadzone(lx, ly, cfg.left_stick_deadzone);
+  out.right_stick = apply_radial_deadzone(rx, ry, cfg.right_stick_deadzone);
+
+  out.left_trigger = std::clamp(
+      static_cast<float>(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) / 32767.0f,
+      0.0f, 1.0f);
+  out.right_trigger = std::clamp(
+      static_cast<float>(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) / 32767.0f,
+      0.0f, 1.0f);
+
+  out.a_south = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_SOUTH);
+  out.b_east = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST);
+  out.x_west = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_WEST);
+  out.y_north = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_NORTH);
+  out.lb = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+  out.rb = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+  out.back = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
+  out.start = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
+  out.guide = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
+  out.dpad_up = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP);
+  out.dpad_down = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+  out.dpad_left = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
+  out.dpad_right = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+  out.left_stick_click = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
+  out.right_stick_click = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
+  return out;
+}
+
+} // namespace
+
 void InputManager::poll(const mpt::config::AppConfig& cfg) {
   m_snapshot = GamepadSnapshot{};
-  if (!m_active_gamepad) {
-    return;
+  for (const auto& p : m_pads) {
+    if (p.handle != nullptr) {
+      merge_gamepad_snapshot(m_snapshot, read_pad(p.handle, cfg));
+    }
   }
-  m_snapshot.connected = true;
-
-  const float lx = norm_axis(SDL_GetGamepadAxis(m_active_gamepad, SDL_GAMEPAD_AXIS_LEFTX));
-  const float ly = norm_axis(SDL_GetGamepadAxis(m_active_gamepad, SDL_GAMEPAD_AXIS_LEFTY));
-  const float rx = norm_axis(SDL_GetGamepadAxis(m_active_gamepad, SDL_GAMEPAD_AXIS_RIGHTX));
-  const float ry = norm_axis(SDL_GetGamepadAxis(m_active_gamepad, SDL_GAMEPAD_AXIS_RIGHTY));
-
-  m_snapshot.left_stick = apply_radial_deadzone(lx, ly, cfg.left_stick_deadzone);
-  m_snapshot.right_stick = apply_radial_deadzone(rx, ry, cfg.right_stick_deadzone);
-
-  m_snapshot.left_trigger = std::clamp(
-      static_cast<float>(SDL_GetGamepadAxis(m_active_gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) / 32767.0f,
-      0.0f, 1.0f);
-  m_snapshot.right_trigger = std::clamp(
-      static_cast<float>(SDL_GetGamepadAxis(m_active_gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) / 32767.0f,
-      0.0f, 1.0f);
-
-  m_snapshot.a_south = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_SOUTH);
-  m_snapshot.b_east = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_EAST);
-  m_snapshot.x_west = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_WEST);
-  m_snapshot.y_north = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_NORTH);
-  m_snapshot.lb = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
-  m_snapshot.rb = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
-  m_snapshot.back = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_BACK);
-  m_snapshot.start = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_START);
-  m_snapshot.guide = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_GUIDE);
-  m_snapshot.dpad_up = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_DPAD_UP);
-  m_snapshot.dpad_down = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
-  m_snapshot.dpad_left = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
-  m_snapshot.dpad_right = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
-  m_snapshot.left_stick_click = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_LEFT_STICK);
-  m_snapshot.right_stick_click = SDL_GetGamepadButton(m_active_gamepad, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
 }
 
 bool InputManager::trigger_rumble(float low_freq,
