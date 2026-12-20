@@ -56,7 +56,11 @@ set(_external_libs
   "${MPT_PNG_STATIC}"
   "${MPT_ZLIB_STATIC}"
 )
+set(_extra_objects "")
+set(_extra_deps "")
 if(WIN32)
+  set(_extra_objects "$<TARGET_OBJECTS:mpt_icon>") # the Zebes icon resource for Zebes.exe
+  set(_extra_deps mpt_icon)
   set(_sys_flags "-ldbghelp;-lwinmm;-lole32;-luuid;-lshell32;-Wl,--export-all-symbols")
 else()
   set(_sys_flags "-lpthread;-ldl;-lm;-Wl,--export-dynamic")
@@ -71,8 +75,10 @@ add_custom_target(mpt_link_kit ALL
     "-DNORMAL_ARCHIVE_LIBS=${_normal_archives}"
     "-DEXTERNAL_LINKER_LIBS=${_external_libs}"
     "-DSYSTEM_LINK_FLAGS=${_sys_flags}"
+    "-DEXTRA_OBJECTS=${_extra_objects}"
     -P "${CMAKE_SOURCE_DIR}/cmake/StageLinkKit.cmake"
   DEPENDS
+    ${_extra_deps}
     mpt_app_runtime
     mpt_ui
     mpt_achievements

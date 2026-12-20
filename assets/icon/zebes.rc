@@ -1,0 +1,2 @@
+// The Zebes icon. Resource 1 is the first icon, which Windows Explorer and SDL use for the exe.
+1 ICON "zebes.ico"

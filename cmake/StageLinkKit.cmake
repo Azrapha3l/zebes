@@ -20,6 +20,14 @@ file(COPY "${SOURCE_DIR}/src/memory/include/mpt" DESTINATION "${LINK_KIT_DIR}/ga
 file(COPY "${SOURCE_DIR}/src/runtime/include/mpt" DESTINATION "${LINK_KIT_DIR}/gamelib-src/include")
 
 set(_link_lines "")
+# Objects linked as they are (on Windows, the Zebes icon resource).
+foreach(obj_path IN LISTS EXTRA_OBJECTS)
+  if(EXISTS "${obj_path}")
+    file(COPY "${obj_path}" DESTINATION "${LINK_KIT_DIR}/lib")
+    get_filename_component(_fname "${obj_path}" NAME)
+    list(APPEND _link_lines "lib/${_fname}")
+  endif()
+endforeach()
 foreach(lib_path IN LISTS WHOLE_ARCHIVE_LIBS)
   get_filename_component(_fname "${lib_path}" NAME)
   list(APPEND _link_lines "-Wl,--whole-archive")

@@ -6,6 +6,14 @@ project(Zebes
   LANGUAGES C CXX
 )
 
+if(WIN32)
+  # The Zebes icon as a Windows resource object: the launcher links it, and the link kit carries
+  # it so zebes-build links it into Zebes.exe.
+  enable_language(RC)
+  add_library(mpt_icon OBJECT "${CMAKE_SOURCE_DIR}/assets/icon/zebes.rc")
+  target_include_directories(mpt_icon PRIVATE "${CMAKE_SOURCE_DIR}/assets/icon")
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
