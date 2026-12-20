@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(Zebes
-  VERSION 0.2.0
+  VERSION 0.2.1
   DESCRIPTION "Zebes: native PC recompilation of Metroid Prime Trilogy"
   LANGUAGES C CXX
 )
