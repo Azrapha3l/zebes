@@ -116,6 +116,8 @@ private:
                                    const std::vector<std::uint8_t>*& out_ptr,
                                    std::string* error_out);
 
+  bool read_table(std::uint64_t offset, std::uint32_t stored_size, std::size_t plain_size,
+                  std::vector<std::uint8_t>& out, const char* what, std::string* error_out);
   bool decompress_group_payload(const RvzGroupEntry& grp,
                                 std::uint32_t fallback_output_size,
                                 std::vector<std::uint8_t>& out_data,

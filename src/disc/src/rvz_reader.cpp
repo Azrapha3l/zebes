@@ -212,21 +212,16 @@ bool RvzReader::open(const std::filesystem::path& path, std::string* error_out) 
   }
 
   if (num_raw > 0) {
-    if (raw_size < static_cast<std::uint64_t>(num_raw) * kRawDataEntrySize ||
-        raw_off + raw_size > actual_size) {
+    if (raw_size == 0 || raw_off + raw_size > actual_size) {
       if (error_out) {
         *error_out = "Invalid raw data table dimensions.";
       }
       close();
       return false;
     }
-    std::vector<std::uint8_t> raw_bytes(raw_size);
-    m_stream.seekg(static_cast<std::streamoff>(raw_off));
-    m_stream.read(reinterpret_cast<char*>(raw_bytes.data()), static_cast<std::streamsize>(raw_bytes.size()));
-    if (!m_stream) {
-      if (error_out) {
-        *error_out = "Failed to read raw data table.";
-      }
+    std::vector<std::uint8_t> raw_bytes;
+    if (!read_table(raw_off, raw_size, static_cast<std::size_t>(num_raw) * kRawDataEntrySize, raw_bytes,
+                    "raw data table", error_out)) {
       close();
       return false;
     }
@@ -244,21 +239,16 @@ bool RvzReader::open(const std::filesystem::path& path, std::string* error_out) 
 
   const std::size_t group_entry_size = m_meta.is_rvz ? 12u : 8u;
   if (num_grp > 0) {
-    if (grp_size < static_cast<std::uint64_t>(num_grp) * group_entry_size ||
-        grp_off + grp_size > actual_size) {
+    if (grp_size == 0 || grp_off + grp_size > actual_size) {
       if (error_out) {
         *error_out = "Invalid group table dimensions.";
       }
       close();
       return false;
     }
-    std::vector<std::uint8_t> grp_bytes(grp_size);
-    m_stream.seekg(static_cast<std::streamoff>(grp_off));
-    m_stream.read(reinterpret_cast<char*>(grp_bytes.data()), static_cast<std::streamsize>(grp_bytes.size()));
-    if (!m_stream) {
-      if (error_out) {
-        *error_out = "Failed to read group table.";
-      }
+    std::vector<std::uint8_t> grp_bytes;
+    if (!read_table(grp_off, grp_size, static_cast<std::size_t>(num_grp) * group_entry_size, grp_bytes,
+                    "group table", error_out)) {
       close();
       return false;
     }
@@ -281,6 +271,47 @@ bool RvzReader::open(const std::filesystem::path& path, std::string* error_out) 
   }
   m_meta.group_count = num_grp;
   m_open = true;
+  return true;
+}
+
+// WIA/RVZ store the raw data and group tables compressed with the file's method (Dolphin's
+// WIAFileReader::ReadCompressedData); a file without compression stores them as they are.
+bool RvzReader::read_table(std::uint64_t offset, std::uint32_t stored_size, std::size_t plain_size,
+                           std::vector<std::uint8_t>& out, const char* what, std::string* error_out) {
+  std::vector<std::uint8_t> stored(stored_size);
+  m_stream.seekg(static_cast<std::streamoff>(offset));
+  m_stream.read(reinterpret_cast<char*>(stored.data()), static_cast<std::streamsize>(stored.size()));
+  if (!m_stream) {
+    if (error_out) {
+      *error_out = std::string("Failed to read ") + what + ".";
+    }
+    return false;
+  }
+  if (m_meta.compression == RvzCompression::None) {
+    out = std::move(stored);
+  } else if (m_meta.compression == RvzCompression::Zstd) {
+    out.resize(plain_size);
+    const std::size_t res = ZSTD_decompress(out.data(), out.size(), stored.data(), stored.size());
+    if (ZSTD_isError(res)) {
+      if (error_out) {
+        *error_out = std::string("Zstd decompression of the ") + what + " failed: " + ZSTD_getErrorName(res);
+      }
+      return false;
+    }
+    out.resize(res);
+  } else {
+    if (error_out) {
+      *error_out = std::string("Unsupported RVZ/WIA compression method: ") + compression_name(m_meta.compression) +
+                   ". Convert the image to ISO, or to RVZ with Zstandard, in Dolphin.";
+    }
+    return false;
+  }
+  if (out.size() < plain_size) {
+    if (error_out) {
+      *error_out = std::string("Invalid ") + what + " dimensions.";
+    }
+    return false;
+  }
   return true;
 }
 
