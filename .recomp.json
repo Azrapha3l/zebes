@@ -1,0 +1,13 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Metroid Prime Trilogy",
+  "system": "Wii",
+  "type": "recomp",
+  "status": "playable",
+  "targets": ["Windows"],
+  "approach": "Static recompilation of the Wii DOL and game modules to native code, with a Vulkan renderer",
+  "original": {"region": "USA", "revision": "0", "serial": "R3ME01"},
+  "launchers": [{"path": "recomplauncher.json"}],
+  "maintainers": [{"name": "Azrapha3l", "link": "https://github.com/Azrapha3l"}],
+  "notes": "All three games reach gameplay. Accepts ISO, WBFS, CISO and RVZ dumps of your own disc; no game files are included."
+}
