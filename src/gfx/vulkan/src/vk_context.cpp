@@ -346,14 +346,30 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid,
 
   m_gpus.clear();
   for (VkPhysicalDevice pd : devices) {
+    VkPhysicalDeviceDriverProperties driver_props{};
+    driver_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
     VkPhysicalDeviceIDProperties id_props{};
     id_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    id_props.pNext = &driver_props;
     VkPhysicalDeviceProperties2 props2{};
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &id_props;
     vkGetPhysicalDeviceProperties2(pd, &props2);
 
+    const auto& p = props2.properties;
+    const char* type_name = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? "discrete"
+                            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? "integrated"
+                            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU            ? "cpu"
+                            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? "virtual"
+                                                                                     : "other";
+    // The startup log names every GPU, so a performance report shows which one rendered.
+    MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan,
+                 "GPU found: {} ({}, vendor {:04X} device {:04X}, Vulkan {}.{}.{}, driver {} {})", p.deviceName,
+                 type_name, p.vendorID, p.deviceID, VK_API_VERSION_MAJOR(p.apiVersion),
+                 VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), driver_props.driverName,
+                 driver_props.driverInfo);
     if (props2.properties.apiVersion < VK_API_VERSION_1_3) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "GPU skipped: {} has no Vulkan 1.3", p.deviceName);
       continue;
     }
 
@@ -377,6 +393,8 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid,
       }
     }
     if (chosen_q == UINT32_MAX) {
+      MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "GPU skipped: {} has no graphics queue that can present here",
+                   p.deviceName);
       continue;
     }
 
@@ -400,7 +418,9 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid,
   }
 
   m_active_gpu_index = -1;
+  const char* reason = "first usable";
   if (m_hooks.physical_device) {
+    reason = "the VR runtime's GPU";
     // VR: the GPU the headset's runtime renders on.
     const VkPhysicalDevice want = m_hooks.physical_device(m_instance);
     for (int i = 0; i < static_cast<int>(m_gpus.size()); ++i) {
@@ -420,6 +440,7 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid,
     for (int i = 0; i < static_cast<int>(m_gpus.size()); ++i) {
       if (m_gpus[static_cast<std::size_t>(i)].uuid_hex == preferred_uuid) {
         m_active_gpu_index = i;
+        reason = "chosen in the F1 menu";
         break;
       }
     }
@@ -428,6 +449,7 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid,
     for (int i = 0; i < static_cast<int>(m_gpus.size()); ++i) {
       if (m_gpus[static_cast<std::size_t>(i)].is_discrete) {
         m_active_gpu_index = i;
+        reason = preferred_uuid.empty() ? "first discrete" : "first discrete; the F1 menu choice is not present";
         break;
       }
     }
@@ -437,6 +459,8 @@ bool VkContext::select_physical_device(const std::string& preferred_uuid,
   }
 
   m_phys = m_gpus[static_cast<std::size_t>(m_active_gpu_index)].physical_device;
+  MPT_LOG_INFO(mpt::diag::LogCategory::Vulkan, "GPU selected: {} ({})",
+               m_gpus[static_cast<std::size_t>(m_active_gpu_index)].name, reason);
   m_queue_family = m_gpus[static_cast<std::size_t>(m_active_gpu_index)].graphics_queue_family;
   return true;
 }

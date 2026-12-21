@@ -867,7 +867,13 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
     }
     m_ios_fds.emplace(new_fd, std::move(vf));
     result = new_fd;
-    MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> fd={}", path, new_fd);
+    // The SDK reopens some devices (/dev/net/kd/request) on every call, many times a second:
+    // device opens go to the debug level, NAND file opens stay visible.
+    if (is_device) {
+      MPT_LOG_DEBUG(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> fd={}", path, new_fd);
+    } else {
+      MPT_LOG_INFO(mpt::diag::LogCategory::OS, "IPC OPEN '{}' -> fd={}", path, new_fd);
+    }
     break;
   }
   case 2u: { // IOS_CLOSE
@@ -940,7 +946,9 @@ void WiiHardwareMmio::handle_ipc_submit(std::uint32_t& ctrl_reg) {
   case 7u: { // IOS_IOCTLV
     const auto it = m_ios_fds.find(fd);
     const std::string dev = (it != m_ios_fds.end()) ? it->second.path : std::string("<unknown>");
-    MPT_LOG_INFO(mpt::diag::LogCategory::OS,
+    // Debug level: games poll /dev/di and /dev/net/kd every frame, and each log line is an
+    // unbuffered write on the guest thread.
+    MPT_LOG_DEBUG(mpt::diag::LogCategory::OS,
                  "IPC {} fd={} ('{}') ioctl=0x{:X}",
                  (cmd == 6u ? "IOCTL" : "IOCTLV"), fd, dev, arg0);
     if (dev == "/dev/stm/eventhook" && arg0 == 0x1000u) {

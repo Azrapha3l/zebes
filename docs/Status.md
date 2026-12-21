@@ -6,6 +6,13 @@
 **Last Updated**: 2026-12-12 (Stage 3T, in progress — player fixes audit)
 **Active Milestone**: Milestone 3 — Initial Game Boot (Stage 3S verified; Stage 3T in progress — fixes from hands-on play reports, save-slot thumbnails, MP3 landing)
 
+## 2026-12-21 Player performance report: GPU logging, quieter IPC log
+
+- **Report**: another player (Ryzen 7 5700G, RX 7600) sent an MP3 log covering guest frames 19200-29337 at 1360x768. GPU time was 4-8 ms per frame. The slow stretches (39-47 fps, 20-29 ms frames, guest frames 23100-23700 and 24600-25200) were CPU-side. In the second one the guest waited on the GX worker 115 times, and the render thread's prepare grew to 6-9 ms. GPU time is high for an RX 7600 at that size: the 5700G's integrated Radeon may have rendered (a saved F1 GPU choice outranks a discrete GPU). The log could not show this.
+- **GPU logging**: `VkContext::select_physical_device` now logs every Vulkan device (type, vendor/device id, Vulkan version, driver name and version) with the reason any is skipped. It also logs the selected GPU and why it was picked (F1 menu choice, first discrete, VR runtime, first usable).
+- **IPC log**: about 95% of that log was the SDK's per-frame `/dev/di` cover polling and `/dev/net/kd/request` open/ioctl. The log file is unbuffered, so each line was a separate write on the guest thread (~180/s). Device opens and all IOCTL/IOCTLV lines now log at debug level (`--verbose`); NAND file opens and failed opens stay at info.
+- **Checked**: Debug and Release tests pass. MP3 hidden run (1500 frames, info level) exits 0 and logs both GPUs and the selection, with 0 per-frame IPC lines.
+
 ## 2026-12-16 VR wider field of view
 
 In VR the game camera's vertical field of view now follows the headset's eyes (PrimeHack's `ViewModifier` FOV
