@@ -1,4 +1,5 @@
 #include "mpt/ui/config_menu.hpp"
+#include "mpt/input/key_bindings.hpp"
 #include "mpt/ui/option_rows.hpp"
 #include "mpt/ui/visor_theme.hpp"
 #include "mpt/diagnostics/log.hpp"
@@ -131,6 +132,39 @@ bool ConfigMenu::handle_event(const SDL_Event& ev,
                               const std::filesystem::path& config_path) {
   if (!m_initialized) {
     return false;
+  }
+
+  if (m_capture_action >= 0) {
+    // Waiting for a key or mouse button for a keyboard binding (F1 > Controls).
+    auto& binding = cfg.key_bindings[static_cast<std::size_t>(m_capture_action)];
+    if (!m_open) {
+      m_capture_action = -1;
+    } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat &&
+               (ev.key.scancode == SDL_SCANCODE_ESCAPE || ev.key.scancode == SDL_SCANCODE_F1 ||
+                ev.key.scancode == SDL_SCANCODE_F11 || ev.key.scancode == SDL_SCANCODE_F12)) {
+      m_capture_action = -1; // cancelled (these keys stay with the menu, fullscreen and reports)
+      return true;
+    } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_DELETE) {
+      binding.clear();
+      m_capture_action = -1;
+      mpt::config::save_config(config_path, cfg);
+      return true;
+    } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+      m_capture_action = -1;
+      return true;
+    } else if (const int code = mpt::input::binding_code_from_event(ev); code >= 0) {
+      std::vector<int> codes = m_capture_add ? mpt::input::parse_binding(binding) : std::vector<int>{};
+      if (std::find(codes.begin(), codes.end(), code) == codes.end()) {
+        codes.push_back(code);
+      }
+      binding = mpt::input::format_binding(codes);
+      m_capture_action = -1;
+      mpt::config::save_config(config_path, cfg);
+      return true;
+    } else if (ev.type == SDL_EVENT_KEY_DOWN || ev.type == SDL_EVENT_KEY_UP ||
+               ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+      return true;
+    }
   }
 
   if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
@@ -695,6 +729,34 @@ void ConfigMenu::draw_tab_controls(mpt::config::AppConfig& cfg, mpt::input::Inpu
              "Inverts horizontal camera look direction.");
   opt_toggle("Vibration", &cfg.vibration_enabled, true,
              "Enables SDL3 controller rumble feedback.");
+
+  // Keyboard and mouse bindings in first-person play (main.cpp reads them through KeyBindings).
+  opt_section("Keyboard & Mouse");
+  static constexpr const char* kBindHelp =
+      "Keys and mouse buttons in first-person play (Dual-Stick Controls; the mouse turns the camera). "
+      "Select an action, then press a key or mouse button. Shift-click adds another key instead of "
+      "replacing them. While waiting, Delete clears the action and Esc cancels.\n\n"
+      "Hold Visor with a beam key (1-4) to pick a visor; Visor alone picks Combat. The mouse wheel picks "
+      "the next or previous beam (visor while Visor is held). Esc / H is Home and = / - are Plus / "
+      "Minus. Menus use the mouse as the pointer: left click A, right click B.";
+  for (int i = 0; i < mpt::config::kKeyActionCount; ++i) {
+    const auto action = static_cast<mpt::config::KeyAction>(i);
+    const std::string& binding = cfg.key_bindings[static_cast<std::size_t>(i)];
+    const std::string value = m_capture_action == i ? std::string(m_capture_add ? "Press a key to add..." : "Press a key...")
+                              : binding.empty()      ? std::string("Unbound")
+                                                     : binding;
+    if (opt_button(mpt::config::key_action_label(action), value.c_str(), kBindHelp)) {
+      m_capture_action = i;
+      m_capture_add = ImGui::GetIO().KeyShift;
+    }
+  }
+  if (opt_button("Reset Keyboard & Mouse", "Defaults",
+                 "Puts every key back to the default layout (PrimeHack's): WASD, mouse fire / lock-on, F "
+                 "missile, Space jump, Ctrl morph ball, Tab map, ` pause, 1-4 beams, E visor, Shift "
+                 "grapple.")) {
+    cfg.key_bindings = mpt::config::default_key_bindings();
+    m_capture_action = -1;
+  }
 
   if (!input.has_active_controller()) {
     opt_disable_next();

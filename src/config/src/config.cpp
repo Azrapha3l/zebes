@@ -2,6 +2,7 @@
 #include "mpt/platform/platform.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <fstream>
@@ -59,6 +60,62 @@ std::string sanitize_uuid(std::string_view sv) {
 }
 
 } // namespace
+
+namespace {
+
+struct KeyActionInfo {
+  const char* id;
+  const char* label;
+  const char* binding;
+};
+
+// PrimeHack's default keyboard/mouse layout (WiimoteEmu.cpp / Nunchuk.cpp LoadDefaults).
+constexpr std::array<KeyActionInfo, kKeyActionCount> kKeyActions{{
+    {"move_forward", "Move Forward", "W"},
+    {"move_back", "Move Back", "S"},
+    {"move_left", "Strafe Left", "A"},
+    {"move_right", "Strafe Right", "D"},
+    {"fire", "Fire", "Mouse Left"},
+    {"lock_on", "Lock On", "Mouse Right"},
+    {"missile", "Missile", "F | Mouse Middle"},
+    {"jump", "Jump", "Space"},
+    {"morph_ball", "Morph Ball", "Left Ctrl | Right Ctrl"},
+    {"map", "Map", "Tab"},
+    {"pause", "Pause", "`"},
+    {"beam_1", "Beam 1 / Visor 1", "1"},
+    {"beam_2", "Beam 2 / Visor 2", "2"},
+    {"beam_3", "Beam 3 / Visor 3", "3"},
+    {"beam_4", "Beam 4 / Visor 4", "4"},
+    {"visor", "Visor (hold)", "E"},
+    {"grapple", "Grapple Lasso (Corruption)", "Left Shift | Right Shift"},
+}};
+
+const KeyActionInfo& key_info(KeyAction action) noexcept {
+  const int i = std::clamp(static_cast<int>(action), 0, kKeyActionCount - 1);
+  return kKeyActions[static_cast<std::size_t>(i)];
+}
+
+} // namespace
+
+const char* key_action_id(KeyAction action) noexcept {
+  return key_info(action).id;
+}
+
+const char* key_action_label(KeyAction action) noexcept {
+  return key_info(action).label;
+}
+
+const char* default_key_binding(KeyAction action) noexcept {
+  return key_info(action).binding;
+}
+
+KeyBindingList default_key_bindings() {
+  KeyBindingList out;
+  for (int i = 0; i < kKeyActionCount; ++i) {
+    out[static_cast<std::size_t>(i)] = kKeyActions[static_cast<std::size_t>(i)].binding;
+  }
+  return out;
+}
 
 bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::string* error_out) {
   out_config = AppConfig{};
@@ -146,6 +203,12 @@ bool load_config(const std::filesystem::path& path, AppConfig& out_config, std::
         const int ps = std::clamp(parse_int(val, static_cast<int>(out_config.button_prompt_style)), 0, 4);
         out_config.button_prompt_style = static_cast<ButtonPromptStyle>(ps);
       }
+    } else if (section == "Keyboard") {
+      for (int i = 0; i < kKeyActionCount; ++i) {
+        if (key == kKeyActions[static_cast<std::size_t>(i)].id) {
+          out_config.key_bindings[static_cast<std::size_t>(i)] = std::string(val);
+        }
+      }
     } else if (section == "Advanced") {
       if (key == "verbose_logging") {
         out_config.verbose_logging = parse_bool(val, out_config.verbose_logging);
@@ -191,6 +254,15 @@ bool save_config(const std::filesystem::path& path, const AppConfig& config, std
   out << "dual_stick_controls=" << (config.dual_stick_controls ? 1 : 0) << "\n";
   out << "vibration_enabled=" << (config.vibration_enabled ? 1 : 0) << "\n";
   out << "button_prompt_style=" << static_cast<int>(config.button_prompt_style) << "\n\n";
+
+  out << "[Keyboard]\n";
+  out << "; Keys and mouse buttons in first-person play: SDL key names or Mouse Left/Right/Middle/X1/X2,\n";
+  out << "; several joined by \" | \". Change them in F1 > Controls.\n";
+  for (int i = 0; i < kKeyActionCount; ++i) {
+    out << kKeyActions[static_cast<std::size_t>(i)].id << "=" << config.key_bindings[static_cast<std::size_t>(i)]
+        << "\n";
+  }
+  out << "\n";
 
   out << "[Advanced]\n";
   out << "verbose_logging=" << (config.verbose_logging ? 1 : 0) << "\n";

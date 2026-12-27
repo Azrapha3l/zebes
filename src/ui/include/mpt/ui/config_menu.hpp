@@ -104,6 +104,10 @@ private:
   int m_focus_tab_frames = 0;
   int m_focus_tab_target = -1;
   float m_applied_style_scale = -1.0f;
+  // Keyboard rebinding: the action waiting for a key or mouse button (-1: none), and whether the
+  // press is added to its keys (Shift-click) instead of replacing them.
+  int m_capture_action = -1;
+  bool m_capture_add = false;
 
   ImFont* m_font_body = nullptr;
   ImFont* m_font_header = nullptr;

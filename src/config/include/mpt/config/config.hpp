@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -32,6 +33,37 @@ enum class ButtonPromptStyle : int {
   Wii = 4, // the games' own Wii button icons
 };
 
+// Keyboard and mouse actions in first-person play (Dual-Stick Controls), each bound to one or more
+// keys or mouse buttons. A binding is SDL key names and "Mouse Left/Right/Middle/X1/X2" joined by
+// " | " (src/input key_bindings.hpp reads them), e.g. "F | Mouse Middle"; empty leaves it unbound.
+enum class KeyAction : int {
+  MoveForward,
+  MoveBack,
+  MoveLeft,
+  MoveRight,
+  Fire,
+  LockOn,
+  Missile,
+  Jump,
+  MorphBall,
+  Map,
+  Pause,
+  Beam1,
+  Beam2,
+  Beam3,
+  Beam4,
+  Visor, // held with Beam 1-4 (or the mouse wheel) picks a visor; alone, the Combat visor
+  Grapple,
+  Count,
+};
+inline constexpr int kKeyActionCount = static_cast<int>(KeyAction::Count);
+using KeyBindingList = std::array<std::string, kKeyActionCount>;
+
+const char* key_action_id(KeyAction action) noexcept;    // the ini key, e.g. "move_forward"
+const char* key_action_label(KeyAction action) noexcept; // e.g. "Move Forward"
+const char* default_key_binding(KeyAction action) noexcept;
+KeyBindingList default_key_bindings();
+
 struct AppConfig {
   static constexpr int kSchemaVersion = 1;
 
@@ -62,6 +94,8 @@ struct AppConfig {
   float cursor_speed = 1.0f;
   // Mouse look in first-person play (PrimeHack's camera sensitivity; its default is 15).
   float mouse_sensitivity = 15.0f;
+  // Keyboard and mouse bindings in play ([Keyboard] in zebes.ini), PrimeHack's layout by default.
+  KeyBindingList key_bindings = default_key_bindings();
   bool invert_y = false;
   bool invert_x = false;
   // PrimeHack-style first-person controls: the right stick turns the camera and buttons pick

@@ -15,6 +15,7 @@
 #include "mpt/gfx/vulkan/gx_vk_renderer.hpp"
 #include "mpt/gfx/vulkan/vk_context.hpp"
 #include "mpt/input/input_manager.hpp"
+#include "mpt/input/key_bindings.hpp"
 #include "mpt/memory/endian.hpp"
 #include "mpt/memory/guest_memory.hpp"
 #include "mpt/platform/platform.hpp"
@@ -1579,6 +1580,7 @@ int run_session(int argc, char** argv, HostSession& host) {
   double mouse_look_y = 0.0;
   int wheel_step = 0;             // +1 next, -1 previous, held until wheel_until_ns
   std::uint64_t wheel_until_ns = 0;
+  mpt::input::KeyBindings key_bindings; // cfg.key_bindings, read again when changed
   int report_count = 0;
   int report_gpu_frame = -1; // host frame at which the requested GPU capture is read back
   std::filesystem::path report_gpu_dir;
@@ -1811,11 +1813,12 @@ int run_session(int argc, char** argv, HostSession& host) {
       const bool prime_mp3 = game_module == "mp3";
       const bool prime_layout =
           cfg.dual_stick_controls && (game_module == "mp1" || game_module == "mp2" || prime_mp3);
-      // Keyboard and mouse in first-person play, PrimeHack's default layout: mouse look, left click
-      // fire, right click lock-on, F / middle click missile, WASD move, Space jump, Ctrl morph ball,
-      // Tab map, ` pause, 1-4 beams, E + 1-4 visors (E alone Combat), the wheel next/previous beam
-      // (visor with E), Shift the grapple lasso (Corruption). They act as the gamepad's buttons,
-      // so every dual-stick feature works the same. Menus keep the Wii mapping and the pointer.
+      // Keyboard and mouse in first-person play: mouse look, and the player's bindings
+      // (cfg.key_bindings, PrimeHack's layout by default) for fire, lock-on, missile, moving, jump,
+      // morph ball, map, pause, beams, visors (Visor held with a beam key; alone, Combat) and the
+      // grapple lasso (Corruption); the wheel picks the next/previous beam (visor with Visor held).
+      // They act as the gamepad's buttons, so every dual-stick feature works the same. Menus keep
+      // the Wii mapping and the pointer.
       std::uint8_t kbm_beam_ctl = 0;
       std::uint8_t kbm_visor_ctl = 0;
       {
@@ -1833,21 +1836,25 @@ int run_session(int argc, char** argv, HostSession& host) {
           wheel_step = 0;
         }
         if (kbm_play) {
+          // The player's bindings (F1 > Controls > Keyboard & Mouse).
+          using KA = mpt::config::KeyAction;
+          key_bindings.update(cfg.key_bindings);
           const bool* keys = SDL_GetKeyboardState(nullptr);
           const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
           const bool alt = (SDL_GetModState() & SDL_KMOD_ALT) != 0;
-          pad_buttons |= (mb & SDL_BUTTON_LMASK) != 0u ? pm::kRt : 0u;
-          pad_buttons |= (mb & SDL_BUTTON_RMASK) != 0u ? pm::kLt : 0u;
-          pad_buttons |= (keys[SDL_SCANCODE_F] || (mb & SDL_BUTTON_MMASK) != 0u) ? pm::kRb : 0u;
-          pad_buttons |= keys[SDL_SCANCODE_SPACE] ? pm::kA : 0u;
-          pad_buttons |= (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) ? pm::kX : 0u;
-          pad_buttons |= keys[SDL_SCANCODE_TAB] && !alt ? pm::kBack : 0u;
-          pad_buttons |= keys[SDL_SCANCODE_GRAVE] ? pm::kStart : 0u;
+          const auto held = [&](KA a) { return key_bindings.down(a, keys, mb); };
+          pad_buttons |= held(KA::Fire) ? pm::kRt : 0u;
+          pad_buttons |= held(KA::LockOn) ? pm::kLt : 0u;
+          pad_buttons |= held(KA::Missile) ? pm::kRb : 0u;
+          pad_buttons |= held(KA::Jump) ? pm::kA : 0u;
+          pad_buttons |= held(KA::MorphBall) ? pm::kX : 0u;
+          pad_buttons |= held(KA::Map) && !alt ? pm::kBack : 0u; // not Alt + Tab
+          pad_buttons |= held(KA::Pause) ? pm::kStart : 0u;
           if (prime_mp3) {
-            pad_buttons |= (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) ? pm::kY : 0u;
+            pad_buttons |= held(KA::Grapple) ? pm::kY : 0u;
           }
-          const float kx = (keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
-          const float ky = (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_W] ? 1.0f : 0.0f);
+          const float kx = (held(KA::MoveRight) ? 1.0f : 0.0f) - (held(KA::MoveLeft) ? 1.0f : 0.0f);
+          const float ky = (held(KA::MoveBack) ? 1.0f : 0.0f) - (held(KA::MoveForward) ? 1.0f : 0.0f);
           if (kx != 0.0f || ky != 0.0f) {
             const float n = std::sqrt(kx * kx + ky * ky);
             pad.left_stick = {kx / n, ky / n}; // SDL stick Y grows downward
@@ -1855,12 +1862,12 @@ int run_session(int argc, char** argv, HostSession& host) {
           // Control order (PrimeControlInput): beams Power, Wave, Ice, Plasma (MP2: Power, Dark,
           // Light, Annihilator); visors Combat, Scan, Thermal, X-Ray (MP2: Combat, Scan, Dark, Echo;
           // MP3: Combat, Scan, Command, X-Ray). Bits 4/5 are next/previous.
-          const bool e = keys[SDL_SCANCODE_E];
+          const bool e = held(KA::Visor);
           std::uint8_t digits = 0;
-          digits |= keys[SDL_SCANCODE_1] ? 0x1u : 0u;
-          digits |= keys[SDL_SCANCODE_2] ? 0x2u : 0u;
-          digits |= keys[SDL_SCANCODE_3] ? 0x4u : 0u;
-          digits |= keys[SDL_SCANCODE_4] ? 0x8u : 0u;
+          digits |= held(KA::Beam1) ? 0x1u : 0u;
+          digits |= held(KA::Beam2) ? 0x2u : 0u;
+          digits |= held(KA::Beam3) ? 0x4u : 0u;
+          digits |= held(KA::Beam4) ? 0x8u : 0u;
           const std::uint8_t wheel = wheel_step > 0 ? 0x10u : wheel_step < 0 ? 0x20u : 0u;
           if (e) {
             kbm_visor_ctl = static_cast<std::uint8_t>(digits | wheel | (digits == 0u && wheel == 0u ? 0x1u : 0u));

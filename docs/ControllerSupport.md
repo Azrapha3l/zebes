@@ -57,6 +57,10 @@ PrimeHack's Trilogy implementation (GPL-2.0-or-later; since Stage 3T its MP1 Fps
   morphs, Tab opens the map, the ` key pauses, 1-4 pick beams, E + 1-4 pick visors (E alone Combat), the wheel
   picks the next or previous beam (visor while E is held), and Shift throws the grapple lasso in Corruption. The
   keys act as the gamepad's buttons, so they reach the same features. Esc / H is Home and = / - are Plus / Minus.
+  **Rebinding**: every key and mouse button above except the wheel, Esc / H and = / - can be changed in F1 >
+  Controls > Keyboard & Mouse (select an action and press a key or mouse button; Shift-click adds a second key;
+  Delete clears; Reset Keyboard & Mouse restores the defaults). They are saved in `[Keyboard]` in `zebes.ini` as
+  SDL key names and `Mouse Left/Right/Middle/X1/X2` joined by ` | ` (`src/input/src/key_bindings.cpp`).
   Menus, cutscenes and the Morph Ball's map free the mouse and keep the Wii mapping: the mouse is the pointer,
   left click A, right click B, Enter/Space A, Backspace B, arrows the D-pad, 1 / 2 the Wii 1 / 2.
 - **Still to do**: a Spring Ball button for MP1/MP2, PrimeHack's context-sensitive camera locks and lock-on reticle aiming (MP3), a hands-on check of the MP3 lasso and the motion controls.
