@@ -43,9 +43,11 @@ struct LogEntry {
   std::string message;
 };
 
+// `append` adds to an existing log file instead of starting it again (a reboot into another game).
 void init_logging(const std::filesystem::path& log_file_path,
                   LogLevel min_level = LogLevel::Info,
-                  bool stderr_enabled = true);
+                  bool stderr_enabled = true,
+                  bool append = false);
 void shutdown_logging();
 
 void set_log_level(LogLevel level);

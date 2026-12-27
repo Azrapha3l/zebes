@@ -446,10 +446,23 @@ int run_session(int argc, char** argv, HostSession& host) {
     cfg.dual_stick_controls = cli.dual_stick != 0;
   }
 
+  // One log per run: the menu session and every game it reboots into (in this process, or a
+  // --follow-exec child) go in the same file; the run before is kept as zebes.prev.log.
+  static bool log_started = false;
+  const bool log_append = log_started || !cli.exec_handoff.empty();
+  if (!log_append) {
+    std::error_code lec;
+    if (std::filesystem::exists(log_path, lec)) {
+      std::filesystem::remove(data_dir / "zebes.prev.log", lec);
+      std::filesystem::rename(log_path, data_dir / "zebes.prev.log", lec);
+    }
+  }
+  log_started = true;
   mpt::diag::init_logging(
       log_path,
       static_cast<mpt::diag::LogLevel>(cfg.log_level),
-      cli.console || cli.smoke_test || cli.boot_test);
+      cli.console || cli.smoke_test || cli.boot_test,
+      log_append);
 
   MPT_LOG_INFO(mpt::diag::LogCategory::Core,
                "Metroid Prime Trilogy Native Runtime {} (gamebuild={}, gamelib={}) starting...",

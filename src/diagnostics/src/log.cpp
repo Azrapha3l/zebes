@@ -28,7 +28,8 @@ std::array<std::uint64_t, kSeenCapacity> g_seen{};
 
 void init_logging(const std::filesystem::path& log_file_path,
                   LogLevel min_level,
-                  bool stderr_enabled) {
+                  bool stderr_enabled,
+                  bool append) {
   std::lock_guard lock(g_log_mutex);
   if (g_log_file) {
     std::fclose(g_log_file);
@@ -42,7 +43,7 @@ void init_logging(const std::filesystem::path& log_file_path,
     if (!log_file_path.parent_path().empty()) {
       std::filesystem::create_directories(log_file_path.parent_path(), ec);
     }
-    g_log_file = std::fopen(log_file_path.string().c_str(), "wb");
+    g_log_file = std::fopen(log_file_path.string().c_str(), append ? "ab" : "wb");
     if (g_log_file) {
       std::setvbuf(g_log_file, nullptr, _IONBF, 0);
     }
