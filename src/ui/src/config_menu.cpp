@@ -679,6 +679,9 @@ void ConfigMenu::draw_tab_controls(mpt::config::AppConfig& cfg, mpt::input::Inpu
              "Radial deadzone for camera look / aiming.");
   opt_slider("Camera Sensitivity", &cfg.camera_sensitivity, 0.2f, 3.0f, 0.05f, 1.0f, "%.2fx",
              "Dual-stick camera turn & pitch multiplier.");
+  opt_slider("Mouse Sensitivity", &cfg.mouse_sensitivity, 1.0f, 60.0f, 0.5f, 15.0f, "%.1f",
+             "Mouse look in first-person play (Dual-Stick Controls), PrimeHack's scale: 15 is its "
+             "default. The mouse is captured while you play and freed in menus.");
   opt_slider("Menu Cursor Speed", &cfg.cursor_speed, 0.25f, 3.0f, 0.05f, 1.0f, "%.2fx",
              "How fast the right stick moves the pointer in menus (the Trilogy menu, and the Metroid "
              "Prime menus and Corruption's ship with Dual-Stick Controls). The pointer stays where you "

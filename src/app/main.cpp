@@ -1572,6 +1572,13 @@ int run_session(int argc, char** argv, HostSession& host) {
   float last_mouse_x = -1.0f;
   float last_mouse_y = -1.0f;
   bool mouse_pointer = false;
+  // Keyboard and mouse play (PrimeHack's layout): the mouse is captured in first-person play and
+  // its motion summed for mouse look; a wheel step picks the next or previous beam (visor with E).
+  bool mouse_captured = false;
+  double mouse_look_x = 0.0;
+  double mouse_look_y = 0.0;
+  int wheel_step = 0;             // +1 next, -1 previous, held until wheel_until_ns
+  std::uint64_t wheel_until_ns = 0;
   int report_count = 0;
   int report_gpu_frame = -1; // host frame at which the requested GPU capture is read back
   std::filesystem::path report_gpu_dir;
@@ -1689,6 +1696,15 @@ int run_session(int argc, char** argv, HostSession& host) {
       }
       input.handle_event(ev);
       menu.handle_event(ev, cfg, config_path);
+      if (mouse_captured && ev.type == SDL_EVENT_MOUSE_MOTION) {
+        mouse_look_x += ev.motion.xrel;
+        mouse_look_y += ev.motion.yrel;
+      }
+      if (mouse_captured && ev.type == SDL_EVENT_MOUSE_WHEEL && ev.wheel.y != 0.0f) {
+        // Held long enough for the game's next input sample to see the press.
+        wheel_step = (ev.wheel.y > 0.0f) != (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? 1 : -1;
+        wheel_until_ns = mpt::platform::now_ns() + 100'000'000u;
+      }
       if (!cli.smoke_test && ((ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F12) ||
                               (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD))) {
         start_report();
@@ -1795,8 +1811,67 @@ int run_session(int argc, char** argv, HostSession& host) {
       const bool prime_mp3 = game_module == "mp3";
       const bool prime_layout =
           cfg.dual_stick_controls && (game_module == "mp1" || game_module == "mp2" || prime_mp3);
+      // Keyboard and mouse in first-person play, PrimeHack's default layout: mouse look, left click
+      // fire, right click lock-on, F / middle click missile, WASD move, Space jump, Ctrl morph ball,
+      // Tab map, ` pause, 1-4 beams, E + 1-4 visors (E alone Combat), the wheel next/previous beam
+      // (visor with E), Shift the grapple lasso (Corruption). They act as the gamepad's buttons,
+      // so every dual-stick feature works the same. Menus keep the Wii mapping and the pointer.
+      std::uint8_t kbm_beam_ctl = 0;
+      std::uint8_t kbm_visor_ctl = 0;
+      {
+        const bool focused = SDL_GetKeyboardFocus() == window && !vr_on && !cli.smoke_test &&
+                             (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) != 0u;
+        const bool kbm_play = prime_layout && focused && !menu.is_open() && prime.camera_active();
+        if (kbm_play != mouse_captured) {
+          SDL_SetWindowRelativeMouseMode(window, kbm_play);
+          mouse_captured = kbm_play;
+          last_mouse_x = -1.0f; // the pointer waits for the mouse to move again
+          last_mouse_y = -1.0f;
+          mouse_pointer = false;
+        }
+        if (wheel_step != 0 && mpt::platform::now_ns() > wheel_until_ns) {
+          wheel_step = 0;
+        }
+        if (kbm_play) {
+          const bool* keys = SDL_GetKeyboardState(nullptr);
+          const SDL_MouseButtonFlags mb = SDL_GetMouseState(nullptr, nullptr);
+          const bool alt = (SDL_GetModState() & SDL_KMOD_ALT) != 0;
+          pad_buttons |= (mb & SDL_BUTTON_LMASK) != 0u ? pm::kRt : 0u;
+          pad_buttons |= (mb & SDL_BUTTON_RMASK) != 0u ? pm::kLt : 0u;
+          pad_buttons |= (keys[SDL_SCANCODE_F] || (mb & SDL_BUTTON_MMASK) != 0u) ? pm::kRb : 0u;
+          pad_buttons |= keys[SDL_SCANCODE_SPACE] ? pm::kA : 0u;
+          pad_buttons |= (keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) ? pm::kX : 0u;
+          pad_buttons |= keys[SDL_SCANCODE_TAB] && !alt ? pm::kBack : 0u;
+          pad_buttons |= keys[SDL_SCANCODE_GRAVE] ? pm::kStart : 0u;
+          if (prime_mp3) {
+            pad_buttons |= (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) ? pm::kY : 0u;
+          }
+          const float kx = (keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
+          const float ky = (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_W] ? 1.0f : 0.0f);
+          if (kx != 0.0f || ky != 0.0f) {
+            const float n = std::sqrt(kx * kx + ky * ky);
+            pad.left_stick = {kx / n, ky / n}; // SDL stick Y grows downward
+          }
+          // Control order (PrimeControlInput): beams Power, Wave, Ice, Plasma (MP2: Power, Dark,
+          // Light, Annihilator); visors Combat, Scan, Thermal, X-Ray (MP2: Combat, Scan, Dark, Echo;
+          // MP3: Combat, Scan, Command, X-Ray). Bits 4/5 are next/previous.
+          const bool e = keys[SDL_SCANCODE_E];
+          std::uint8_t digits = 0;
+          digits |= keys[SDL_SCANCODE_1] ? 0x1u : 0u;
+          digits |= keys[SDL_SCANCODE_2] ? 0x2u : 0u;
+          digits |= keys[SDL_SCANCODE_3] ? 0x4u : 0u;
+          digits |= keys[SDL_SCANCODE_4] ? 0x8u : 0u;
+          const std::uint8_t wheel = wheel_step > 0 ? 0x10u : wheel_step < 0 ? 0x20u : 0u;
+          if (e) {
+            kbm_visor_ctl = static_cast<std::uint8_t>(digits | wheel | (digits == 0u && wheel == 0u ? 0x1u : 0u));
+          } else {
+            kbm_beam_ctl = static_cast<std::uint8_t>(digits | wheel);
+          }
+        }
+      }
       {
         mpt::rt::PrimeControlSettings ps{prime_layout, cfg.camera_sensitivity, cfg.invert_x, cfg.invert_y};
+        ps.mouse_sensitivity = cfg.mouse_sensitivity;
         ps.vr = vr_on || vr_preview; // the head turns the camera
         if (ps.vr) {
           // Widen the game camera's vertical view to cover the eyes' (PrimeHack's FOV setting), so
@@ -1865,8 +1940,10 @@ int run_session(int argc, char** argv, HostSession& host) {
           look.look_x = pad.right_stick.x;
           look.look_y = -pad.right_stick.y;
           look.recentre_pitch = ctl.recentre_pitch;
-          look.beam_ctl = ctl.beam_ctl;
-          look.visor_ctl = ctl.visor_ctl;
+          look.beam_ctl = static_cast<std::uint8_t>(ctl.beam_ctl | kbm_beam_ctl);
+          look.visor_ctl = static_cast<std::uint8_t>(ctl.visor_ctl | kbm_visor_ctl);
+          look.mouse_x = mouse_look_x;
+          look.mouse_y = mouse_look_y;
           look.grapple = grapple;
           look.jump = in_play && (pad_buttons & pm::kA) != 0u;
           look.forward_back = std::abs(pad.left_stick.y) > 0.5f;
@@ -1880,7 +1957,14 @@ int run_session(int argc, char** argv, HostSession& host) {
       // Shift = C, Ctrl = Z, mouse = IR pointer.
       if (!menu.is_open()) {
         mpt::rt::WpadKeyboardMouse km{};
-        if (SDL_GetKeyboardFocus() == window) {
+        if (SDL_GetKeyboardFocus() == window && mouse_captured) {
+          // First-person play: the keys act as the gamepad (above); Esc / H still go Home and
+          // = / - are still Plus / Minus.
+          const bool* keys = SDL_GetKeyboardState(nullptr);
+          km.plus = keys[SDL_SCANCODE_EQUALS] || keys[SDL_SCANCODE_KP_PLUS];
+          km.minus = keys[SDL_SCANCODE_MINUS] || keys[SDL_SCANCODE_KP_MINUS];
+          km.home = keys[SDL_SCANCODE_ESCAPE] || keys[SDL_SCANCODE_H];
+        } else if (SDL_GetKeyboardFocus() == window) {
           const bool* keys = SDL_GetKeyboardState(nullptr);
           const bool alt = (SDL_GetModState() & SDL_KMOD_ALT) != 0;
           km.a = (keys[SDL_SCANCODE_RETURN] && !alt) || keys[SDL_SCANCODE_SPACE];
@@ -1899,7 +1983,7 @@ int run_session(int argc, char** argv, HostSession& host) {
           km.stick_x = (keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
           km.stick_y = (keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
         }
-        if (SDL_GetMouseFocus() == window) {
+        if (SDL_GetMouseFocus() == window && !mouse_captured) {
           float mx = 0.0f;
           float my = 0.0f;
           const SDL_MouseButtonFlags mb = SDL_GetMouseState(&mx, &my);

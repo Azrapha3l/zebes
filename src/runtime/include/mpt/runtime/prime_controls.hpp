@@ -14,6 +14,10 @@ class RuntimeDispatcher;
 struct PrimeControlInput {
   float look_x = 0.0f;   // camera stick [-1, 1], positive = right
   float look_y = 0.0f;   // camera stick [-1, 1], positive = up
+  // Mouse look: running totals of mouse motion in counts (positive = right / down), so a sample
+  // that reads the same input twice does not turn twice.
+  double mouse_x = 0.0;
+  double mouse_y = 0.0;
   bool recentre_pitch = false;
   // Direct picks, PrimeHack's control order: beams 0..3 = Power, Wave, Ice, Plasma (MP2: Power,
   // Dark, Light, Annihilator); visors 0..3 = Combat, Scan, Thermal, X-Ray (MP2: Combat, Scan, Dark,
@@ -46,6 +50,7 @@ struct PrimeControlSettings {
   // The game camera's vertical field of view in degrees (PrimeHack's ViewModifier), so the
   // picture fills a headset's view; 0 leaves the game's own.
   float fov = 0.0f;
+  float mouse_sensitivity = 15.0f; // PrimeHack's camera sensitivity for the mouse (its default)
 };
 
 // PrimeHack-style first-person controls for Metroid Prime 1, 2 and 3 (Trilogy, NTSC-U), ported from
@@ -105,6 +110,8 @@ namespace prime_math {
 float yaw_rate(float stick, float sensitivity) noexcept;
 float pitch_rate(float stick, float sensitivity) noexcept;
 float wrap_yaw(float yaw) noexcept;
+// PrimeHack's mouse look: radians turned for `counts` of mouse motion (sensitivity x kTurnrateRatio / 60).
+float mouse_turn(float counts, float sensitivity) noexcept;
 // PrimeHack mp3_handle_lasso (hold mode), one 1/60 s step scaled by `frames`: while the lasso is
 // out (`active`), releasing the button pulls; the hand position reaches 1 to complete the pull.
 struct LassoState {

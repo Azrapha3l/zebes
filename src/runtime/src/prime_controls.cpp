@@ -36,6 +36,10 @@ float pitch_rate(float stick, float sensitivity) noexcept {
   return stick * 35.0f * 15.0f * kTurnrateRatio * sensitivity;
 }
 
+float mouse_turn(float counts, float sensitivity) noexcept {
+  return counts * sensitivity * kTurnrateRatio / 60.0f;
+}
+
 float wrap_yaw(float t) noexcept {
   constexpr float kTwoPi = kPi * 2.0f;
   return t > kPi ? t - kTwoPi : (t < -kPi ? t + kTwoPi : t);
@@ -198,6 +202,10 @@ struct State {
   bool vr_free = false;
   bool vr_published = false; // this sample published its camera
   float turn_seen = 0.0f;
+  // Mouse look (guest thread): the totals last seen, and this sample's turn in radians.
+  double mouse_seen_x = 0.0, mouse_seen_y = 0.0;
+  bool mouse_seen = false;
+  float mouse_yaw = 0.0f, mouse_pitch = 0.0f;
   std::atomic<float> tag_yaw{0.0f};
   std::atomic<float> tag_pitch{0.0f};
   std::atomic<bool> tag_first_person{false};
@@ -448,6 +456,19 @@ void PrimeControls::on_wpad_read(PpcContext& ctx, mpt::mem::GuestMemory& mem) {
   }
   in.look_x *= settings.sensitivity;
   in.look_y *= settings.sensitivity;
+  {
+    // PrimeHack FpsControls::calculate_pitchyaw_delta for the mouse: sensitivity * kTurnrateRatio / 60
+    // radians per count, moving right turns right and moving up looks up.
+    const double dx = s.mouse_seen ? in.mouse_x - s.mouse_seen_x : 0.0;
+    const double dy = s.mouse_seen ? in.mouse_y - s.mouse_seen_y : 0.0;
+    s.mouse_seen_x = in.mouse_x;
+    s.mouse_seen_y = in.mouse_y;
+    s.mouse_seen = true;
+    s.mouse_yaw = prime_math::mouse_turn(static_cast<float>(dx), settings.mouse_sensitivity) *
+                  (settings.invert_x ? -1.0f : 1.0f);
+    s.mouse_pitch = prime_math::mouse_turn(static_cast<float>(dy), settings.mouse_sensitivity) *
+                    (settings.invert_y ? -1.0f : 1.0f);
+  }
   s.vr_published = false;
   if (s.game == Game::Mp3) {
     run_mp3(mem, in, dt);
@@ -592,10 +613,10 @@ void PrimeControls::run_game(mpt::mem::GuestMemory& mem, const PrimeControlInput
     if (in.recentre_pitch) {
       s.pitch = std::abs(s.pitch) < 0.05f ? 0.0f : s.pitch * std::max(0.0f, 1.0f - dt * 8.0f);
     } else {
-      s.pitch += prime_math::pitch_rate(in.look_y, 1.0f) * dt;
+      s.pitch += prime_math::pitch_rate(in.look_y, 1.0f) * dt - s.mouse_pitch;
     }
     s.pitch = std::clamp(s.pitch, -kMaxPitch, kMaxPitch);
-    s.yaw = prime_math::wrap_yaw(s.yaw - prime_math::yaw_rate(in.look_x, 1.0f) * dt);
+    s.yaw = prime_math::wrap_yaw(s.yaw - prime_math::yaw_rate(in.look_x, 1.0f) * dt - s.mouse_yaw);
   }
   s.camera_active.store(!menu, std::memory_order_relaxed);
   vr_publish(s, !menu, !menu);
@@ -765,10 +786,10 @@ void PrimeControls::run_mp3(mpt::mem::GuestMemory& mem, const PrimeControlInput&
     if (in.recentre_pitch) {
       s.pitch = std::abs(s.pitch) < 0.05f ? 0.0f : s.pitch * std::max(0.0f, 1.0f - dt * 8.0f);
     } else {
-      s.pitch += prime_math::pitch_rate(in.look_y, 1.0f) * dt;
+      s.pitch += prime_math::pitch_rate(in.look_y, 1.0f) * dt - s.mouse_pitch;
     }
     s.pitch = std::clamp(s.pitch, -kMaxPitch, kMaxPitch);
-    s.yaw = prime_math::wrap_yaw(s.yaw - prime_math::yaw_rate(in.look_x, 1.0f) * dt);
+    s.yaw = prime_math::wrap_yaw(s.yaw - prime_math::yaw_rate(in.look_x, 1.0f) * dt - s.mouse_yaw);
   }
   mode = menu ? "paused" : "free look";
   set_cam(!menu, menu);

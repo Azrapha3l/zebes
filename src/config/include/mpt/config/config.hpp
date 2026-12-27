@@ -60,6 +60,8 @@ struct AppConfig {
   float camera_sensitivity = 1.0f;
   // Menu cursor speed (right stick moves the pointer in the Trilogy menu and in-game menus).
   float cursor_speed = 1.0f;
+  // Mouse look in first-person play (PrimeHack's camera sensitivity; its default is 15).
+  float mouse_sensitivity = 15.0f;
   bool invert_y = false;
   bool invert_x = false;
   // PrimeHack-style first-person controls: the right stick turns the camera and buttons pick

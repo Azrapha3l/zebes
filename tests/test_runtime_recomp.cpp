@@ -632,6 +632,9 @@ MPT_TEST(prime_controls_turn_rates_and_rotation_match_primehack) {
   MPT_CHECK(std::fabs(pm::pitch_rate(1.0f, 1.0f) - 2.6180f) < 1e-3f);
   MPT_CHECK(std::fabs(pm::yaw_rate(-0.5f, 2.0f) + 3.3660f) < 1e-3f);
   MPT_CHECK(std::fabs(pm::wrap_yaw(3.5f) - (3.5f - 6.2831853f)) < 1e-5f);
+  // Mouse look at PrimeHack's default sensitivity 15: 15 * kTurnrateRatio / 60 rad per count.
+  MPT_CHECK(std::fabs(pm::mouse_turn(1000.0f, 15.0f) - 1.24666f) < 1e-4f);
+  MPT_CHECK(std::fabs(pm::mouse_turn(-200.0f, 30.0f) + 0.49867f) < 1e-4f);
   MPT_CHECK(std::fabs(pm::wrap_yaw(-3.5f) - (-3.5f + 6.2831853f)) < 1e-5f);
   float m[3][4] = {{9, 9, 9, 7}, {9, 9, 9, 8}, {9, 9, 9, 9}};
   pm::build_yaw_rotation(0.3f, m);

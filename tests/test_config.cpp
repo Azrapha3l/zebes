@@ -25,6 +25,7 @@ MPT_TEST(config_save_and_load_roundtrip) {
   saved.left_stick_deadzone = 0.22f;
   saved.right_stick_deadzone = 0.18f;
   saved.camera_sensitivity = 1.75f;
+  saved.mouse_sensitivity = 22.5f;
   saved.invert_y = true;
   saved.invert_x = true;
   saved.dual_stick_controls = false;
@@ -55,6 +56,7 @@ MPT_TEST(config_save_and_load_roundtrip) {
   MPT_CHECK_NEAR(loaded.left_stick_deadzone, 0.22f, 1e-4f);
   MPT_CHECK_NEAR(loaded.right_stick_deadzone, 0.18f, 1e-4f);
   MPT_CHECK_NEAR(loaded.camera_sensitivity, 1.75f, 1e-4f);
+  MPT_CHECK_NEAR(loaded.mouse_sensitivity, 22.5f, 1e-4f);
   MPT_CHECK_EQ(loaded.invert_y, true);
   MPT_CHECK_EQ(loaded.invert_x, true);
   MPT_CHECK_EQ(loaded.dual_stick_controls, false);
